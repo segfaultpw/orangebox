@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 )
 
 const (
@@ -54,26 +55,66 @@ func SaveState(path string, s State) error {
 	binary.BigEndian.PutUint64(buf[len(magic):], s.Seq)
 	copy(buf[len(magic)+8:], s.Key[:])
 
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o600) //nolint:gosec // path comes from daemon configuration
+	created := true
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path comes from daemon configuration
+	if errors.Is(err, fs.ErrExist) {
+		created = false
+		f, err = os.OpenFile(path, os.O_WRONLY, 0) //nolint:gosec // path comes from daemon configuration
+	}
 	if err != nil {
 		return fmt.Errorf("open key file: %w", err)
 	}
-	if _, err := f.WriteAt(buf, 0); err != nil {
+	if err := writeSynced(f, buf); err != nil {
 		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close key file: %w", err)
+	}
+	if created {
+		if err := syncDir(filepath.Dir(path)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeSynced(f *os.File, buf []byte) error {
+	// The umask can narrow the mode on create, and an existing file may have
+	// been loosened by hand, so the mode is set explicitly every time.
+	if err := f.Chmod(0o600); err != nil {
+		return fmt.Errorf("chmod key file: %w", err)
+	}
+	if _, err := f.WriteAt(buf, 0); err != nil {
 		return fmt.Errorf("write key file: %w", err)
 	}
-	if fi, err := f.Stat(); err == nil && fi.Size() > int64(keyFileSize) {
-		if err := f.Truncate(int64(keyFileSize)); err != nil {
-			_ = f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat key file: %w", err)
+	}
+	if fi.Size() > int64(len(buf)) {
+		if err := f.Truncate(int64(len(buf))); err != nil {
 			return fmt.Errorf("trim key file: %w", err)
 		}
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
 		return fmt.Errorf("sync key file: %w", err)
 	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close key file: %w", err)
+	return nil
+}
+
+// syncDir makes a newly created directory entry durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir) //nolint:gosec // directory of the configured key file
+	if err != nil {
+		return fmt.Errorf("open key directory: %w", err)
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return fmt.Errorf("sync key directory: %w", err)
+	}
+	if err := d.Close(); err != nil {
+		return fmt.Errorf("close key directory: %w", err)
 	}
 	return nil
 }

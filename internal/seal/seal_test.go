@@ -2,6 +2,7 @@ package seal
 
 import (
 	"bytes"
+	"encoding/hex"
 	"testing"
 )
 
@@ -54,6 +55,24 @@ func TestAtMatchesRepeatedNext(t *testing.T) {
 	}
 	if At(r, 0) != r {
 		t.Fatal("At(r, 0) must clamp to the root")
+	}
+}
+
+// The expected values were computed outside Go with
+// openssl dgst -sha256 -mac HMAC -macopt hexkey:0707...07 and Python's hmac.
+func TestNextKnownAnswer(t *testing.T) {
+	got := Next(fixedKey(0x07))
+	want := "54a86bdd5ebb8e5f1cd23361b14e23245dcb0b77902b173ac06e23cb16832e19"
+	if hex.EncodeToString(got[:]) != want {
+		t.Fatalf("Next = %x, want %s", got, want)
+	}
+}
+
+func TestMACKnownAnswer(t *testing.T) {
+	got := MAC(fixedKey(0x07), bytes.Repeat([]byte{0x09}, 32))
+	want := "650c9bcf997fbfe17284d4977c89545d13be53ef46f67b7385061cbe993cbe84"
+	if hex.EncodeToString(got[:]) != want {
+		t.Fatalf("MAC = %x, want %s", got, want)
 	}
 }
 

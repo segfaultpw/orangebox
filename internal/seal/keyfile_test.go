@@ -145,6 +145,43 @@ func TestSaveTrimsOversizedExistingFile(t *testing.T) {
 	}
 }
 
+func TestSaveRepairsLooseModeOfExistingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "seal.key")
+	if err := os.WriteFile(path, make([]byte, 44), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveState(path, State{Seq: 5, Key: fixedKey(5)}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o, want 600", fi.Mode().Perm())
+	}
+}
+
+func TestSaveCreatesExactModeDespiteUmask(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "seal.key")
+	old := syscall.Umask(0o277)
+	err := SaveState(path, State{Seq: 6, Key: fixedKey(6)})
+	syscall.Umask(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o, want 600", fi.Mode().Perm())
+	}
+}
+
 func TestSaveFailsWhenDirectoryMissing(t *testing.T) {
 	err := SaveState(filepath.Join(t.TempDir(), "nope", "seal.key"), State{})
 	if err == nil {
