@@ -4,6 +4,7 @@
 package detect
 
 import (
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +24,8 @@ const (
 	ViaPython   = "python -c"
 	ViaPerl     = "perl -e"
 	ViaNode     = "node -e"
+	ViaPipe     = "pipe"
+	ViaEcho     = "echo -e"
 )
 
 // Layer is one text found in a command. Depth 0 is the command itself;
@@ -52,11 +55,10 @@ func DefaultLimits() Limits {
 // Unwrap returns cmd as layer 0 followed by every layer found inside it,
 // breadth first: all layers of one depth come before the next depth, and
 // within a depth they follow the order of their parents and then the order
-// in which they appear in the parent. A candidate becomes a layer only if it
-// is valid UTF-8, at least 90 percent printable and not already a layer.
-// exhausted reports that a limit stopped the work, so layers may be
-// missing. Fields of lim that are not positive take their DefaultLimits
-// value.
+// in which they appear in the parent. A text becomes a layer only once and
+// only if it passes the checks admit describes. exhausted reports that a
+// limit stopped the work, so layers may be missing. Fields of lim that are
+// not positive take their DefaultLimits value.
 func Unwrap(cmd string, lim Limits) (layers []Layer, exhausted bool) {
 	def := DefaultLimits()
 	if lim.MaxDepth <= 0 {
@@ -77,21 +79,31 @@ func Unwrap(cmd string, lim Limits) (layers []Layer, exhausted bool) {
 			if r.expired() {
 				break
 			}
-			if !r.admit(c.text) {
+			text, dup, ok := r.admit(c)
+			if !ok && (!dup || len(c.then) == 0) {
 				continue
 			}
 			if n.Depth >= lim.MaxDepth {
 				r.deep = true
 				break
 			}
-			r.seen[c.text] = struct{}{}
-			r.used += len(c.text)
-			nodes = append(nodes, node{Layer: Layer{Depth: n.Depth + 1, Via: c.via, Text: c.text}, then: c.then})
+			next := node{Layer: Layer{Depth: n.Depth + 1, Via: c.via, Text: text}, then: c.then}
+			if dup {
+				// The text is already a layer, but the decoders queued after it
+				// in this pipeline must still run, or a copy of an encoded
+				// string elsewhere in the command would hide what they decode.
+				next.hidden = true
+			} else {
+				r.seen[text] = struct{}{}
+				r.used += len(text)
+			}
+			nodes = append(nodes, next)
 		}
 	}
-	layers = make([]Layer, len(nodes))
-	for i, n := range nodes {
-		layers[i] = n.Layer
+	for _, n := range nodes {
+		if !n.hidden {
+			layers = append(layers, n.Layer)
+		}
 	}
 	return layers, r.late || r.full || r.deep
 }
@@ -136,25 +148,44 @@ func (r *run) expired() bool {
 // room is how many more decoded bytes fit in MaxBytes.
 func (r *run) room() int { return r.lim.MaxBytes - r.used }
 
-func (r *run) admit(text string) bool {
-	if strings.TrimSpace(text) == "" {
-		return false
+// admit decides whether c becomes a layer and returns its final text. Text
+// from a generic scan must be valid UTF-8 and at least 90 percent printable,
+// because such scans also hit ordinary words and binary data. Text produced
+// by an explicit decoder or wrapper is what a shell would run, trailing junk
+// included, so it is sanitized instead and kept if anything visible remains.
+// dup reports text that is already a layer.
+func (r *run) admit(c cand) (text string, dup, ok bool) {
+	text = c.text
+	if !c.generic {
+		text = sanitize(text, r)
+		if r.late {
+			// sanitize stopped part way; the text is incomplete.
+			return text, false, false
+		}
 	}
-	if _, dup := r.seen[text]; dup {
-		return false
+	if _, dup = r.seen[text]; dup {
+		return text, true, false
+	}
+	if strings.TrimSpace(text) == "" {
+		return text, false, false
 	}
 	if len(text) > r.room() {
 		r.full = true
-		return false
+		return text, false, false
 	}
-	return printable(text, r)
+	if c.generic {
+		return text, false, printable(text, r)
+	}
+	return text, false, visible(text, r)
 }
 
 // node is a layer and the decoders still to apply to it: in
-// "echo X | base64 -d | rev" the base64 layer carries the rev step.
+// "echo X | base64 -d | rev" the base64 layer carries the rev step. A
+// hidden node repeats an existing layer only to run its pending decoders.
 type node struct {
 	Layer
-	then []step
+	then   []step
+	hidden bool
 }
 
 type step struct {
@@ -162,18 +193,25 @@ type step struct {
 	decode func(string, *run) (string, bool)
 }
 
-var (
-	base64Step = step{ViaBase64, decodeBase64}
-	hexStep    = step{ViaHex, decodeHex}
-	revStep    = step{ViaRev, reverseLines}
-)
+var revStep = step{ViaRev, reverseLines}
 
-// cand is a possible layer: text found at offset pos of its parent.
+func base64Step(ignoreGarbage bool) step {
+	return step{ViaBase64, func(s string, r *run) (string, bool) { return decodeBase64Tool(s, ignoreGarbage, r) }}
+}
+
+func xxdStep(plain bool, cols int) step {
+	return step{ViaHex, func(s string, r *run) (string, bool) { return xxdReverse(s, plain, cols, r) }}
+}
+
+// cand is a possible layer: text found at offset pos of its parent. generic
+// marks text found by scanning for encoded runs rather than through a
+// command that decodes or runs it.
 type cand struct {
-	via  string
-	text string
-	pos  int
-	then []step
+	via     string
+	text    string
+	pos     int
+	then    []step
+	generic bool
 }
 
 func (r *run) candidates(n node) []cand {
@@ -184,7 +222,13 @@ func (r *run) candidates(n node) []cand {
 			cs = append(cs, cand{via: s.via, text: out, pos: -1, then: n.then[1:]})
 		}
 	}
+	if n.hidden {
+		return cs
+	}
 	sc := tokenize(n.Text, r)
+	if r.late {
+		return nil
+	}
 	for _, p := range sc.pipelines {
 		if r.tick() {
 			return nil
@@ -201,6 +245,8 @@ func (r *run) candidates(n node) []cand {
 		cs = append(cs, c)
 	}
 	cs = append(cs, base64Runs(n.Text, r)...)
+	cs = append(cs, decodeCallArgs(n.Text, r)...)
+	cs = append(cs, hexRuns(n.Text, r)...)
 	return sortByPos(cs, r)
 }
 
@@ -243,16 +289,28 @@ func sortByPos(cs []cand, r *run) []cand {
 
 func (r *run) pipelineCands(p []*command, cs []cand) []cand {
 	for k, c := range p {
-		name, args := c.split()
-		if name == "" {
-			continue
-		}
-		if w, ok := wrapped(name, args); ok {
+		if w, ok := r.scriptArg(c.words); ok {
 			cs = append(cs, w)
 		}
-		if name == "printf" {
+		name, args := c.split()
+		switch name {
+		case "":
+			continue
+		case "eval":
+			if len(args) > 0 {
+				vals := make([]string, len(args))
+				for i, a := range args {
+					vals[i] = a.val
+				}
+				cs = append(cs, cand{via: ViaEval, text: strings.Join(vals, " "), pos: args[0].pos})
+			}
+		case "printf":
 			if out, numeric, ok := r.printf(args); ok && numeric {
 				cs = append(cs, cand{via: ViaPrintf, text: out, pos: c.words[0].pos})
+			}
+		case "echo":
+			if out, numeric := echoOutput(args, r); numeric {
+				cs = append(cs, cand{via: ViaEcho, text: out, pos: c.words[0].pos})
 			}
 		}
 		if d, ok := decoderFor(name, args); ok {
@@ -261,8 +319,12 @@ func (r *run) pipelineCands(p []*command, cs []cand) []cand {
 			}
 		}
 		if readsStdin(name, args) {
-			if in, ok := r.stdinOf(p, k); ok && in.redirected {
-				cs = append(cs, cand{via: ViaHeredoc, text: in.text, pos: in.pos})
+			if in, ok := r.stdinOf(p, k); ok {
+				via := ViaPipe
+				if in.redirected {
+					via = ViaHeredoc
+				}
+				cs = append(cs, cand{via: via, text: in.text, pos: in.pos})
 			}
 		}
 	}
@@ -320,13 +382,14 @@ func (r *run) stdinOf(p []*command, k int) (input, bool) {
 		switch name {
 		case "cat":
 			for _, o := range operands(args, "") {
-				if o.val != "-" {
+				if !isStdinName(o.val) {
 					return input{}, false
 				}
 			}
 			continue
 		case "echo":
-			return input{text: echoOutput(args, r), pos: argPos(prev, args)}, true
+			out, _ := echoOutput(args, r)
+			return input{text: out, pos: argPos(prev, args)}, true
 		case "printf":
 			out, _, ok := r.printf(args)
 			return input{text: out, pos: argPos(prev, args)}, ok
@@ -387,36 +450,92 @@ func isPython(name string) bool { return isVersioned(name, "python") || isVersio
 func isPerl(name string) bool   { return isVersioned(name, "perl") }
 func isNode(name string) bool   { return name == "node" || name == "nodejs" }
 
-// wrapped returns the script a shell, eval or interpreter command runs from
-// its arguments.
-func wrapped(name string, args []word) (cand, bool) {
-	var w word
-	var ok bool
-	var via string
-	switch {
-	case shells[name]:
-		w = shellScript(args)
-		ok, via = w.pos >= 0, ViaShC
-	case name == "eval":
-		if len(args) == 0 {
-			return cand{}, false
+// scriptArg finds a script passed on the command line: a shell, python,
+// perl or node word followed by its -c or -e form, or su, runuser or script
+// with -c. Every word is tried, not only the command name, so that any
+// runner (sudo, xargs, find -exec, ionice, one not known here) is covered.
+func (r *run) scriptArg(words []word) (cand, bool) {
+	for i, w := range words {
+		if r.tick() {
+			break
 		}
-		vals := make([]string, len(args))
-		for i, a := range args {
-			vals[i] = a.val
+		name := w.val[strings.LastIndexByte(w.val, '/')+1:]
+		rest := words[i+1:]
+		var x word
+		var ok bool
+		via := ViaShC
+		switch {
+		case shells[name]:
+			x = shellScript(rest)
+			ok = x.pos >= 0
+		case name == "su" || name == "runuser":
+			x, ok = optionArg(rest, 'c', "command", "gGsuw", r)
+		case name == "script":
+			x, ok = optionArg(rest, 'c', "command", "BEIOTm", r)
+		case isPython(name):
+			x, ok = pythonCode(rest)
+			via = ViaPython
+		case isPerl(name):
+			x, ok = perlCode(rest)
+			via = ViaPerl
+		case isNode(name):
+			x, ok = nodeCode(rest)
+			via = ViaNode
 		}
-		w, ok, via = word{val: strings.Join(vals, " "), pos: args[0].pos}, true, ViaEval
-	case isPython(name):
-		w, ok = pythonCode(args)
-		via = ViaPython
-	case isPerl(name):
-		w, ok = perlCode(args)
-		via = ViaPerl
-	case isNode(name):
-		w, ok = nodeCode(args)
-		via = ViaNode
+		if ok {
+			return cand{via: via, text: x.val, pos: x.pos}, true
+		}
 	}
-	return cand{via: via, text: w.val, pos: w.pos}, ok
+	return cand{}, false
+}
+
+// optionArg finds the argument of the option letter, or of --long, with
+// GNU getopt rules: options may follow operands, and withArg lists the
+// other letters that take an argument.
+func optionArg(args []word, letter byte, long, withArg string, r *run) (word, bool) {
+	for i := 0; i < len(args) && !r.tick(); i++ {
+		v := args[i].val
+		switch {
+		case v == "--":
+			return word{}, false
+		case v == "--"+long:
+			if i+1 < len(args) {
+				return args[i+1], true
+			}
+			return word{}, false
+		case strings.HasPrefix(v, "--"+long+"="):
+			return word{val: v[len(long)+3:], pos: args[i].pos}, true
+		case strings.HasPrefix(v, "--"), len(v) < 2 || v[0] != '-':
+		default:
+			for j := 1; j < len(v); j++ {
+				if v[j] == letter {
+					if j+1 < len(v) {
+						return word{val: v[j+1:], pos: args[i].pos}, true
+					}
+					if i+1 < len(args) {
+						return args[i+1], true
+					}
+					return word{}, false
+				}
+				if strings.IndexByte(withArg, v[j]) >= 0 {
+					if j+1 == len(v) {
+						i++
+					}
+					break
+				}
+			}
+		}
+	}
+	return word{}, false
+}
+
+// isStdinName reports an operand that names standard input.
+func isStdinName(s string) bool {
+	switch s {
+	case "-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0":
+		return true
+	}
+	return false
 }
 
 var noWord = word{pos: -1}
@@ -434,7 +553,7 @@ func shellScript(args []word) word {
 			}
 			return noWord
 		case strings.HasPrefix(v, "--"):
-			if v == "--rcfile" || v == "--init-file" {
+			if longWithArg[v] {
 				i++
 			}
 		case len(v) > 1 && (v[0] == '-' || v[0] == '+'):
@@ -463,6 +582,9 @@ func pythonCode(args []word) (word, bool) {
 			return word{}, false
 		}
 		if v[1] == '-' {
+			if longWithArg[v] {
+				i++
+			}
 			continue
 		}
 		for j := 1; j < len(v); j++ {
@@ -536,7 +658,7 @@ func nodeCode(args []word) (word, bool) {
 			return word{}, false
 		case strings.HasPrefix(v, "--eval=") || strings.HasPrefix(v, "--print="):
 			return word{val: v[strings.IndexByte(v, '=')+1:], pos: args[i].pos}, true
-		case v == "-r" || v == "--require" || v == "--import":
+		case v == "-r" || longWithArg[v]:
 			i++
 		case strings.HasPrefix(v, "--"):
 		case len(v) > 1 && v[0] == '-':
@@ -585,7 +707,7 @@ func readsStdin(name string, args []word) bool {
 		return false
 	}
 	ops := operands(args, withArg)
-	return len(ops) == 0 || ops[0].val == "-"
+	return len(ops) == 0 || isStdinName(ops[0].val)
 }
 
 func hasShortFlag(args []word, f byte) bool {
@@ -607,6 +729,12 @@ func hasWord(args []word, s string) bool {
 	return false
 }
 
+// longWithArg lists the long options of the shells and interpreters
+// handled here that take the next word as their argument.
+var longWithArg = map[string]bool{
+	"--rcfile": true, "--init-file": true, "--check-hash-based-pycs": true, "--require": true, "--import": true,
+}
+
 // operands returns the words of args that are not options. withArg lists
 // the single-letter options that take the next word as their argument.
 func operands(args []word, withArg string) []word {
@@ -617,7 +745,7 @@ func operands(args []word, withArg string) []word {
 			return append(out, args[i+1:]...)
 		}
 		if len(v) > 1 && v[0] == '-' {
-			if len(v) == 2 && strings.IndexByte(withArg, v[1]) >= 0 {
+			if len(v) == 2 && strings.IndexByte(withArg, v[1]) >= 0 || longWithArg[v] {
 				i++
 			}
 			continue
@@ -637,61 +765,87 @@ type decoder struct {
 func decoderFor(name string, args []word) (decoder, bool) {
 	switch name {
 	case "base64":
-		if !hasShortFlag(args, 'd') && !hasShortFlag(args, 'D') && !hasWord(args, "--decode") {
+		if !hasShortFlag(args, 'd') && !hasShortFlag(args, 'D') && !hasLongPrefix(args, "--decode") {
 			return decoder{}, false
 		}
-		if ops := operands(args, "w"); len(ops) > 0 && ops[0].val != "-" {
+		if ops := operands(args, "w"); len(ops) > 0 && !isStdinName(ops[0].val) {
 			return decoder{}, false
 		}
-		return decoder{step: base64Step}, true
+		return decoder{step: base64Step(hasShortFlag(args, 'i') || hasLongPrefix(args, "--ignore-garbage"))}, true
 	case "openssl":
 		b64 := len(args) > 0 && args[0].val == "base64" || hasWord(args, "-base64") || hasWord(args, "-a")
 		if !b64 || !hasWord(args, "-d") || hasWord(args, "-in") {
 			return decoder{}, false
 		}
-		return decoder{step: base64Step}, true
+		return decoder{step: base64Step(false)}, true
 	case "xxd":
-		if !xxdRevertPlain(args) {
+		rev, plain, cols := xxdFlags(args)
+		if !rev {
 			return decoder{}, false
 		}
+		st := xxdStep(plain, cols)
 		ops := operands(args, "cglson")
-		if len(ops) == 0 || ops[0].val == "-" {
-			return decoder{step: hexStep}, true
+		if len(ops) == 0 || isStdinName(ops[0].val) {
+			return decoder{step: st}, true
 		}
-		if isHexText(ops[0].val) {
-			return decoder{step: hexStep, arg: &ops[0]}, true
+		if plain && isHexText(ops[0].val) {
+			return decoder{step: st, arg: &ops[0]}, true
 		}
 		return decoder{}, false
 	case "rev":
-		if ops := operands(args, ""); len(ops) == 0 || len(ops) == 1 && ops[0].val == "-" {
+		if ops := operands(args, ""); len(ops) == 0 || len(ops) == 1 && isStdinName(ops[0].val) {
 			return decoder{step: revStep}, true
 		}
 	}
 	return decoder{}, false
 }
 
-// xxdRevertPlain reports -r and -p, which xxd also accepts as -revert,
-// -plain, -ps, -postscript or clustered as -rp.
-func xxdRevertPlain(args []word) bool {
-	var rev, plain bool
+// hasLongPrefix reports a word that is long option full or, as getopt
+// accepts, an unambiguous prefix of it such as --d for --decode.
+func hasLongPrefix(args []word, full string) bool {
 	for _, a := range args {
+		if len(a.val) > 2 && strings.HasPrefix(full, a.val) {
+			return true
+		}
+	}
+	return false
+}
+
+// xxdFlags reads the options xxd -r depends on: -r (also -revert), -p
+// (also -ps, -postscript, -plain, or clustered as -rp) and the column count
+// that limits each line of a reverted dump (-c N, -cN, -cols N).
+func xxdFlags(args []word) (rev, plain bool, cols int) {
+	cols = 16
+	for i, a := range args {
 		v, ok := strings.CutPrefix(a.val, "-")
 		if !ok {
 			continue
 		}
-		switch v {
-		case "revert":
+		switch {
+		case v == "revert":
 			rev = true
-		case "plain", "postscript", "ps":
+		case v == "plain" || v == "postscript" || v == "ps":
 			plain = true
-		default:
-			if len(v) <= 2 {
-				rev = rev || strings.IndexByte(v, 'r') >= 0
-				plain = plain || strings.IndexByte(v, 'p') >= 0
+		case v == "c" || v == "cols":
+			if i+1 < len(args) {
+				cols = colsValue(args[i+1].val, cols)
 			}
+		case strings.HasPrefix(v, "c"):
+			cols = colsValue(v[1:], cols)
+		case len(v) <= 2:
+			rev = rev || strings.IndexByte(v, 'r') >= 0
+			plain = plain || strings.IndexByte(v, 'p') >= 0
 		}
 	}
-	return rev && plain
+	return rev, plain, cols
+}
+
+func colsValue(s string, def int) int {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 256 {
+		return def
+	}
+	return n
 }
 
 // split skips assignments, reserved words and commands that run another
@@ -711,11 +865,12 @@ func (c *command) split() (name string, args []word) {
 var precommands = map[string]string{
 	"sudo": "ughpCDrtUT", "doas": "uC", "env": "uCS", "exec": "a", "command": "", "builtin": "",
 	"nohup": "", "nice": "n", "time": "fo", "timeout": "sk", "stdbuf": "ioe", "setsid": "",
-	"busybox": "", "chroot": "",
+	"busybox": "", "chroot": "", "ionice": "cnpP", "chrt": "", "taskset": "", "unbuffer": "",
+	"flock": "wE",
 }
 
 // positionals counts the operands a precommand takes before the command.
-var positionals = map[string]int{"timeout": 1, "chroot": 1}
+var positionals = map[string]int{"timeout": 1, "chroot": 1, "chrt": 1, "taskset": 1, "flock": 1}
 
 var reserved = map[string]bool{
 	"!": true, "{": true, "if": true, "then": true, "else": true, "elif": true,

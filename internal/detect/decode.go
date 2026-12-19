@@ -36,8 +36,192 @@ func printable(s string, r *run) bool {
 	return n > 0 && bad*10 <= n
 }
 
+// sanitize makes the output of an explicit decoder or wrapper safe to keep
+// as a layer: invalid UTF-8 becomes U+FFFD and C0 controls other than tab
+// and newline are dropped.
+func sanitize(s string, r *run) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	changed, inBad := false, false
+	for i := 0; i < len(s); {
+		if r.tick() {
+			break
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case c == utf8.RuneError && size == 1:
+			// One replacement per run of invalid bytes, as strings.ToValidUTF8.
+			if !inBad {
+				b.WriteRune(utf8.RuneError)
+			}
+			changed, inBad = true, true
+		case isDroppedControl(c):
+			changed, inBad = true, false
+		default:
+			b.WriteString(s[i : i+size])
+			inBad = false
+		}
+		i += size
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+func isDroppedControl(c rune) bool { return c < 0x20 && c != '\t' && c != '\n' }
+
+// visible reports whether s has a printable character other than space or
+// U+FFFD.
+func visible(s string, r *run) bool {
+	for _, c := range s {
+		if r.tick() {
+			return false
+		}
+		if unicode.IsPrint(c) && !unicode.IsSpace(c) && c != utf8.RuneError {
+			return true
+		}
+	}
+	return false
+}
+
+// base64Value returns the value of a base64 digit in the standard or the
+// URL-safe alphabet, or -1.
+func base64Value(c byte) int {
+	switch {
+	case 'A' <= c && c <= 'Z':
+		return int(c - 'A')
+	case 'a' <= c && c <= 'z':
+		return int(c-'a') + 26
+	case '0' <= c && c <= '9':
+		return int(c-'0') + 52
+	case c == '+' || c == '-':
+		return 62
+	case c == '/' || c == '_':
+		return 63
+	}
+	return -1
+}
+
+// decodeBase64Tool decodes as GNU base64 -d does: it writes what it decoded
+// before the first invalid byte, decodes a final partial group, and starts
+// a new group after padding; with ignoreGarbage (-i) it skips invalid bytes
+// instead. It also skips whitespace and accepts the URL-safe alphabet,
+// where base64 -d would stop: that only adds text after what the tool
+// prints, never changes it.
+func decodeBase64Tool(s string, ignoreGarbage bool, r *run) (string, bool) {
+	out := make([]byte, 0, len(s)/4*3+3)
+	var q [4]byte
+	n := 0
+	flush := func() {
+		switch n {
+		case 2:
+			out = append(out, q[0]<<2|q[1]>>4)
+		case 3:
+			out = append(out, q[0]<<2|q[1]>>4, q[1]<<4|q[2]>>2)
+		case 4:
+			out = append(out, q[0]<<2|q[1]>>4, q[1]<<4|q[2]>>2, q[2]<<6|q[3])
+		}
+		n = 0
+	}
+scan:
+	for i := 0; i < len(s); i++ {
+		if r.tick() {
+			return "", false
+		}
+		c := s[i]
+		v := base64Value(c)
+		switch {
+		case v >= 0:
+			q[n] = byte(v & 0x3f)
+			n++
+			if n == 4 {
+				flush()
+			}
+		case c == '=':
+			flush()
+		case isSpace(c) || ignoreGarbage:
+		default:
+			break scan
+		}
+	}
+	flush()
+	return string(out), len(out) > 0
+}
+
+// xxdReverse follows the loop xxd -r uses to read hex (huntype in xxd.c),
+// without its seeks. In plain mode (-p) whitespace is skipped; otherwise
+// each line is an offset, then at most cols bytes of hex. Leading garbage
+// on a line is ignored, a non-hex byte breaks a pending digit pair, and
+// three non-hex bytes in a row end the line.
+func xxdReverse(s string, plain bool, cols int, r *run) (string, bool) {
+	var out []byte
+	n1, n2, n3 := -1, 0, 0
+	p := cols
+	ignore := true
+	for i := 0; i < len(s); i++ {
+		if r.tick() {
+			return "", false
+		}
+		c := s[i]
+		if c == '\r' || plain && (c == ' ' || c == '\n' || c == '\t') {
+			continue
+		}
+		n3, n2, n1 = n2, n1, hexNibble(c)
+		if n1 < 0 && ignore {
+			continue
+		}
+		ignore = false
+		if !plain && p >= cols {
+			if n1 < 0 {
+				p = 0
+			}
+			continue
+		}
+		switch {
+		case n1 >= 0 && n2 >= 0:
+			out = append(out, byte((n2<<4|n1)&0xff))
+			n1 = -1
+			if !plain {
+				if p++; p >= cols {
+					i, c = skipLine(s, i)
+				}
+			}
+		case n1 < 0 && n2 < 0 && n3 < 0:
+			i, c = skipLine(s, i)
+		}
+		if c == '\n' {
+			p = cols
+			ignore = true
+		}
+	}
+	return string(out), len(out) > 0
+}
+
+// skipLine returns the offset of the newline that ends the line holding
+// offset i, and the byte there, or len(s) and 0.
+func skipLine(s string, i int) (int, byte) {
+	if k := strings.IndexByte(s[i:], '\n'); k >= 0 {
+		return i + k, '\n'
+	}
+	return len(s), 0
+}
+
+func hexNibble(c byte) int {
+	switch {
+	case '0' <= c && c <= '9':
+		return int(c - '0')
+	case 'a' <= c && c <= 'f':
+		return int(c-'a') + 10
+	case 'A' <= c && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
+}
+
 // decodeBase64 decodes standard or URL-safe base64 with or without
-// padding, ignoring whitespace as base64 -d does with wrapped input.
+// padding, ignoring whitespace. It is strict, for the generic scans: any
+// other byte fails the decode.
 func decodeBase64(s string, r *run) (string, bool) {
 	b := make([]byte, 0, len(s))
 	for i := 0; i < len(s); i++ {
@@ -116,9 +300,7 @@ func decodeHex(s string, r *run) (string, bool) {
 
 // reverseLines reverses the characters of each line, as rev does.
 func reverseLines(s string, r *run) (string, bool) {
-	if !utf8.ValidString(s) {
-		return "", false
-	}
+	s = strings.ToValidUTF8(s, "\uFFFD")
 	var b strings.Builder
 	b.Grow(len(s))
 	for line := range strings.SplitAfterSeq(s, "\n") {
@@ -146,10 +328,13 @@ type escMode uint8
 const (
 	escANSI   escMode = iota // $'...'
 	escFormat                // printf format strings
-	escEcho                  // echo -e and printf %b arguments
+	escEcho                  // echo -e
+	escB                     // printf %b arguments
 )
 
-// unescape expands the backslash escapes of s as mode reads them. numeric
+// unescape expands the backslash escapes of s as mode reads them. Octal is
+// \nnn in $'...' and printf formats, only \0nnn for echo -e, and either
+// for printf %b, as bash reads them. numeric
 // reports an escape that names a character by its code, the form used to
 // hide text; stop reports the \c that ends echo output.
 func unescape(s string, mode escMode, r *run) (out string, numeric, stop bool) {
@@ -190,7 +375,7 @@ func unescape(s string, mode escMode, r *run) (out string, numeric, stop bool) {
 			b = append(b, e)
 		case 'c':
 			switch {
-			case mode == escEcho:
+			case mode == escEcho || mode == escB:
 				return string(b), numeric, true
 			case mode == escANSI && i < len(s):
 				b = append(b, s[i]&0x1f)
@@ -220,11 +405,11 @@ func unescape(s string, mode escMode, r *run) (out string, numeric, stop bool) {
 			i += n
 			numeric = numeric || n > 0
 		case '0', '1', '2', '3', '4', '5', '6', '7':
-			if mode == escEcho {
-				if e != '0' {
-					b = append(b, '\\', e)
-					continue
-				}
+			if mode == escEcho && e != '0' {
+				b = append(b, '\\', e)
+				continue
+			}
+			if mode == escEcho || mode == escB && e == '0' {
 				v, n := digitsValue(s[i:], 3, 8)
 				b = append(b, byte(v&0xff))
 				i += n
@@ -320,7 +505,7 @@ rounds:
 			case '%':
 				b = append(b, '%')
 			case 'b':
-				s, num, stop := unescape(arg(), escEcho, r)
+				s, num, stop := unescape(arg(), escB, r)
 				b = append(b, s...)
 				numeric = numeric || num
 				if stop {
@@ -348,8 +533,9 @@ rounds:
 	return string(b), numeric, true
 }
 
-// echoOutput returns what echo prints for args, honouring -n, -e and -E.
-func echoOutput(args []word, r *run) string {
+// echoOutput returns what echo prints for args, honouring -n, -e and -E,
+// and whether an escape named a character by its code.
+func echoOutput(args []word, r *run) (out string, numeric bool) {
 	esc := false
 	i := 0
 	for ; i < len(args); i++ {
@@ -370,11 +556,11 @@ func echoOutput(args []word, r *run) string {
 	for _, a := range args[i:] {
 		vals = append(vals, a.val)
 	}
-	s := strings.Join(vals, " ")
+	out = strings.Join(vals, " ")
 	if esc {
-		s, _, _ = unescape(s, escEcho, r)
+		out, numeric, _ = unescape(out, escEcho, r)
 	}
-	return s
+	return out, numeric
 }
 
 // shellSafe holds the bytes that need no quoting in a shell word.
@@ -474,15 +660,25 @@ func hexRunLayer(text string, spans []span, r *run) (cand, bool) {
 	if first < 0 {
 		return cand{}, false
 	}
-	return cand{via: ViaHex, text: b.String(), pos: first}, true
+	return cand{via: ViaHex, text: b.String(), pos: first, generic: true}, true
 }
 
 // urlStop ends a token for urlLayer: whitespace, quotes and shell
 // operators.
 const urlStop = " \t\n\r'\"`;|&<>()"
 
-// urlLayer is text with every token holding at least minURLEscapes %XX
-// escapes decoded in place.
+// isUnreserved reports the characters RFC 3986 never needs to escape; an
+// escape of one of them only hides text.
+func isUnreserved(c byte) bool {
+	return isAlnum(c) || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+func isAlnum(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9'
+}
+
+// urlLayer is text with %XX escapes decoded in place, in every token that
+// has at least minURLEscapes of them or escapes an unreserved character.
 func urlLayer(text string, r *run) (cand, bool) {
 	var b strings.Builder
 	first := -1
@@ -497,14 +693,17 @@ func urlLayer(text string, r *run) (cand, bool) {
 		}
 		j := i
 		escapes := 0
+		hiding := false
 		for j < len(text) && strings.IndexByte(urlStop, text[j]) < 0 && !r.tick() {
 			if text[j] == '%' && j+2 < len(text) && isHexDigit(text[j+1]) && isHexDigit(text[j+2]) {
 				escapes++
+				v, _ := digitsValue(text[j+1:], 2, 16)
+				hiding = hiding || isUnreserved(byte(v&0xff))
 			}
 			j++
 		}
 		tok := text[i:j]
-		if escapes < minURLEscapes {
+		if escapes < minURLEscapes && !hiding {
 			b.WriteString(tok)
 			i = j
 			continue
@@ -527,15 +726,19 @@ func urlLayer(text string, r *run) (cand, bool) {
 	if first < 0 {
 		return cand{}, false
 	}
-	return cand{via: ViaURL, text: b.String(), pos: first}, true
+	return cand{via: ViaURL, text: b.String(), pos: first, generic: true}, true
 }
 
 func isBase64Char(c byte) bool {
-	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '+' || c == '/' || c == '-' || c == '_'
+	return isAlnum(c) || c == '+' || c == '/' || c == '-' || c == '_'
 }
 
+// minPaddedBase64 is the shortest padded run decoded on sight: padding is
+// a strong sign of base64, so shorter runs than minBase64Run qualify.
+const minPaddedBase64 = 8
+
 // base64Runs decodes every run of at least minBase64Run base64 characters
-// in text, wherever it appears.
+// in text, and every correctly padded run of at least minPaddedBase64.
 func base64Runs(text string, r *run) []cand {
 	var out []cand
 	for i := 0; i < len(text); {
@@ -554,14 +757,100 @@ func base64Runs(text string, r *run) []cand {
 		for end < len(text) && end-j < 2 && text[end] == '=' {
 			end++
 		}
-		if j-i >= minBase64Run {
+		padded := end > j && end-i >= minPaddedBase64 && (end-i)%4 == 0 && (end == len(text) || !isAlnum(text[end]))
+		if j-i >= minBase64Run || padded {
 			if (j-i)*3/4 > r.room() {
 				r.full = true
 			} else if s, ok := decodeBase64(text[i:end], r); ok {
-				out = append(out, cand{via: ViaBase64, text: s, pos: i})
+				out = append(out, cand{via: ViaBase64, text: s, pos: i, generic: true})
 			}
 		}
 		i = end
 	}
 	return out
 }
+
+// decodeCalls name functions that decode base64, in lower case.
+var decodeCalls = []string{"b64decode", "atob", "base64.decode", "frombase64string"}
+
+// decodeCallArgs decodes the quoted base64 argument of a call to one of
+// decodeCalls, however short.
+func decodeCallArgs(text string, r *run) []cand {
+	lower := []byte(text)
+	for i, c := range lower {
+		if r.tick() {
+			return nil
+		}
+		if 'A' <= c && c <= 'Z' {
+			lower[i] = c + 'a' - 'A'
+		}
+	}
+	var out []cand
+	for _, name := range decodeCalls {
+		for from := 0; from < len(lower) && !r.tick(); {
+			k := bytes.Index(lower[from:], []byte(name))
+			if k < 0 {
+				break
+			}
+			j := from + k + len(name)
+			from = j
+			if name == "base64.decode" && bytes.HasPrefix(lower[j:], []byte("64")) {
+				j += 2
+			}
+			for j < len(text) && (text[j] == ' ' || text[j] == '(') {
+				j++
+			}
+			if j+1 < len(text) && (text[j] == 'b' || text[j] == 'B') && strings.IndexByte("'\"", text[j+1]) >= 0 {
+				j++
+			}
+			if j >= len(text) || strings.IndexByte("'\"`", text[j]) < 0 {
+				continue
+			}
+			start := j + 1
+			end := start
+			for end < len(text) && (isBase64Char(text[end]) || text[end] == '=') {
+				end++
+			}
+			if end-start < 4 {
+				continue
+			}
+			if s, ok := decodeBase64(text[start:end], r); ok {
+				out = append(out, cand{via: ViaBase64, text: s, pos: start, generic: true})
+			}
+		}
+	}
+	return out
+}
+
+// minHexRun is the shortest run of bare hex digits decoded on sight.
+const minHexRun = 16
+
+// hexRuns decodes every even run of at least minHexRun hex digits that
+// stands alone or follows 0x, such as the argument of bytes.fromhex.
+func hexRuns(text string, r *run) []cand {
+	var out []cand
+	for i := 0; i < len(text); {
+		if r.tick() {
+			break
+		}
+		if !isHexDigit(text[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(text) && isHexDigit(text[j]) && !r.tick() {
+			j++
+		}
+		alone := (i == 0 || !isWordByte(text[i-1]) || i >= 2 && text[i-2] == '0' && (text[i-1] == 'x' || text[i-1] == 'X')) &&
+			(j == len(text) || !isWordByte(text[j]))
+		if alone && j-i >= minHexRun && (j-i)%2 == 0 {
+			if s, ok := decodeHex(text[i:j], r); ok {
+				out = append(out, cand{via: ViaHex, text: s, pos: i, generic: true})
+			}
+		}
+		i = j
+	}
+	return out
+}
+
+func isWordByte(c byte) bool { return isAlnum(c) || c == '_' }
