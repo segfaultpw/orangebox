@@ -13,22 +13,28 @@ import (
 	"github.com/segfaultpw/orangebox/internal/store"
 )
 
-// DefaultHeartbeat is the daemon's heartbeat interval, used when
-// Options.Heartbeat is not set.
-const DefaultHeartbeat = 60 * time.Second
+const (
+	// DefaultHeartbeat is the daemon's heartbeat interval, used when
+	// Options.Heartbeat is not set.
+	DefaultHeartbeat = 60 * time.Second
+	// DefaultMaxRatchet is used when Options.MaxRatchet is zero.
+	DefaultMaxRatchet uint64 = 1 << 28
+)
 
 const (
 	// maxListed caps Report.Breaks and Report.BadMACs so a log of garbage
 	// cannot exhaust memory; the counts stay exact.
 	maxListed = 1000
-	// checkpointEvery spaces the saved ratchet keys, so an entry whose seq
-	// goes backwards costs at most this many steps instead of a walk from
-	// the root.
+	// checkpointEvery is the initial spacing of saved ratchet keys, so an
+	// entry whose seq goes backwards costs a bounded number of steps instead
+	// of a walk from the root.
 	checkpointEvery = 4096
+	// maxCheckpoints bounds checkpoint memory; past it every other key is
+	// dropped and the spacing doubles.
+	maxCheckpoints = 1 << 16
 	// maxJump bounds how far one entry may move the ratchet ahead of the
 	// last checked entry. The store never skips more than a crash leaves
-	// behind, and an unbounded jump to a forged seq near 2^64 would stall
-	// verification.
+	// behind, so a longer jump is a forgery, rejected without ratcheting.
 	maxJump = 1 << 24
 )
 
@@ -40,10 +46,18 @@ type Options struct {
 	Roots     []seal.Key
 	Heartbeat time.Duration    // DefaultHeartbeat when zero or negative
 	Now       func() time.Time // time.Now when nil
+	// MaxRatchet caps the ratchet steps spent on seqs the log does not hold
+	// in order: the start of a pruned history, later jumps ahead, and seqs
+	// that go backwards. Consecutive entries cost nothing from it, so an
+	// honest log whose history starts at or below MaxRatchet + 1 always
+	// verifies. A log that needs more fails, because anyone who can write
+	// the log could otherwise make verification run for years.
+	// DefaultMaxRatchet when zero.
+	MaxRatchet uint64
 }
 
-// Gap is a pause of more than three heartbeats between consecutive entries.
-// Clean means the entry before it is daemon_stop or suspend.
+// Gap is a pause of more than three heartbeats after the latest time seen so
+// far. Clean means the entry before it is daemon_stop or suspend.
 type Gap struct {
 	AfterSeq uint64
 	From, To time.Time
@@ -52,19 +66,27 @@ type Gap struct {
 
 // Break is one place where the hash chain does not hold. Seq is the entry
 // that does not follow from the one before it; for a line that cannot be
-// read it is the seq that should have come next, or 0 when that is unknown.
+// read it is the seq that should have come next. Seq is 0 when there is no
+// usable seq: a second unreadable line in a row, or an entry with seq 0.
 type Break struct {
 	Seq    uint64
 	Reason string
 }
 
 // Report is the result of Run.
+//
+// The flags and counts (ChainOK, BreakCount, MACOK, BadMACCount,
+// SeqZeroEntries) are authoritative. A seq field is 0 when there is nothing
+// to name: ChainBreakSeq is 0 when the first break has no usable seq (see
+// Break). MACBadSeq is never 0 when BadMACCount is not, because entries with
+// seq 0 are chain breaks and are not MAC-checked.
 type Report struct {
-	Entries         uint64 // readable entries
+	Entries         uint64 // readable entries, including those with seq 0
 	FirstSeq        uint64 // where the history starts
 	FirstTS, LastTS time.Time
 	LastSeq         uint64
 	LastAge         time.Duration // Now minus LastTS; negative when LastTS is in the future
+	SeqZeroEntries  uint64
 
 	ChainOK       bool
 	ChainBreakSeq uint64 // the first break
@@ -73,22 +95,26 @@ type Report struct {
 	BreakCount    uint64
 
 	MACChecked  bool
-	MACOK       bool   // meaningful only when MACChecked
+	MACOK       bool   // no MAC failed; meaningful only when MACChecked
 	MACBadSeq   uint64 // the first entry whose MAC does not verify
 	BadMACs     []uint64
 	BadMACCount uint64
 	// MACUncheckedFrom is the first seq whose MAC was not checked because
 	// the log has more rekeys than Options.Roots supplied, or 0.
 	MACUncheckedFrom uint64
+	// MACBudgetExhaustedAt is the seq at which MaxRatchet ran out and MAC
+	// checking stopped, or 0. MACBudgetReason explains it.
+	MACBudgetExhaustedAt uint64
+	MACBudgetReason      string
 
 	Gaps   []Gap
 	Rekeys []uint64 // seqs of rekey entries
 }
 
 // OK reports whether the chain holds and, when MACs were checked, all of
-// them verify.
+// them verify within the MaxRatchet budget.
 func (r Report) OK() bool {
-	return r.ChainOK && (!r.MACChecked || r.MACOK)
+	return r.ChainOK && (!r.MACChecked || (r.MACOK && r.MACBudgetExhaustedAt == 0))
 }
 
 // Run verifies the log in o.Dir. Damage and tampering are described in the
@@ -105,9 +131,13 @@ func Run(o Options) (Report, error) {
 	if now == nil {
 		now = time.Now
 	}
+	budget := o.MaxRatchet
+	if budget == 0 {
+		budget = DefaultMaxRatchet
+	}
 	v := &verifier{maxPause: 3 * hb, r: Report{ChainOK: true}}
 	if len(o.Roots) > 0 {
-		v.mac = newMACChecker(o.Roots)
+		v.mac = newMACChecker(o.Roots, budget)
 		v.r.MACChecked = true
 	}
 	for rec, err := range store.Read(o.Dir) {
@@ -135,13 +165,18 @@ type verifier struct {
 	r        Report
 	mac      *macChecker
 
-	// linked is false before the first entry and after an unreadable line,
-	// where there is no previous entry to check against.
+	// linked is false before the first entry and after an unusable line,
+	// where there is no previous entry to check prev and seq against.
+	// skipped counts the unusable lines since the last usable entry, so the
+	// seq after them can still be checked for missing entries.
 	linked   bool
+	havePrev bool
 	prevSeq  uint64
 	prevHash string
+	skipped  uint64
 
 	timed    bool
+	maxTS    time.Time
 	timeSeq  uint64
 	timeKind entry.Kind
 }
@@ -149,7 +184,13 @@ type verifier struct {
 func (v *verifier) entry(rec store.Record) {
 	b := rec.Body
 	v.r.Entries++
-	if v.r.Entries == 1 {
+	if b.Seq == 0 {
+		v.r.SeqZeroEntries++
+		v.chainBreak(0, fmt.Sprintf("an entry in %s has seq 0", rec.Segment))
+		v.unusable()
+		return
+	}
+	if v.r.FirstSeq == 0 {
 		v.r.FirstSeq = b.Seq
 	}
 	v.r.LastSeq = b.Seq
@@ -157,14 +198,17 @@ func (v *verifier) entry(rec store.Record) {
 	switch {
 	case !rec.Line.HashOK():
 		v.chainBreak(b.Seq, fmt.Sprintf("entry %d in %s does not match its hash", b.Seq, rec.Segment))
-	case b.Seq == 0:
-		v.chainBreak(0, fmt.Sprintf("an entry in %s has seq 0", rec.Segment))
 	case tsErr != nil:
 		v.chainBreak(b.Seq, fmt.Sprintf("entry %d in %s has an invalid time %q", b.Seq, rec.Segment, b.TS))
 	case v.linked && b.Seq != v.prevSeq+1:
 		v.chainBreak(b.Seq, fmt.Sprintf("seq %d follows seq %d in %s", b.Seq, v.prevSeq, rec.Segment))
 	case v.linked && b.Prev != v.prevHash:
 		v.chainBreak(b.Seq, fmt.Sprintf("entry %d in %s does not link to entry %d", b.Seq, rec.Segment, v.prevSeq))
+	case !v.linked && v.havePrev && b.Seq <= v.prevSeq:
+		v.chainBreak(b.Seq, fmt.Sprintf("seq %d follows seq %d and %s in %s", b.Seq, v.prevSeq, unusableLines(v.skipped), rec.Segment))
+	case !v.linked && v.havePrev && b.Seq-v.prevSeq-1 > v.skipped:
+		v.chainBreak(b.Seq, fmt.Sprintf("seq %d follows seq %d and %s in %s: %s missing",
+			b.Seq, v.prevSeq, unusableLines(v.skipped), rec.Segment, missingEntries(b.Seq-v.prevSeq-1-v.skipped)))
 	}
 	if tsErr == nil {
 		v.observeTime(b, ts)
@@ -175,16 +219,21 @@ func (v *verifier) entry(rec store.Record) {
 	if v.mac != nil {
 		v.checkMAC(rec)
 	}
-	v.linked, v.prevSeq, v.prevHash = true, b.Seq, rec.Line.Hash
+	v.linked, v.havePrev, v.prevSeq, v.prevHash, v.skipped = true, true, b.Seq, rec.Line.Hash, 0
 }
 
 func (v *verifier) unreadable(le *store.LineError) {
-	if !v.linked {
+	if v.linked {
+		v.chainBreak(v.prevSeq+1, fmt.Sprintf("%s line %d cannot be read after seq %d: %v", le.Segment, le.Line, v.prevSeq, le.Err))
+	} else {
 		v.chainBreak(0, fmt.Sprintf("%s line %d cannot be read: %v", le.Segment, le.Line, le.Err))
-		return
 	}
-	v.chainBreak(v.prevSeq+1, fmt.Sprintf("%s line %d cannot be read after seq %d: %v", le.Segment, le.Line, v.prevSeq, le.Err))
+	v.unusable()
+}
+
+func (v *verifier) unusable() {
 	v.linked = false
+	v.skipped++
 }
 
 func (v *verifier) chainBreak(seq uint64, reason string) {
@@ -197,27 +246,41 @@ func (v *verifier) chainBreak(seq uint64, reason string) {
 	}
 }
 
+// Gaps are measured from the latest time seen, so a clock that steps back
+// and is then corrected does not look like lost time.
 func (v *verifier) observeTime(b entry.Body, ts time.Time) {
-	if !v.timed {
-		v.r.FirstTS = ts
-	} else if ts.Sub(v.r.LastTS) > v.maxPause {
+	switch {
+	case !v.timed:
+		v.r.FirstTS, v.maxTS = ts, ts
+	case ts.Sub(v.maxTS) > v.maxPause:
 		v.r.Gaps = append(v.r.Gaps, Gap{
 			AfterSeq: v.timeSeq,
-			From:     v.r.LastTS,
+			From:     v.maxTS,
 			To:       ts,
 			Clean:    v.timeKind == entry.KindDaemonStop || v.timeKind == entry.KindSuspend,
 		})
+	}
+	if ts.After(v.maxTS) {
+		v.maxTS = ts
 	}
 	v.timed, v.timeSeq, v.timeKind = true, b.Seq, b.Kind
 	v.r.LastTS = ts
 }
 
 func (v *verifier) checkMAC(rec store.Record) {
-	if v.mac.exhausted {
+	if v.mac.exhausted || v.r.MACBudgetExhaustedAt != 0 {
 		return
 	}
 	seq := rec.Body.Seq
-	if key, ok := v.mac.keyFor(seq); !ok || !rec.Line.MACOK(key) {
+	key, res := v.mac.keyFor(seq)
+	switch {
+	case res == keyOverBudget:
+		v.r.MACBudgetExhaustedAt = seq
+		v.r.MACBudgetReason = fmt.Sprintf(
+			"the log claims an implausible sequence jump to seq %d, more than the MaxRatchet budget of %d ratchet steps allows; MACs from seq %d on were not checked",
+			seq, v.mac.total, seq)
+		return
+	case res == keyImpossible || !rec.Line.MACOK(key):
 		if v.r.BadMACCount == 0 {
 			v.r.MACBadSeq = seq
 		}
@@ -231,69 +294,121 @@ func (v *verifier) checkMAC(rec store.Record) {
 	}
 }
 
-// macChecker derives the key each entry should be sealed with: the current
-// root ratcheted from the seq it starts at.
+type keyResult int
+
+const (
+	keyOK keyResult = iota
+	keyImpossible
+	keyOverBudget
+)
+
 type macChecker struct {
 	roots     []seal.Key
 	idx       int
 	exhausted bool
+	budget    uint64
+	total     uint64
 
-	base    uint64     // the seq roots[idx] seals
-	marks   []seal.Key // marks[i] seals base + i*checkpointEvery
-	cur     seal.Key
-	curSeq  uint64
-	started bool
+	base     uint64
+	every    uint64
+	maxMarks int
+	marks    []seal.Key // marks[i] seals base + i*every
+	cur      seal.Key
+	curSeq   uint64
+	next     uint64 // seq after the last entry checked, reachable without spending budget
+	bounded  bool
 }
 
-func newMACChecker(roots []seal.Key) *macChecker {
-	m := &macChecker{roots: roots}
-	m.start(roots[0], 1)
+func newMACChecker(roots []seal.Key, budget uint64) *macChecker {
+	m := &macChecker{roots: roots, budget: budget, total: budget, maxMarks: maxCheckpoints}
+	m.start(roots[0], 1, false)
 	return m
 }
 
-func (m *macChecker) start(root seal.Key, base uint64) {
-	m.base, m.cur, m.curSeq, m.started = base, root, base, false
-	m.marks = []seal.Key{root}
+// Only the first root may face a long first jump, from pruned history. After
+// a rekey the store seals the next entry at exactly base, so maxJump applies
+// from the start.
+func (m *macChecker) start(root seal.Key, base uint64, bounded bool) {
+	m.base, m.cur, m.curSeq, m.next, m.bounded = base, root, base, base, bounded
+	m.every = checkpointEvery
+	m.marks = append(m.marks[:0], root)
 }
 
-// keyFor returns the key for seq under the current root, or false when no
-// entry the store wrote could hold seq: it lies before the root's first seq,
-// or too far past the last checked entry. The first entry under a root may
-// be any distance ahead, because history may have been pruned.
-func (m *macChecker) keyFor(seq uint64) (seal.Key, bool) {
+func (m *macChecker) keyFor(seq uint64) (seal.Key, keyResult) {
 	if seq < m.base {
-		return seal.Key{}, false
+		return seal.Key{}, keyImpossible
 	}
 	if seq < m.curSeq {
 		off := seq - m.base
-		k := m.marks[off/checkpointEvery]
-		for range off % checkpointEvery {
+		steps := off % m.every
+		if !m.spend(steps) {
+			return seal.Key{}, keyOverBudget
+		}
+		k := m.marks[off/m.every]
+		for range steps {
 			k = seal.Next(k)
 		}
-		return k, true
+		return k, keyOK
 	}
-	if m.started && seq-m.curSeq > maxJump {
-		return seal.Key{}, false
+	if m.bounded && seq-m.curSeq > maxJump {
+		return seal.Key{}, keyImpossible
 	}
-	m.started = true
+	if seq > m.next && !m.spend(seq-m.next) {
+		return seal.Key{}, keyOverBudget
+	}
 	for m.curSeq < seq {
 		m.cur = seal.Next(m.cur)
 		m.curSeq++
-		if (m.curSeq-m.base)%checkpointEvery == 0 {
-			m.marks = append(m.marks, m.cur)
+		if (m.curSeq-m.base)%m.every == 0 {
+			m.mark()
 		}
 	}
-	return m.cur, true
+	m.bounded = true
+	m.next = seq + 1
+	return m.cur, keyOK
 }
 
-// rekey moves to the next root, which seals base onward. It returns false
-// when there is no next root.
+func (m *macChecker) spend(steps uint64) bool {
+	if steps > m.budget {
+		return false
+	}
+	m.budget -= steps
+	return true
+}
+
+func (m *macChecker) mark() {
+	m.marks = append(m.marks, m.cur)
+	if len(m.marks) <= m.maxMarks {
+		return
+	}
+	kept := m.marks[:0]
+	for i := 0; i < len(m.marks); i += 2 {
+		kept = append(kept, m.marks[i])
+	}
+	m.marks = kept
+	m.every *= 2
+}
+
 func (m *macChecker) rekey(base uint64) bool {
 	m.idx++
 	if m.idx >= len(m.roots) {
 		m.exhausted = true
 		return false
 	}
-	m.start(m.roots[m.idx], base)
+	m.start(m.roots[m.idx], base, true)
 	return true
+}
+
+func unusableLines(n uint64) string {
+	if n == 1 {
+		return "1 unusable line"
+	}
+	return fmt.Sprintf("%d unusable lines", n)
+}
+
+func missingEntries(n uint64) string {
+	if n == 1 {
+		return "1 entry is"
+	}
+	return fmt.Sprintf("%d entries are", n)
 }

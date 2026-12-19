@@ -573,43 +573,92 @@ func TestCorruptTrailingLinesAreCountedForNextSeq(t *testing.T) {
 	})
 }
 
-func TestCorruptTailFailsOpenOnSegmentIOError(t *testing.T) {
-	cases := map[string]func(root *os.Root, name string) (*os.File, error){
-		"open": func(*os.Root, string) (*os.File, error) {
-			return nil, syscall.EIO
-		},
-		"read": func(root *os.Root, name string) (*os.File, error) {
-			// A write-only handle makes every read fail, even for root.
-			return root.OpenFile(name, os.O_WRONLY, 0)
-		},
+var segmentFailures = map[string]func(root *os.Root, name string) (*os.File, error){
+	"open": func(*os.Root, string) (*os.File, error) {
+		return nil, syscall.EIO
+	},
+	"read": func(root *os.Root, name string) (*os.File, error) {
+		// A write-only handle makes every read fail, even for root.
+		return root.OpenFile(name, os.O_WRONLY, 0)
+	},
+}
+
+func failSegment(t *testing.T, segment string, fail func(*os.Root, string) (*os.File, error)) {
+	t.Helper()
+	orig := openSegment
+	t.Cleanup(func() { openSegment = orig })
+	openSegment = func(root *os.Root, n string) (*os.File, error) {
+		if n == segment {
+			return fail(root, n)
+		}
+		return orig(root, n)
 	}
-	for name, fail := range cases {
+}
+
+func assertOpenIOError(t *testing.T, dir, failure string) {
+	t.Helper()
+	s, notes, err := Open(Options{Dir: dir, Now: newClock().Now})
+	if err == nil {
+		_ = s.Close()
+		t.Fatalf("Open succeeded with notes %+v, want the I/O error", notes)
+	}
+	var le *LineError
+	if errors.As(err, &le) {
+		t.Fatalf("err = %v, want an I/O error, not a line error", err)
+	}
+	if failure == "open" && !errors.Is(err, syscall.EIO) {
+		t.Fatalf("err = %v, want EIO", err)
+	}
+}
+
+func TestCorruptTailFailsOpenOnSegmentIOError(t *testing.T) {
+	for name, fail := range segmentFailures {
 		t.Run(name, func(t *testing.T) {
 			dir, _ := buildLog(t, 3, Options{SegmentMaxBytes: 1})
 			appendBytes(t, lastSegmentPath(t, dir), "garbage\n")
-			oldest := segmentNames(t, dir)[0]
-			orig := openSegment
-			t.Cleanup(func() { openSegment = orig })
-			openSegment = func(root *os.Root, n string) (*os.File, error) {
-				if n == oldest {
-					return fail(root, n)
-				}
-				return orig(root, n)
-			}
-			s, notes, err := Open(Options{Dir: dir, Now: newClock().Now})
-			if err == nil {
-				_ = s.Close()
-				t.Fatalf("Open succeeded with notes %+v, want the I/O error", notes)
-			}
-			var le *LineError
-			if errors.As(err, &le) {
-				t.Fatalf("err = %v, want an I/O error, not a line error", err)
-			}
-			if name == "open" && !errors.Is(err, syscall.EIO) {
-				t.Fatalf("err = %v, want EIO", err)
-			}
+			failSegment(t, segmentNames(t, dir)[0], fail)
+			assertOpenIOError(t, dir, name)
 		})
 	}
+}
+
+func TestKeyBehindFailsOpenOnSegmentIOError(t *testing.T) {
+	for name, fail := range segmentFailures {
+		t.Run(name, func(t *testing.T) {
+			dir, root := buildLog(t, 3, Options{SegmentMaxBytes: 1})
+			names := segmentNames(t, dir)
+			if len(names) != 3 {
+				t.Fatalf("segments = %v, want three", names)
+			}
+			setKey(t, dir, seal.State{Seq: 2, Key: seal.At(root, 2)})
+			failSegment(t, names[1], fail)
+			assertOpenIOError(t, dir, name)
+		})
+	}
+}
+
+func TestKeyBehindWithUnreadableLineNotesMismatch(t *testing.T) {
+	dir, root := buildLog(t, 4, Options{})
+	path := lastSegmentPath(t, dir)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.SplitAfter(raw, []byte("\n"))
+	damaged := bytes.Join(append(append(append([][]byte(nil), lines[:2]...), []byte("garbage\n")), lines[2:]...), nil)
+	if err := os.WriteFile(path, damaged, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	setKey(t, dir, seal.State{Seq: 2, Key: seal.At(root, 2)})
+	s, notes := openWithNotes(t, dir)
+	n := onlyNote(t, notes, RuleKeyLogMismatch)
+	if !strings.Contains(n.Message, "unreadable line follows seq 2") {
+		t.Fatalf("note %q does not describe the unreadable line", n.Message)
+	}
+	if b := mustAppend(t, s, event(5)); b.Seq != 5 {
+		t.Fatalf("seq = %d, want 5", b.Seq)
+	}
+	mustClose(t, s)
 }
 
 func TestUnusableLastEntryFieldsAreLogCorrupt(t *testing.T) {

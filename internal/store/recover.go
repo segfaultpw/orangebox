@@ -100,7 +100,10 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 			Message: fmt.Sprintf("key file is at seq %d but the log ends at seq %d; continuing from seq %d", st.Seq, s.lastSeq, st.Seq),
 		})
 	default:
-		key, problem := s.ratchet(segs, st)
+		key, problem, err := s.ratchet(segs, st)
+		if err != nil {
+			return nil, err
+		}
 		if problem != "" {
 			if err := s.setState(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
 				return nil, err
@@ -282,8 +285,8 @@ func isHexSHA256(s string) bool {
 
 // ratchet returns the key for the entry after the end of the log, or, when the
 // entries from st.Seq on do not all verify, a description of the first that
-// does not.
-func (s *Store) ratchet(segs []segment, st seal.State) (seal.Key, string) {
+// does not. Only I/O failures are errors.
+func (s *Store) ratchet(segs []segment, st seal.State) (seal.Key, string, error) {
 	from := 0
 	for i, sg := range segs {
 		if sg.first <= st.Seq {
@@ -298,6 +301,10 @@ func (s *Store) ratchet(segs []segment, st seal.State) (seal.Key, string) {
 	)
 	for rec, err := range readSegments(s.dir, segs[from:]) {
 		if err != nil {
+			var le *LineError
+			if !errors.As(err, &le) {
+				return seal.Key{}, "", err
+			}
 			if started && problem == "" {
 				problem = fmt.Sprintf("an unreadable line follows seq %d (%v)", expect-1, err)
 			}
@@ -326,13 +333,13 @@ func (s *Store) ratchet(segs []segment, st seal.State) (seal.Key, string) {
 	}
 	switch {
 	case !started:
-		return seal.Key{}, fmt.Sprintf("entry %d is not in the log", st.Seq)
+		return seal.Key{}, fmt.Sprintf("entry %d is not in the log", st.Seq), nil
 	case problem != "":
-		return seal.Key{}, problem
+		return seal.Key{}, problem, nil
 	case expect != s.lastSeq+1:
-		return seal.Key{}, fmt.Sprintf("the verified run ends at seq %d", expect-1)
+		return seal.Key{}, fmt.Sprintf("the verified run ends at seq %d", expect-1), nil
 	}
-	return key, ""
+	return key, "", nil
 }
 
 func entries(n uint64) string {

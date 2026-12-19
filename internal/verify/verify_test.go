@@ -37,9 +37,12 @@ type testLog struct {
 	n    int
 }
 
-// newLog starts a log the way "orangebox init" and the daemon do, with a
-// fake clock that moves one second after every entry.
 func newLog(t *testing.T, segmentMaxBytes int64) *testLog {
+	t.Helper()
+	return newLogAt(t, segmentMaxBytes, 1)
+}
+
+func newLogAt(t *testing.T, segmentMaxBytes int64, firstSeq uint64) *testLog {
 	t.Helper()
 	l := &testLog{
 		t:    t,
@@ -47,7 +50,8 @@ func newLog(t *testing.T, segmentMaxBytes int64) *testLog {
 		root: testRoot(0x11),
 		clk:  &clock{t: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)},
 	}
-	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), seal.State{Seq: 1, Key: l.root}); err != nil {
+	st := seal.State{Seq: firstSeq, Key: seal.At(l.root, firstSeq)}
+	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), st); err != nil {
 		t.Fatal(err)
 	}
 	l.open(segmentMaxBytes)
@@ -476,4 +480,123 @@ func gapsEqual(a, b []Gap) bool {
 	return slices.EqualFunc(a, b, func(x, y Gap) bool {
 		return x.AfterSeq == y.AfterSeq && x.From.Equal(y.From) && x.To.Equal(y.To) && x.Clean == y.Clean
 	})
+}
+
+func TestHonestLogStartingAtLargeSeqVerifiesWithinBudget(t *testing.T) {
+	const first = 50001
+	l := newLogAt(t, 0, first)
+	l.events(5)
+	l.close()
+	for _, budget := range []uint64{first - 1, 0} {
+		r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: budget})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !r.OK() || r.FirstSeq != first {
+			t.Fatalf("budget %d: OK %v first seq %d, want a verified log from %d: %+v", budget, r.OK(), r.FirstSeq, uint64(first), r)
+		}
+		assertMACsOK(t, r)
+	}
+	r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: first - 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.OK() || r.MACBudgetExhaustedAt != first || !r.ChainOK {
+		t.Fatalf("one step short of the budget: OK %v exhausted at %d chain OK %v", r.OK(), r.MACBudgetExhaustedAt, r.ChainOK)
+	}
+	if DefaultMaxRatchet != 1<<28 {
+		t.Fatalf("DefaultMaxRatchet = %d, want 1<<28", DefaultMaxRatchet)
+	}
+}
+
+func TestMissingEntriesBehindUnreadableLineAreCounted(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(25)
+	l.close()
+	path := filepath.Join(l.dir, "20261219-000000000001.jsonl")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(raw), "\n")
+	damaged := strings.Join(lines[:10], "") + "garbage\n" + strings.Join(lines[20:], "")
+	if err := os.WriteFile(path, []byte(damaged), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	r := l.verify(l.root)
+	if r.BreakCount != 2 || r.ChainBreakSeq != 11 {
+		t.Fatalf("breaks = %+v, want the unreadable line and the missing entries", r.Breaks)
+	}
+	if b := r.Breaks[1]; b.Seq != 21 || !strings.Contains(b.Reason, "9 entries are missing") {
+		t.Fatalf("second break = %+v, want seq 21 with 9 entries missing", b)
+	}
+	assertMACsOK(t, r)
+
+	t.Run("backwards after an unreadable line", func(t *testing.T) {
+		back := strings.Join(lines[:10], "") + "garbage\n" + lines[4] + strings.Join(lines[10:], "")
+		if err := os.WriteFile(path, []byte(back), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		r := l.verify(l.root)
+		if r.BreakCount < 2 || r.Breaks[1].Seq != 5 || !strings.Contains(r.Breaks[1].Reason, "seq 5 follows seq 10") ||
+			strings.Contains(r.Breaks[1].Reason, "missing") {
+			t.Fatalf("breaks = %+v, want seq 5 after seq 10 reported without a missing count", r.Breaks)
+		}
+	})
+}
+
+func TestSeqZeroEntryIsABreakNotABadMAC(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(6)
+	l.close()
+	path := filepath.Join(l.dir, "20261219-000000000001.jsonl")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero, err := entry.Seal(entry.Body{Seq: 0, TS: "2026-12-19T10:00:03.500000000Z", Kind: entry.KindHeartbeat}, l.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(raw), "\n")
+	damaged := strings.Join(lines[:3], "") + string(zero.Encode()) + "\n" + strings.Join(lines[3:], "")
+	if err := os.WriteFile(path, []byte(damaged), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	r := l.verify(l.root)
+	if r.ChainOK || r.BreakCount != 1 || r.SeqZeroEntries != 1 || !strings.Contains(r.ChainBreak, "seq 0") {
+		t.Fatalf("chain OK %v breaks %+v seq-zero entries %d", r.ChainOK, r.Breaks, r.SeqZeroEntries)
+	}
+	if !r.MACOK || r.BadMACCount != 0 || r.MACBadSeq != 0 {
+		t.Fatalf("a seq 0 entry was MAC-checked: bad %v", r.BadMACs)
+	}
+	if r.Entries != 7 || r.FirstSeq != 1 || r.LastSeq != 6 {
+		t.Fatalf("entries %d first %d last %d", r.Entries, r.FirstSeq, r.LastSeq)
+	}
+}
+
+func TestClockStepBackThenForwardIsNotAGap(t *testing.T) {
+	l := newLog(t, 0)
+	before := l.events(3)
+	l.clk.Advance(-time.Hour)
+	l.events(2)
+	l.clk.Advance(time.Hour)
+	l.events(2)
+	l.clk.Advance(10 * time.Minute)
+	prev := l.add(entry.KindHeartbeat)
+	l.clk.Advance(10 * time.Minute)
+	after := l.add(entry.KindEvent)
+	l.close()
+
+	r := l.verify(l.root)
+	if !r.OK() {
+		t.Fatalf("log does not verify: %+v", r)
+	}
+	want := []Gap{{AfterSeq: prev.Seq, From: ts(t, prev), To: ts(t, after)}}
+	if len(r.Gaps) != 2 || !gapsEqual(r.Gaps[1:], want) {
+		t.Fatalf("gaps = %+v, want only the two real pauses after the correction", r.Gaps)
+	}
+	if !r.Gaps[0].From.After(ts(t, before[2])) {
+		t.Fatalf("first gap %+v is measured from before the correction", r.Gaps[0])
+	}
 }

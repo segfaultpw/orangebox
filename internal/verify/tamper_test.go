@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/seal"
@@ -26,8 +27,6 @@ func segmentPaths(t *testing.T, dir string) []string {
 	return paths
 }
 
-// onlySegment returns the single segment of a log built without rotation,
-// where line i holds seq i+1.
 func onlySegment(t *testing.T, dir string) string {
 	t.Helper()
 	paths := segmentPaths(t, dir)
@@ -71,9 +70,6 @@ func parseLine(t *testing.T, b []byte) (entry.Line, entry.Body) {
 	return l, body
 }
 
-// forge rewrites lines from index from onward as an attacker holding only
-// later keys would: each body is changed, re-chained to the line before it,
-// and sealed with the next key from start.
 func forge(t *testing.T, lines [][]byte, from int, start seal.Key) {
 	t.Helper()
 	prev := ""
@@ -390,20 +386,172 @@ func TestReportListsEveryProblemUpToALimit(t *testing.T) {
 
 func TestKeyDerivationMatchesAt(t *testing.T) {
 	root := testRoot(0x44)
-	m := newMACChecker([]seal.Key{root})
+	m := newMACChecker([]seal.Key{root}, DefaultMaxRatchet)
 	for _, seq := range []uint64{3, 9000, 9001, 2, 4097, 4096, 8193, 12000, 1} {
-		got, ok := m.keyFor(seq)
-		if !ok || got != seal.At(root, seq) {
-			t.Fatalf("keyFor(%d) = %x %v, want At(root, %d)", seq, got[:4], ok, seq)
+		got, res := m.keyFor(seq)
+		if res != keyOK || got != seal.At(root, seq) {
+			t.Fatalf("keyFor(%d) = %x %v, want At(root, %d)", seq, got[:4], res, seq)
 		}
 	}
-	if _, ok := m.keyFor(0); ok {
+	if _, res := m.keyFor(0); res != keyImpossible {
 		t.Fatal("keyFor(0) succeeded; no entry has seq 0")
 	}
-	if _, ok := m.keyFor(12000 + maxJump + 1); ok {
+	if _, res := m.keyFor(12000 + maxJump + 1); res != keyImpossible {
 		t.Fatal("a jump past maxJump was ratcheted")
 	}
-	if got, ok := m.keyFor(12001); !ok || got != seal.At(root, 12001) {
+	if got, res := m.keyFor(12001); res != keyOK || got != seal.At(root, 12001) {
 		t.Fatal("refusing a huge jump moved the ratchet")
 	}
+}
+
+func TestCheckpointsStayBounded(t *testing.T) {
+	root := testRoot(0x45)
+	m := newMACChecker([]seal.Key{root}, DefaultMaxRatchet)
+	m.maxMarks = 4
+	if _, res := m.keyFor(40000); res != keyOK {
+		t.Fatal("keyFor(40000) failed")
+	}
+	if len(m.marks) > 4 || m.every <= checkpointEvery {
+		t.Fatalf("%d checkpoints every %d seqs, want at most 4 and a wider spacing", len(m.marks), m.every)
+	}
+	for _, seq := range []uint64{1, 2, 4097, 16385, 32768, 32769, 39999} {
+		if got, res := m.keyFor(seq); res != keyOK || got != seal.At(root, seq) {
+			t.Fatalf("keyFor(%d) after thinning = %v, want At(root, %d)", seq, res, seq)
+		}
+	}
+}
+
+// runQuickly fails the test instead of hanging when Run does not return.
+func runQuickly(t *testing.T, o Options) Report {
+	t.Helper()
+	type result struct {
+		r   Report
+		err error
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		r, err := Run(o)
+		done <- result{r, err}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if d := time.Since(start); d > 500*time.Millisecond {
+			t.Fatalf("Run took %v", d)
+		}
+		return res.r
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return within 5s")
+	}
+	return Report{}
+}
+
+func forgedLine(t *testing.T, seq uint64, kind entry.Kind, prev string) []byte {
+	t.Helper()
+	l, err := entry.Seal(entry.Body{Seq: seq, TS: "2026-12-19T10:30:00.000000000Z", Prev: prev, Kind: kind}, testRoot(0x66))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l.Encode()
+}
+
+func assertBudgetExhausted(t *testing.T, r Report, at uint64) {
+	t.Helper()
+	if r.OK() || r.MACBudgetExhaustedAt != at {
+		t.Fatalf("OK %v budget exhausted at %d, want a failure at %d", r.OK(), r.MACBudgetExhaustedAt, at)
+	}
+	if !strings.Contains(r.MACBudgetReason, "implausible") || !strings.Contains(r.MACBudgetReason, "MaxRatchet") {
+		t.Fatalf("reason %q does not explain the jump and name MaxRatchet", r.MACBudgetReason)
+	}
+}
+
+func TestAddedSegmentWithHugeSeqDoesNotHang(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(3)
+	l.close()
+	const huge = math.MaxUint64 / 2
+	writeLines(t, filepath.Join(l.dir, "20261219-000000000000.jsonl"), [][]byte{forgedLine(t, huge, entry.KindHeartbeat, "")})
+
+	for _, budget := range []uint64{1 << 10, 0} {
+		r := runQuickly(t, Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: budget})
+		assertBudgetExhausted(t, r, huge)
+		if r.ChainOK || r.Entries != 4 {
+			t.Fatalf("chain OK %v entries %d, want a break and 4 entries", r.ChainOK, r.Entries)
+		}
+	}
+}
+
+func TestForgedRekeyThenHugeSeqDoesNotHang(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(3)
+	l.close()
+	path := onlySegment(t, l.dir)
+	lines := readLines(t, path)
+	last, _ := parseLine(t, lines[2])
+	rk := forgedLine(t, 4, entry.KindRekey, last.Hash)
+	rkLine, _ := parseLine(t, rk)
+	const huge = math.MaxUint64 / 2
+	writeLines(t, path, append(lines, rk, forgedLine(t, huge, entry.KindHeartbeat, rkLine.Hash)))
+
+	r := runQuickly(t, Options{Dir: l.dir, Roots: []seal.Key{l.root, testRoot(0x22)}, MaxRatchet: 1 << 10})
+	if r.OK() || !slices.Equal(r.BadMACs, []uint64{4, huge}) || r.MACBudgetExhaustedAt != 0 {
+		t.Fatalf("OK %v bad MACs %v budget exhausted at %d, want bad [4 %d] within budget", r.OK(), r.BadMACs, r.MACBudgetExhaustedAt, uint64(huge))
+	}
+	if !slices.Equal(r.Rekeys, []uint64{4}) {
+		t.Fatalf("rekeys = %v", r.Rekeys)
+	}
+}
+
+func TestManyJumpsExhaustTheBudget(t *testing.T) {
+	t.Run("medium jumps", func(t *testing.T) {
+		l := newLog(t, 0)
+		l.events(2)
+		l.close()
+		path := onlySegment(t, l.dir)
+		lines := readLines(t, path)
+		for i := range uint64(10) {
+			lines = append(lines, forgedLine(t, 2+(i+1)*1000, entry.KindHeartbeat, ""))
+		}
+		writeLines(t, path, lines)
+		r := runQuickly(t, Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: 3500})
+		assertBudgetExhausted(t, r, 4002)
+		if !slices.Equal(r.BadMACs, []uint64{1002, 2002, 3002}) {
+			t.Fatalf("bad MACs = %v, want the three jumps checked before the budget ran out", r.BadMACs)
+		}
+		if r.BreakCount != 10 {
+			t.Fatalf("breaks = %d, want every jump; chain checks go on", r.BreakCount)
+		}
+	})
+	t.Run("jumps just under the per-entry bound", func(t *testing.T) {
+		l := newLog(t, 0)
+		l.events(2)
+		l.close()
+		path := onlySegment(t, l.dir)
+		lines := readLines(t, path)
+		for i := range uint64(300) {
+			lines = append(lines, forgedLine(t, 2+(i+1)*(maxJump-1), entry.KindHeartbeat, ""))
+		}
+		writeLines(t, path, lines)
+		r := runQuickly(t, Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: 1 << 16})
+		assertBudgetExhausted(t, r, 2+maxJump-1)
+	})
+	t.Run("backwards seqs", func(t *testing.T) {
+		l := newLog(t, 0)
+		l.events(10)
+		l.close()
+		path := onlySegment(t, l.dir)
+		lines := readLines(t, path)
+		for range 20 {
+			lines = append(lines, slices.Clone(lines[2]))
+		}
+		writeLines(t, path, lines)
+		r := runQuickly(t, Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: 30})
+		assertBudgetExhausted(t, r, 3)
+		if r.BadMACCount != 0 {
+			t.Fatalf("bad MACs = %v; the replayed entry is genuine", r.BadMACs)
+		}
+	})
 }
