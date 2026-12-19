@@ -35,8 +35,6 @@ func testRoot(b byte) seal.Key {
 	return k
 }
 
-// initDir writes a fresh key file the way "orangebox init" does and returns
-// the directory and root.
 func initDir(t *testing.T) (string, seal.Key) {
 	t.Helper()
 	dir := t.TempDir()
@@ -110,8 +108,6 @@ func segmentNames(t *testing.T, dir string) []string {
 	return names
 }
 
-// checkChain asserts that records form one unbroken chain whose MACs all
-// verify against root, starting at seq 1.
 func checkChain(t *testing.T, recs []Record, root seal.Key) {
 	t.Helper()
 	key := root
@@ -443,6 +439,10 @@ func TestReadReportsCorruptLineAndContinues(t *testing.T) {
 	if len(errs) != 1 || !strings.Contains(errs[0].Error(), name+" line 2") {
 		t.Fatalf("errors = %v, want one naming %s line 2", errs, name)
 	}
+	var le *LineError
+	if !errors.As(errs[0], &le) || le.Segment != name || le.Line != 2 {
+		t.Fatalf("error %v is not a *LineError for %s line 2", errs[0], name)
+	}
 	if len(seqs) != 3 || seqs[0] != 1 || seqs[2] != 3 {
 		t.Fatalf("seqs = %v, want 1 2 3", seqs)
 	}
@@ -472,6 +472,10 @@ func TestReadIncompleteLastLine(t *testing.T) {
 	if len(errs) != 1 || !strings.Contains(errs[0].Error(), names[0]) {
 		t.Fatalf("errors = %v, want one for the older segment", errs)
 	}
+	var le *LineError
+	if !errors.As(errs[0], &le) || le.Segment != names[0] {
+		t.Fatalf("error %v is not a *LineError for %s", errs[0], names[0])
+	}
 }
 
 func TestReadMissingDirectory(t *testing.T) {
@@ -480,6 +484,10 @@ func TestReadMissingDirectory(t *testing.T) {
 		n++
 		if err == nil {
 			t.Fatal("expected an error")
+		}
+		var le *LineError
+		if errors.As(err, &le) {
+			t.Fatalf("a missing directory is reported as a line error: %v", err)
 		}
 	}
 	if n != 1 {

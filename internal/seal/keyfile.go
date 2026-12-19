@@ -116,7 +116,8 @@ func writeSynced(f *os.File, buf []byte) error {
 	return nil
 }
 
-// syncDir makes a newly created directory entry durable.
+// A new file's directory entry survives a power loss only once the directory
+// itself is synced.
 func syncDir(dir string) error {
 	d, err := os.Open(dir) //nolint:gosec // directory of the configured key file
 	if err != nil {

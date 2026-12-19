@@ -2,18 +2,19 @@ package store
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/seal"
 )
 
-// buildLog appends n events to a fresh log and returns its directory and root.
 func buildLog(t *testing.T, n int, o Options) (string, seal.Key) {
 	t.Helper()
 	dir, root := initDir(t)
@@ -428,8 +429,6 @@ func lastRecord(t *testing.T, dir string) Record {
 	return recs[len(recs)-1]
 }
 
-// readLenient returns the readable records of the log and the number of lines
-// that could not be read.
 func readLenient(dir string) ([]Record, int) {
 	var recs []Record
 	bad := 0
@@ -461,9 +460,11 @@ func TestCorruptLastLineIsKeptAndNewSegmentStarted(t *testing.T) {
 	}
 
 	s, notes := openWithNotes(t, dir)
-	n := onlyNote(t, notes, RuleLogCorrupt)
-	if !strings.Contains(n.Message, filepath.Base(path)) {
-		t.Fatalf("note %q does not name the segment", n.Message)
+	if got := noteRules(notes); !slices.Equal(got, []string{RuleLogCorrupt, RuleKeyLogMismatch}) {
+		t.Fatalf("notes = %+v, want log-corrupt then key-log-mismatch", notes)
+	}
+	if !strings.Contains(notes[0].Message, filepath.Base(path)) {
+		t.Fatalf("note %q does not name the segment", notes[0].Message)
 	}
 	if seq, hash, ts := s.Last(); seq != 0 || hash != "" || !ts.IsZero() {
 		t.Fatalf("Last() = %d %q %v, want zero values after a corrupt tail", seq, hash, ts)
@@ -479,7 +480,7 @@ func TestCorruptLastLineIsKeptAndNewSegmentStarted(t *testing.T) {
 		t.Fatal("the damaged segment was modified")
 	}
 	names := segmentNames(t, dir)
-	if want := []string{filepath.Base(path), "20261219-000000000003.jsonl"}; !slices.Equal(names, want) {
+	if want := []string{filepath.Base(path), "20261219-000000000004.jsonl"}; !slices.Equal(names, want) {
 		t.Fatalf("segments = %v, want %v", names, want)
 	}
 	recs, bad := readLenient(dir)
@@ -487,13 +488,13 @@ func TestCorruptLastLineIsKeptAndNewSegmentStarted(t *testing.T) {
 		t.Fatalf("read %d records and %d bad lines, want 4 and 1", len(recs), bad)
 	}
 	first := recs[2]
-	if first.Body.Seq != 3 || first.Body.Prev != "" || first.Body.Kind != entry.KindSegmentHeader {
-		t.Fatalf("first entry after the damage = %+v, want header seq 3 with empty prev", first.Body)
+	if first.Body.Seq != 4 || first.Body.Prev != "" || first.Body.Kind != entry.KindSegmentHeader {
+		t.Fatalf("first entry after the damage = %+v, want header seq 4 with empty prev", first.Body)
 	}
 	if string(first.Body.Data) != `{"prev_segment":"`+filepath.Base(path)+`"}` {
 		t.Fatalf("header data = %s", first.Body.Data)
 	}
-	if hdr.Seq != 4 || hdr.Prev != first.Line.Hash {
+	if hdr.Seq != 5 || hdr.Prev != first.Line.Hash {
 		t.Fatalf("event after header: seq %d prev %q", hdr.Seq, hdr.Prev)
 	}
 	for _, r := range recs[2:] {
@@ -503,10 +504,112 @@ func TestCorruptLastLineIsKeptAndNewSegmentStarted(t *testing.T) {
 	}
 
 	s = mustOpen(t, Options{Dir: dir, Now: newClock().Now})
-	if b := mustAppend(t, s, event(5)); b.Seq != 5 {
-		t.Fatalf("seq after a clean reopen = %d, want 5", b.Seq)
+	if b := mustAppend(t, s, event(5)); b.Seq != 6 {
+		t.Fatalf("seq after a clean reopen = %d, want 6", b.Seq)
 	}
 	mustClose(t, s)
+}
+
+func TestCorruptTrailingLinesAreCountedForNextSeq(t *testing.T) {
+	t.Run("after readable entries", func(t *testing.T) {
+		dir, root := buildLog(t, 2, Options{})
+		appendBytes(t, lastSegmentPath(t, dir), "garbage-3\ngarbage-4\ngarbage-5\n")
+		s, notes := openWithNotes(t, dir)
+		if got := noteRules(notes); !slices.Equal(got, []string{RuleLogCorrupt, RuleKeyLogMismatch}) {
+			t.Fatalf("notes = %+v", notes)
+		}
+		if !strings.Contains(notes[1].Message, "seq 5") {
+			t.Fatalf("note %q does not name the highest seq the log may hold", notes[1].Message)
+		}
+		if st := loadKey(t, dir); st != (seal.State{Seq: 6, Key: seal.At(root, 6)}) {
+			t.Fatalf("key file = seq %d, want 6", st.Seq)
+		}
+		b := mustAppend(t, s, event(6))
+		mustClose(t, s)
+		if b.Seq != 7 {
+			t.Fatalf("seq = %d, want 7 (header at 6)", b.Seq)
+		}
+		recs, bad := readLenient(dir)
+		if bad != 3 {
+			t.Fatalf("bad lines = %d, want 3", bad)
+		}
+		if hdr := recs[2]; hdr.Body.Seq != 6 || hdr.Body.Prev != "" || !hdr.Line.MACOK(seal.At(root, 6)) {
+			t.Fatalf("first entry after the damage = %+v", hdr.Body)
+		}
+	})
+	t.Run("whole newest segment", func(t *testing.T) {
+		dir, root := buildLog(t, 3, Options{})
+		damaged := filepath.Join(dir, "20261219-000000000004.jsonl")
+		if err := os.WriteFile(damaged, []byte("garbage-4\ngarbage-5\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		s, notes := openWithNotes(t, dir)
+		if got := noteRules(notes); !slices.Equal(got, []string{RuleLogCorrupt, RuleKeyLogMismatch}) {
+			t.Fatalf("notes = %+v", notes)
+		}
+		if st := loadKey(t, dir); st != (seal.State{Seq: 6, Key: seal.At(root, 6)}) {
+			t.Fatalf("key file = seq %d, want 6", st.Seq)
+		}
+		mustAppend(t, s, event(6))
+		mustClose(t, s)
+		names := segmentNames(t, dir)
+		if names[len(names)-1] != "20261219-000000000006.jsonl" {
+			t.Fatalf("segments = %v, want a new one starting at seq 6", names)
+		}
+	})
+	t.Run("seq zero line counts as unusable", func(t *testing.T) {
+		dir, root := buildLog(t, 2, Options{})
+		l, err := entry.Seal(entry.Body{Seq: 0, TS: "2026-12-19T10:00:00.000000000Z", Kind: entry.KindHeartbeat}, seal.At(root, 3))
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendBytes(t, lastSegmentPath(t, dir), "garbage-3\n"+string(l.Encode())+"\n")
+		s, _ := openWithNotes(t, dir)
+		b := mustAppend(t, s, event(5))
+		mustClose(t, s)
+		if b.Seq != 6 {
+			t.Fatalf("seq = %d, want 6 (header at 5)", b.Seq)
+		}
+	})
+}
+
+func TestCorruptTailFailsOpenOnSegmentIOError(t *testing.T) {
+	cases := map[string]func(root *os.Root, name string) (*os.File, error){
+		"open": func(*os.Root, string) (*os.File, error) {
+			return nil, syscall.EIO
+		},
+		"read": func(root *os.Root, name string) (*os.File, error) {
+			// A write-only handle makes every read fail, even for root.
+			return root.OpenFile(name, os.O_WRONLY, 0)
+		},
+	}
+	for name, fail := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir, _ := buildLog(t, 3, Options{SegmentMaxBytes: 1})
+			appendBytes(t, lastSegmentPath(t, dir), "garbage\n")
+			oldest := segmentNames(t, dir)[0]
+			orig := openSegment
+			t.Cleanup(func() { openSegment = orig })
+			openSegment = func(root *os.Root, n string) (*os.File, error) {
+				if n == oldest {
+					return fail(root, n)
+				}
+				return orig(root, n)
+			}
+			s, notes, err := Open(Options{Dir: dir, Now: newClock().Now})
+			if err == nil {
+				_ = s.Close()
+				t.Fatalf("Open succeeded with notes %+v, want the I/O error", notes)
+			}
+			var le *LineError
+			if errors.As(err, &le) {
+				t.Fatalf("err = %v, want an I/O error, not a line error", err)
+			}
+			if name == "open" && !errors.Is(err, syscall.EIO) {
+				t.Fatalf("err = %v, want EIO", err)
+			}
+		})
+	}
 }
 
 func TestUnusableLastEntryFieldsAreLogCorrupt(t *testing.T) {
@@ -538,7 +641,11 @@ func TestUnusableLastEntryFieldsAreLogCorrupt(t *testing.T) {
 		setKey(t, dir, seal.State{Seq: 4, Key: seal.At(root, 4)})
 		s, notes := openWithNotes(t, dir)
 		onlyNote(t, notes, RuleLogCorrupt)
+		b := mustAppend(t, s, event(4))
 		mustClose(t, s)
+		if b.Seq != 5 {
+			t.Fatalf("seq = %d, want 5 (header at 4)", b.Seq)
+		}
 	})
 }
 
@@ -550,17 +657,17 @@ func TestCorruptTailWithKeyBehindKnownSeqsAdvancesKey(t *testing.T) {
 	if got := noteRules(notes); !slices.Equal(got, []string{RuleLogCorrupt, RuleKeyLogMismatch}) {
 		t.Fatalf("notes = %+v", notes)
 	}
-	if st := loadKey(t, dir); st != (seal.State{Seq: 6, Key: seal.At(root, 6)}) {
-		t.Fatalf("key file = seq %d, want 6", st.Seq)
+	if st := loadKey(t, dir); st != (seal.State{Seq: 7, Key: seal.At(root, 7)}) {
+		t.Fatalf("key file = seq %d, want 7", st.Seq)
 	}
 	b := mustAppend(t, s, event(6))
 	mustClose(t, s)
-	if b.Seq != 7 {
-		t.Fatalf("seq = %d, want 7 (header at 6)", b.Seq)
+	if b.Seq != 8 {
+		t.Fatalf("seq = %d, want 8 (header at 7)", b.Seq)
 	}
 	recs, _ := readLenient(dir)
 	assertNoSeqReused(t, recs)
-	if hdr := recs[5]; hdr.Body.Seq != 6 || hdr.Body.Prev != "" || !hdr.Line.MACOK(seal.At(root, 6)) {
+	if hdr := recs[5]; hdr.Body.Seq != 7 || hdr.Body.Prev != "" || !hdr.Line.MACOK(seal.At(root, 7)) {
 		t.Fatalf("first entry after the damage = %+v", hdr.Body)
 	}
 }

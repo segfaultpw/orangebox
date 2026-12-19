@@ -171,15 +171,17 @@ func (s *Store) Rekey(next seal.Key) error {
 	return errors.Join(werr, s.Sync())
 }
 
-// Last returns the seq, hash and time of the newest entry in the log, or
-// zero values when the log is empty.
+// Last returns the seq, hash and time of the newest entry in the log. It
+// returns zero values when the log is empty, and also after Open recovered
+// from a damaged last entry, until the next entry is appended.
 func (s *Store) Last() (seq uint64, hash string, ts time.Time) {
 	return s.lastSeq, s.lastHash, s.lastTS
 }
 
-// Sync flushes the segment and then the key file to disk. Syncing the segment
-// first means a crash can leave the key behind the log, which Open repairs,
-// but not ahead of it.
+// Sync flushes the segment and then the key file to disk. The order only
+// holds for this call: between syncs the kernel may write back the key file
+// before the segment data, so after a power loss the key can be ahead of the
+// log as well as behind it. Open handles both.
 func (s *Store) Sync() error {
 	if s.closed || !s.dirty {
 		return nil
@@ -268,7 +270,6 @@ func (s *Store) prepare(now time.Time) error {
 	return err
 }
 
-// write seals d as the next entry of the active segment.
 func (s *Store) write(now time.Time, d Draft) (entry.Body, error) {
 	now = now.UTC().Round(0)
 	body := entry.Body{

@@ -121,7 +121,6 @@ func fdatasync(f *os.File) error {
 
 const scanChunk = 64 << 10
 
-// lastIndexByte returns the offset of the last c in f before end, or -1.
 func lastIndexByte(f *os.File, end int64, c byte) (int64, error) {
 	buf := make([]byte, scanChunk)
 	for end > 0 {

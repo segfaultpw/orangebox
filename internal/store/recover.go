@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -134,7 +135,10 @@ func (s *Store) recoverCorrupt(segs []segment, st seal.State, problem string, no
 		Message: fmt.Sprintf("last entry of %s is unusable (%s); the file is left unchanged and the log continues in a new segment with an empty prev",
 			newest, problem),
 	})
-	known := highestKnownSeq(s.dir, segs)
+	known, err := highestKnownSeq(s.dir, segs)
+	if err != nil {
+		return nil, err
+	}
 	if st.Seq > known {
 		return notes, nil
 	}
@@ -144,24 +148,46 @@ func (s *Store) recoverCorrupt(segs []segment, st seal.State, problem string, no
 	}
 	return append(notes, RecoveryNote{
 		Rule:    RuleKeyLogMismatch,
-		Message: fmt.Sprintf("key file is at seq %d but the log already holds seq %d; key advanced to seq %d without verifying", st.Seq, known, next),
+		Message: fmt.Sprintf("key file is at seq %d but the log may already hold up to seq %d; key advanced to seq %d without verifying", st.Seq, known, next),
 	}), nil
 }
 
-// highestKnownSeq returns the largest seq of any readable entry, or of any
-// segment's first seq, so that new entries and segment names never collide
-// with what is already on disk.
-func highestKnownSeq(dir string, segs []segment) uint64 {
+// highestKnownSeq returns the largest seq the log may already hold, so that
+// new entries and segment names never collide with what is on disk. Besides
+// readable entries and segment names it counts each unusable line after the
+// newest segment's last usable entry as one more seq, since such a line is
+// most likely an entry that was written and then damaged.
+func highestKnownSeq(dir string, segs []segment) (uint64, error) {
 	var known uint64
 	for _, sg := range segs {
 		known = max(known, sg.first)
 	}
+	newest := segs[len(segs)-1]
+	var tailBase, tailLines uint64
+	if newest.first > 0 {
+		tailBase = newest.first - 1
+	}
 	for rec, err := range readSegments(dir, segs) {
-		if err == nil {
+		var le *LineError
+		switch {
+		case errors.As(err, &le):
+			if le.Segment == newest.name {
+				tailLines++
+			}
+		case err != nil:
+			return 0, err
+		case rec.Body.Seq == 0:
+			if rec.Segment == newest.name {
+				tailLines++
+			}
+		default:
 			known = max(known, rec.Body.Seq)
+			if rec.Segment == newest.name {
+				tailBase, tailLines = rec.Body.Seq, 0
+			}
 		}
 	}
-	return known
+	return max(known, tailBase+tailLines), nil
 }
 
 func (s *Store) setState(st seal.State) error {
@@ -172,8 +198,6 @@ func (s *Store) setState(st seal.State) error {
 	return s.datasync(s.keyFile)
 }
 
-// trimTornTail cuts an unterminated last line from a segment and returns the
-// number of bytes removed and the resulting size.
 func (s *Store) trimTornTail(name string) (cut, size int64, err error) {
 	f, err := s.root.OpenFile(name, os.O_RDWR, 0)
 	if err != nil {
@@ -256,9 +280,9 @@ func isHexSHA256(s string) bool {
 	return err == nil && len(h) == sha256.Size
 }
 
-// ratchet checks the entries from st.Seq to the end of the log against st.Key,
-// advancing the key once per entry. It returns the key for the entry after
-// the last one, or a description of the first problem found.
+// ratchet returns the key for the entry after the end of the log, or, when the
+// entries from st.Seq on do not all verify, a description of the first that
+// does not.
 func (s *Store) ratchet(segs []segment, st seal.State) (seal.Key, string) {
 	from := 0
 	for i, sg := range segs {
