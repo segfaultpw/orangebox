@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // exported keeps only the exported fields of s, which the tests below
@@ -216,9 +217,9 @@ func TestParseRecordsWordStructure(t *testing.T) {
 }
 
 // TestRenderingCopiesLinearly nests substitutions in words that each
-// copy the text of the one inside. Rendering all of them would copy a
-// quadratic amount; past the limit the outer words are slices of the
-// source, quotes and all.
+// hold the one inside. Copying every substitution into the word around it
+// would make the words quadratic in size; each is cut to
+// maxExpansionText bytes instead.
 func TestRenderingCopiesLinearly(t *testing.T) {
 	const levels = 3000
 	src := strings.Repeat(`"x"$(echo `, levels) + "y" + strings.Repeat(")", levels)
@@ -230,21 +231,21 @@ func TestRenderingCopiesLinearly(t *testing.T) {
 	if inner != "x$(echo y)" {
 		t.Fatalf("innermost word %q", inner)
 	}
-	if outer != src {
-		t.Fatalf("outermost word is %d bytes, not the source", len(outer))
+	if want := "x" + src[3:3+maxExpansionText] + "..."; outer != want {
+		t.Fatalf("outermost word %q, want %q", outer, want)
 	}
-	total := 0
 	for _, p := range s.Pipelines {
 		for _, c := range p {
-			for _, a := range c.Args {
-				if !strings.HasPrefix(a, `"x"`) {
-					total += len(a)
+			for _, w := range append([]string{c.Name}, c.Args...) {
+				if len(w) > maxExpansionText+4 {
+					t.Fatalf("a word of %d bytes", len(w))
 				}
 			}
 		}
 	}
-	if limit := 4*len(src) + 4096 + len(src); total > limit {
-		t.Fatalf("rendered %d bytes for %d bytes of source", total, len(src))
+	long := "$(echo " + strings.Repeat("é", maxExpansionText) + ")"
+	if got := ParseShell("x" + long).Pipelines[1][0].Name; !utf8.ValidString(got) || len(got) > maxExpansionText+4 {
+		t.Fatalf("cut expansion %q", got)
 	}
 }
 
@@ -262,6 +263,11 @@ func hostileShell(size int) map[string]string {
 		"heredocs":             strings.Repeat("cat <<A\nA\n", size/10),
 		"ansi-c":               strings.Repeat(`$'\x41\U0001F600' `, size/18),
 		"unbalanced":           strings.Repeat(`"$(`, size/3),
+		// The parser refuses nesting deeper than 10000 levels, so these stop
+		// at 4000 and 3000, which at full size is about 250 KB.
+		"nested names":    strings.Repeat(strings.Repeat("abcdefghij", 6)+"$(", min(4000, size/63)) + "y" + strings.Repeat(")", min(4000, size/63)),
+		"nested options":  strings.Repeat("bash -c$(", min(4000, size/10)) + "y" + strings.Repeat(")", min(4000, size/10)),
+		"nested defaults": strings.Repeat("echo ${x:-$(", min(3000, size/14)) + "y" + strings.Repeat(")}", min(3000, size/14)),
 	}
 }
 

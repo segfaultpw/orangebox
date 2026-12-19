@@ -79,6 +79,21 @@ func TestTokenize(t *testing.T) {
 		}
 	})
 
+	t.Run("substitution ranges", func(t *testing.T) {
+		sc := tokenize("a $(b | c)x`d` e <(f) g", newRun(testLimits))
+		got := renderScript(sc)
+		if want := []string{"b | c", "d", "f", "a·$(b | c)x`d`·e·<(f)·g"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %q", got)
+		}
+		var ranges [][2]int
+		for _, w := range sc.pipelines[3][0].words {
+			ranges = append(ranges, [2]int{w.subFrom, w.subTo})
+		}
+		if want := [][2]int{{0, 0}, {0, 2}, {0, 0}, {2, 3}, {0, 0}}; !reflect.DeepEqual(ranges, want) {
+			t.Fatalf("ranges %v, want %v", ranges, want)
+		}
+	})
+
 	t.Run("ansi spans", func(t *testing.T) {
 		in := `a $'\x41' "$'b'" $'c'`
 		got := tokenize(in, newRun(testLimits)).ansi

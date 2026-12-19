@@ -22,18 +22,25 @@ const (
 )
 
 // structural applies the rules that judge the shape of a command rather
-// than what it touches. s is l.Text parsed with ParseShell. Each rule
-// fires at most once per layer.
+// than what it touches. s is l.Text parsed with ParseShell; it is not read
+// for a layer in another language. Each rule fires at most once per layer.
 //
-// Program text given to python, perl or node is not shell, so the rules
-// that read shell structure skip those layers; the rules on characters
+// The rules that read shell structure apply only to shell text, an empty
+// Lang counting as shell, that is not Weak: they say what running the
+// text would do, and a weak layer may never run. The rules on characters
 // and tokens apply to every layer.
 func structural(l Layer, s Script) []Finding {
 	rs := &rules{layer: l.Depth}
+	shell := l.Lang == "" || l.Lang == LangShell
+	if !shell {
+		rs.hiddenInText(l.Text)
+		rs.highEntropy(l.Text)
+		return rs.out
+	}
 	if l.Depth == 0 && !s.Parsed {
 		rs.add(ruleUnparseable, Low, "the shell parser could not read the command; it was analysed as plain words", l.Text)
 	}
-	if isShellText(l.Via) {
+	if !l.Weak {
 		for _, p := range s.Pipelines {
 			rs.pipeline(p)
 			for i := range p {
@@ -44,10 +51,6 @@ func structural(l Layer, s Script) []Finding {
 	rs.hiddenUnicode(s)
 	rs.highEntropy(l.Text)
 	return rs.out
-}
-
-func isShellText(via string) bool {
-	return via != ViaPython && via != ViaPerl && via != ViaNode
 }
 
 // rules collects the findings of one layer.
@@ -234,8 +237,12 @@ func runsDecoded(c *Cmd, base string) (string, bool) {
 
 // runsSubstitution reports an interpreter whose whole program is the
 // output of a command or process substitution, as in bash <(curl ...) or
-// sh -c "$(curl ...)".
+// sh -c "$(curl ...)". source and eval are left out: loading what a tool
+// prints, as in source <(kubectl completion bash), is routine.
 func runsSubstitution(c *Cmd, base string) bool {
+	if base == "source" || base == "." {
+		return false
+	}
 	if i, ok := program(c, base); ok && c.argInfo(i).subst {
 		return true
 	}
@@ -243,11 +250,12 @@ func runsSubstitution(c *Cmd, base string) bool {
 }
 
 // isDecoder reports a command that decodes or decompresses its input:
-// base64 -d, xxd -r, openssl with -d, gunzip, zcat or gzip -d.
+// base64, base32 or basenc with -d, xxd -r, openssl with -d, gunzip, zcat
+// or gzip -d.
 func isDecoder(c Cmd) bool {
 	base := baseName(c.Name)
 	switch base {
-	case "base64", "xxd", "openssl", "gunzip", "zcat", "gzip":
+	case "base64", "base32", "basenc", "xxd", "openssl", "gunzip", "zcat", "gzip":
 	default:
 		return false
 	}
@@ -255,6 +263,8 @@ func isDecoder(c Cmd) bool {
 	switch base {
 	case "base64":
 		return hasShortFlag(ws, 'd') || hasShortFlag(ws, 'D') || hasLongPrefix(ws, "--decode")
+	case "base32", "basenc":
+		return hasShortFlag(ws, 'd') || hasLongPrefix(ws, "--decode")
 	case "xxd":
 		rev, _, _ := xxdFlags(ws)
 		return rev
@@ -273,7 +283,7 @@ func evadesHistory(c *Cmd, base string) bool {
 		name, val, _ := strings.Cut(a, "=")
 		switch strings.TrimSuffix(name, "+") {
 		case "HISTSIZE", "HISTFILESIZE":
-			if val == "0" {
+			if val != "" && strings.Trim(val, "0") == "" {
 				return true
 			}
 		case "HISTFILE":
@@ -301,36 +311,57 @@ func evadesHistory(c *Cmd, base string) bool {
 	return false
 }
 
-// hiddenUnicode looks for characters that hide what a command name or path
-// says: format characters, which are invisible and include the
-// bidirectional controls, and words that mix Latin with Cyrillic or Greek
-// letters, which look like plain ASCII.
+// hiddenUnicode looks for characters that hide what a command name, path
+// or assignment says: format characters, which are invisible and include
+// the bidirectional controls, and runs of letters that mix Latin with
+// Cyrillic or Greek, which look like plain ASCII.
 func (rs *rules) hiddenUnicode(s Script) {
-	check := func(v, where string) bool {
-		what, ok := hiddenChars(v)
-		if ok {
-			rs.add(ruleHiddenUnicode, High, what+" in "+where, strconv.Quote(evidence(v)))
-		}
-		return ok
-	}
 	for _, p := range s.Pipelines {
 		for i := range p {
 			c := &p[i]
-			if check(c.Name, "a command name") {
+			if rs.hidden(c.Name, "a command name") {
 				return
 			}
 			for _, a := range c.Args {
-				if isPathLike(a) && check(a, "a path") {
+				if isPathLike(a) && rs.hidden(a, "a path") {
 					return
 				}
 			}
 			for _, r := range c.Redirects {
-				if check(r.Target, "a redirection target") {
+				if rs.hidden(r.Target, "a redirection target") {
+					return
+				}
+			}
+			for _, a := range c.Assigns {
+				if rs.hidden(a, "an assignment") {
 					return
 				}
 			}
 		}
 	}
+}
+
+// hiddenInText is hiddenUnicode for program text in another language: it
+// checks the path-like tokens, split at whitespace and quotes.
+func (rs *rules) hiddenInText(text string) {
+	start := 0
+	for i := 0; i <= len(text); i++ {
+		if i < len(text) && !isSpace(text[i]) && strings.IndexByte("'\"`", text[i]) < 0 {
+			continue
+		}
+		if tok := text[start:i]; isPathLike(tok) && rs.hidden(tok, "a path") {
+			return
+		}
+		start = i + 1
+	}
+}
+
+func (rs *rules) hidden(v, where string) bool {
+	what, ok := hiddenChars(v)
+	if ok {
+		rs.add(ruleHiddenUnicode, High, what+" in "+where, strconv.Quote(evidence(v)))
+	}
+	return ok
 }
 
 func isPathLike(s string) bool {
@@ -343,31 +374,31 @@ const (
 	scriptGreek
 )
 
-// hiddenChars describes the first hiding character or mixed-script word
-// in s. Words are split at slashes and whitespace, so a path may have
-// components in different scripts.
+// hiddenChars describes the first hiding character or mixed-script run
+// of letters in s. Any other character ends a run, so "Отчет_final.docx"
+// is three runs in one script each, while "сurl" with a Cyrillic с is one
+// mixed run.
 func hiddenChars(s string) (string, bool) {
 	scripts := 0
 	for _, r := range s {
 		switch {
-		case r == '/' || r == ' ' || r == '\t' || r == '\n':
-			scripts = 0
 		case 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z':
 			scripts |= scriptLatin
 		case r < utf8.RuneSelf:
+			scripts = 0
 		case unicode.Is(unicode.Cf, r):
 			if isBidiControl(r) {
 				return fmt.Sprintf("bidirectional control character U+%04X", r), true
 			}
 			return fmt.Sprintf("invisible character U+%04X", r), true
-		case unicode.IsSpace(r):
-			scripts = 0
 		case unicode.Is(unicode.Latin, r):
 			scripts |= scriptLatin
 		case unicode.Is(unicode.Cyrillic, r):
 			scripts |= scriptCyrillic
 		case unicode.Is(unicode.Greek, r):
 			scripts |= scriptGreek
+		default:
+			scripts = 0
 		}
 		if scripts&(scripts-1) != 0 {
 			return "a word mixing Latin, Cyrillic or Greek letters", true

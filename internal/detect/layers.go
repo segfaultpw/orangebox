@@ -22,8 +22,10 @@ import (
 //     interpreter as its program, directly or through cat.
 //   - pipe: echo or printf output piped into a shell or interpreter as its
 //     program, directly or through cat.
-//   - base64: base64 -d or openssl base64 -d input, a base64 run in the
-//     text, or the argument of a decoding call such as atob.
+//   - base64: base64 -d, basenc --base64 -d or openssl base64 -d input, a
+//     base64 run in the text, or the argument of a decoding call such as
+//     atob.
+//   - base32: base32 -d or basenc --base32 -d input.
 //   - hex: xxd -r input, a bare hex run, or the text with \xHH escapes
 //     decoded in place.
 //   - printf: printf output whose format or %b arguments use code escapes.
@@ -36,6 +38,7 @@ const (
 	ViaShC      = "sh -c"
 	ViaEval     = "eval"
 	ViaBase64   = "base64"
+	ViaBase32   = "base32"
 	ViaHex      = "hex"
 	ViaPrintf   = "printf"
 	ViaANSIC    = "ansi-c"
@@ -349,6 +352,10 @@ var revStep = step{ViaRev, reverseLines}
 
 func base64Step(ignoreGarbage bool) step {
 	return step{ViaBase64, func(s string, r *run) (string, bool) { return decodeBase64Tool(s, ignoreGarbage, r) }}
+}
+
+func base32Step(ignoreGarbage bool) step {
+	return step{ViaBase32, func(s string, r *run) (string, bool) { return decodeBase32Tool(s, ignoreGarbage, r) }}
 }
 
 func xxdStep(plain bool, cols int) step {
@@ -899,7 +906,7 @@ func readsStdin(name string, args []word) bool {
 		if _, ok, _ := shellScript(args); ok {
 			return false
 		}
-		if hasShortFlag(args, 's') {
+		if leadingFlag(args, 's', "oO") {
 			return true
 		}
 		withArg = "oO"
@@ -930,6 +937,25 @@ func hasShortFlag(args []word, f byte) bool {
 		v := a.val
 		if len(v) > 1 && v[0] == '-' && v[1] != '-' && strings.IndexByte(v[1:], f) >= 0 {
 			return true
+		}
+	}
+	return false
+}
+
+// leadingFlag reports option letter f among the options before the first
+// operand, which are the only ones a shell reads as its own: in
+// "bash ./x.sh -s" the -s belongs to the script.
+func leadingFlag(args []word, f byte, withArg string) bool {
+	for i := 0; i < len(args); i++ {
+		v := args[i].val
+		if v == "-" || v == "--" || len(v) < 2 || v[0] != '-' && v[0] != '+' {
+			return false
+		}
+		if v[0] == '-' && v[1] != '-' && strings.IndexByte(v[1:], f) >= 0 {
+			return true
+		}
+		if longWithArg[v] || len(v) == 2 && strings.IndexByte(withArg, v[1]) >= 0 {
+			i++
 		}
 	}
 	return false
@@ -987,6 +1013,21 @@ func decoderFor(name string, args []word) (decoder, bool) {
 			return decoder{}, false
 		}
 		return decoder{step: base64Step(hasShortFlag(args, 'i') || hasLongPrefix(args, "--ignore-garbage"))}, true
+	case "base32", "basenc":
+		if !hasShortFlag(args, 'd') && !hasLongPrefix(args, "--decode") {
+			return decoder{}, false
+		}
+		if ops := operands(args, "w"); len(ops) > 0 && !isStdinName(ops[0].val) {
+			return decoder{}, false
+		}
+		garbage := hasShortFlag(args, 'i') || hasLongPrefix(args, "--ignore-garbage")
+		switch {
+		case name == "base32" || hasWord(args, "--base32"):
+			return decoder{step: base32Step(garbage)}, true
+		case hasWord(args, "--base64") || hasWord(args, "--base64url"):
+			return decoder{step: base64Step(garbage)}, true
+		}
+		return decoder{}, false
 	case "openssl":
 		b64 := len(args) > 0 && args[0].val == "base64" || hasWord(args, "-base64") || hasWord(args, "-a")
 		if !b64 || !hasWord(args, "-d") || hasWord(args, "-in") {

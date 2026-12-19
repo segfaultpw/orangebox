@@ -2,6 +2,7 @@ package detect
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -20,15 +21,19 @@ type Script struct {
 type Cmd struct {
 	// Name is the program that runs, as written after quote removal, with
 	// assignments and wrappers such as sudo skipped. Expansions are kept as
-	// written. It is empty for a statement that runs no program, such as a
-	// bare assignment, and for a pipeline stage that is a compound command.
+	// written, cut to maxExpansionText bytes. It is empty for a statement
+	// that runs no program, such as a bare assignment, and for a pipeline
+	// stage that is a compound command.
 	Name string
 	Args []string
 	// Dynamic reports that the program cannot be read from the text: an
 	// expansion, a substitution or a glob decides the name of the file run,
 	// as in $cmd, ${a}${b}, c$(x)rl or /bin/c?t, or IFS or brace expansion
 	// splits it. An expansion that only supplies a directory, as in
-	// "$HOME/bin/tool", does not count.
+	// "$HOME/bin/tool", does not count, nor does a name that is one whole
+	// command substitution, as in eval "$(ssh-agent -s)": that is a program
+	// printing the command, which is ordinary, and when the program decodes
+	// it decode-then-execute reports it.
 	Dynamic   bool
 	Redirects []Redirect
 	// Heredoc is what the command reads from its last here-document or
@@ -44,7 +49,9 @@ type Cmd struct {
 
 	name wordInfo
 	args []wordInfo
-	doc  wordInfo
+	// doc describes standard input when it is a here-document, a
+	// here-string or a process substitution read through <.
+	doc wordInfo
 }
 
 // Redirect is a redirection. Op is the operator with its file descriptor
@@ -56,10 +63,18 @@ type Redirect struct {
 
 // wordInfo is what a word's structure says beyond its text.
 type wordInfo struct {
-	param   bool // it has a parameter expansion
-	subst   bool // it is one command or process substitution and nothing else
-	decoded bool // it has a substitution that runs a decoder
+	param bool // it has a parameter expansion
+	subst bool // it is one command or process substitution and nothing else
+	// decoded: it has a substitution that runs a decoder, or expands a
+	// variable assigned such a substitution earlier in the script.
+	decoded bool
 }
+
+// maxExpansionText bounds the text of one expansion copied into a word.
+// Substitutions nest, and copying each into the words around it would
+// make the words' total size quadratic in the command; the commands
+// inside a substitution are pipelines of their own anyway.
+const maxExpansionText = 128
 
 // maxParseBytes bounds the text given to the shell parser, whose cost
 // grows faster than the tokenizer's on hostile input; longer text is
@@ -102,7 +117,7 @@ func parseTree(src string, r *run) (Script, bool) {
 	if err != nil {
 		return Script{}, false
 	}
-	b := &builder{src: src, r: r, copyLimit: 4*len(src) + 4096}
+	b := &builder{src: src, r: r, vars: map[string]bool{}}
 	b.stmts(f.Stmts)
 	return Script{Pipelines: b.out, Parsed: true}, true
 }
@@ -112,14 +127,11 @@ type builder struct {
 	src string
 	r   *run
 	out [][]Cmd
-	// copied counts the bytes copied into rendered words. Every word that
-	// holds a substitution copies the substitution's text, so nested
-	// substitutions would copy a quadratic amount; past copyLimit words
-	// are taken from the source as written instead.
-	copied    int
-	copyLimit int
 	// decoders counts the pipelines in out that run a decoder.
 	decoders int
+	// vars holds, for each variable assigned so far, whether its value
+	// came from a decoding substitution.
+	vars map[string]bool
 }
 
 func (b *builder) stmts(ss []*syntax.Stmt) {
@@ -226,7 +238,12 @@ func (b *builder) nested(n syntax.Node) {
 func (b *builder) call(c *syntax.CallExpr, redirs []*syntax.Redirect) Cmd {
 	var cmd Cmd
 	for _, a := range c.Assigns {
-		cmd.Assigns = append(cmd.Assigns, b.assign(a))
+		v, info := b.assign(a)
+		cmd.Assigns = append(cmd.Assigns, v)
+		// Prefix assignments only reach the command's environment.
+		if len(c.Args) == 0 {
+			b.setVar(a, info)
+		}
 	}
 	ws := make([]word, len(c.Args))
 	infos := make([]wordInfo, len(c.Args))
@@ -248,13 +265,26 @@ func (b *builder) call(c *syntax.CallExpr, redirs []*syntax.Redirect) Cmd {
 		}
 	}
 	b.redirects(&cmd, redirs)
+	if baseName(cmd.Name) == "read" && cmd.doc.decoded {
+		for _, o := range operands(argWords(&cmd), "adinNptu") {
+			b.vars[o.val] = true
+		}
+	}
 	return cmd
+}
+
+// setVar records whether a variable assignment stores decoded data.
+func (b *builder) setVar(a *syntax.Assign, info wordInfo) {
+	if a.Name != nil && a.Index == nil && a.Array == nil {
+		b.vars[a.Name.Value] = info.decoded
+	}
 }
 
 func (b *builder) decl(c *syntax.DeclClause, redirs []*syntax.Redirect) Cmd {
 	var cmd Cmd
 	for _, a := range c.Assigns {
-		cmd.Assigns = append(cmd.Assigns, b.assign(a))
+		v, _ := b.assign(a)
+		cmd.Assigns = append(cmd.Assigns, v)
 	}
 	if c.Variant != nil {
 		cmd.Name = c.Variant.Value
@@ -268,8 +298,9 @@ func (b *builder) decl(c *syntax.DeclClause, redirs []*syntax.Redirect) Cmd {
 		case a.Naked && a.Name != nil:
 			v = a.Name.Value
 		default:
-			v = b.assign(a)
+			v, info = b.assign(a)
 			cmd.Assigns = append(cmd.Assigns, v)
+			b.setVar(a, info)
 		}
 		cmd.Args = append(cmd.Args, v)
 		cmd.args = append(cmd.args, info)
@@ -278,20 +309,20 @@ func (b *builder) decl(c *syntax.DeclClause, redirs []*syntax.Redirect) Cmd {
 	return cmd
 }
 
-func (b *builder) assign(a *syntax.Assign) string {
+func (b *builder) assign(a *syntax.Assign) (string, wordInfo) {
 	if a.Name == nil || a.Index != nil || a.Array != nil {
-		b.substs(a)
-		return b.slice(a)
+		return b.abbrev(a), b.substs(a)
 	}
 	op := "="
 	if a.Append {
 		op = "+="
 	}
-	v := ""
+	var v string
+	var info wordInfo
 	if a.Value != nil {
-		v, _ = b.word(a.Value, quoteNone)
+		v, info = b.word(a.Value, quoteNone)
 	}
-	return a.Name.Value + op + v
+	return a.Name.Value + op + v, info
 }
 
 func (b *builder) redirects(cmd *Cmd, rs []*syntax.Redirect) {
@@ -307,6 +338,8 @@ func (b *builder) redirects(cmd *Cmd, rs []*syntax.Redirect) {
 		}
 		cmd.Redirects = append(cmd.Redirects, Redirect{Op: op, Target: target})
 		switch {
+		case r.Op == syntax.RdrIn && (r.N == nil || r.N.Value == "0") && isProcSubst(r.Word):
+			cmd.doc = info
 		case r.Op == syntax.WordHdoc:
 			cmd.Heredoc, cmd.doc = target, info
 		case r.Hdoc != nil:
@@ -333,6 +366,14 @@ func quotedDelimiter(w *syntax.Word) bool {
 		}
 	}
 	return false
+}
+
+func isProcSubst(w *syntax.Word) bool {
+	if w == nil || len(w.Parts) != 1 {
+		return false
+	}
+	_, ok := w.Parts[0].(*syntax.ProcSubst)
+	return ok
 }
 
 // stripTabs removes the leading tabs of every line, as <<- does.
@@ -367,12 +408,8 @@ func (b *builder) word(w *syntax.Word, q quoting) (string, wordInfo) {
 			return v, info
 		}
 	}
-	if b.copied > b.copyLimit {
-		return b.slice(w), info
-	}
 	var sb strings.Builder
 	b.render(&sb, w.Parts, q)
-	b.copied += sb.Len()
 	return sb.String(), info
 }
 
@@ -414,7 +451,7 @@ func (b *builder) renderSingle(p syntax.WordPart, q quoting) (string, bool) {
 			return "", true
 		}
 	case *syntax.CmdSubst, *syntax.ProcSubst, *syntax.ParamExp, *syntax.ArithmExp, *syntax.ExtGlob:
-		return b.slice(x), true
+		return b.abbrev(x), true
 	}
 	return "", false
 }
@@ -434,7 +471,7 @@ func (b *builder) render(sb *strings.Builder, ps []syntax.WordPart, q quoting) {
 		case *syntax.DblQuoted:
 			b.render(sb, x.Parts, quoteDouble)
 		default:
-			sb.WriteString(b.slice(x))
+			sb.WriteString(b.abbrev(x))
 		}
 	}
 }
@@ -454,6 +491,9 @@ func (b *builder) substs(n syntax.Node) wordInfo {
 			return false
 		case *syntax.ParamExp:
 			info.param = true
+			if y.Param != nil && b.vars[y.Param.Value] {
+				info.decoded = true
+			}
 		}
 		return true
 	})
@@ -474,6 +514,19 @@ func (b *builder) slice(n syntax.Node) string {
 	end = min(max(end, 0), len(b.src))
 	start = min(max(start, 0), end)
 	return b.src[start:end]
+}
+
+// abbrev is the source text of n, cut after maxExpansionText bytes.
+func (b *builder) abbrev(n syntax.Node) string {
+	v := b.slice(n)
+	if len(v) <= maxExpansionText {
+		return v
+	}
+	i := maxExpansionText
+	for k := 0; k < utf8.UTFMax-1 && !utf8.RuneStart(v[i]); k++ {
+		i--
+	}
+	return v[:i] + "..."
 }
 
 // unquoteLit removes the backslashes that quote characters in a literal.
@@ -506,6 +559,9 @@ func unquoteLit(v string, q quoting) string {
 // dynamicName reports whether w, a command name, leaves the program to be
 // decided at run time; Cmd.Dynamic describes the cases.
 func dynamicName(w *syntax.Word) bool {
+	if wholeSubst(w) {
+		return false
+	}
 	dyn := false
 	var scan func(ps []syntax.WordPart, quoted bool) bool
 	scan = func(ps []syntax.WordPart, quoted bool) bool {
@@ -556,31 +612,53 @@ func dynamicName(w *syntax.Word) bool {
 func tokenScript(src string, r *run) Script {
 	sc := tokenize(src, r)
 	s := Script{Pipelines: make([][]Cmd, 0, len(sc.pipelines))}
+	// decoding counts, for each prefix of the pipelines, those that run a
+	// decoder; a word's substitutions are a range of pipelines.
+	decoding := make([]int, 1, len(sc.pipelines)+1)
+	decoded := func(w word) bool {
+		return w.subTo > w.subFrom && w.subTo < len(decoding) && decoding[w.subTo] > decoding[w.subFrom]
+	}
 	for _, p := range sc.pipelines {
 		cmds := make([]Cmd, 0, len(p))
+		n := decoding[len(decoding)-1]
+		dec := false
 		for _, c := range p {
-			cmds = append(cmds, tokenCmd(c))
+			cmd := tokenCmd(c, decoded)
+			dec = dec || isDecoder(cmd)
+			cmds = append(cmds, cmd)
 		}
+		if dec {
+			n++
+		}
+		decoding = append(decoding, n)
 		s.Pipelines = append(s.Pipelines, cmds)
 	}
 	return s
 }
 
-func tokenCmd(c *command) Cmd {
+func tokenCmd(c *command, decoded func(word) bool) Cmd {
 	var cmd Cmd
 	start, wrappers, assigns := skipPrecommands(c.words, true)
 	cmd.Wrappers, cmd.Assigns = wrappers, assigns
+	info := func(w word) wordInfo {
+		i := tokenInfo(w.val)
+		i.decoded = decoded(w)
+		return i
+	}
 	if start < len(c.words) {
 		cmd.Name = c.words[start].val
-		cmd.name = tokenInfo(cmd.Name)
-		cmd.Dynamic = dynamicText(cmd.Name)
+		cmd.name = info(c.words[start])
+		cmd.Dynamic = !cmd.name.subst && dynamicText(cmd.Name)
 		for _, w := range c.words[start+1:] {
 			cmd.Args = append(cmd.Args, w.val)
-			cmd.args = append(cmd.args, tokenInfo(w.val))
+			cmd.args = append(cmd.args, info(w))
 		}
 	}
 	for _, r := range c.redirs {
 		cmd.Redirects = append(cmd.Redirects, Redirect{Op: r.op, Target: r.target.val})
+		if (r.op == "<" || r.op == "0<") && strings.HasPrefix(r.target.val, "<(") {
+			cmd.doc = info(r.target)
+		}
 	}
 	if c.stdin != nil {
 		cmd.Heredoc = c.stdin.text

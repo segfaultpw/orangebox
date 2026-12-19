@@ -149,6 +149,42 @@ scan:
 	return string(out), len(out) > 0
 }
 
+// decodeBase32Tool decodes as GNU base32 -d does, with the RFC 4648
+// alphabet: it writes what it decoded before the first invalid byte and
+// decodes a final partial group; with ignoreGarbage (-i) it skips invalid
+// bytes instead. Whitespace is skipped and padding ends a group.
+func decodeBase32Tool(s string, ignoreGarbage bool, r *run) (string, bool) {
+	out := make([]byte, 0, len(s)/8*5+5)
+	acc, bits := uint16(0), 0
+scan:
+	for i := 0; i < len(s); i++ {
+		if r.tick() {
+			return "", false
+		}
+		c := s[i]
+		switch {
+		case 'A' <= c && c <= 'Z', '2' <= c && c <= '7':
+			v := c - 'A'
+			if c <= '7' {
+				v = c - '2' + 26
+			}
+			// Only the last 13 bits are ever read: up to 7 pending and 5 new.
+			acc = (acc<<5 | uint16(v)) & 0x1fff
+			bits += 5
+			if bits >= 8 {
+				bits -= 8
+				out = append(out, byte(acc>>bits&0xff))
+			}
+		case c == '=':
+			acc, bits = 0, 0
+		case isSpace(c) || ignoreGarbage:
+		default:
+			break scan
+		}
+	}
+	return string(out), len(out) > 0
+}
+
 // xxdReverse follows the loop xxd -r uses to read hex (huntype in xxd.c).
 // In plain mode (-p) whitespace is skipped; otherwise each line is an
 // offset, then at most cols bytes of hex, and bytes land at their offsets

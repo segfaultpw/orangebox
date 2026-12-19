@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -109,7 +110,7 @@ var knownLang = map[string]bool{LangShell: true, LangPython: true, LangPerl: tru
 var knownVia = map[string]bool{
 	ViaShC: true, ViaEval: true, ViaBase64: true, ViaHex: true, ViaPrintf: true, ViaANSIC: true,
 	ViaRev: true, ViaURL: true, ViaHeredoc: true, ViaPython: true, ViaPerl: true, ViaNode: true,
-	ViaPipe: true, ViaEcho: true,
+	ViaPipe: true, ViaEcho: true, ViaBase32: true,
 }
 
 // mostlyPrintable restates the layer filter independently of the code under
@@ -213,6 +214,21 @@ var base64Cases = []unwrapCase{
 }
 
 func TestBase64PipeToShell(t *testing.T) { runCases(t, base64Cases) }
+
+// b32 is RFC 4648 base32, as base32 prints it.
+func b32(s string) string { return base32.StdEncoding.EncodeToString([]byte(s)) }
+
+var base32Cases = []unwrapCase{
+	{"base32", "echo " + b32(payload) + " | base32 -d | sh", []Layer{layer(1, ViaBase32, payload)}},
+	{"long flag", "base32 --decode <<< " + b32(payload) + " | sh", []Layer{layer(1, ViaBase32, payload)}},
+	{"ignore garbage", "echo '" + b32(payload)[:8] + "*" + b32(payload)[8:] + "' | base32 -di | sh", []Layer{layer(1, ViaBase32, payload)}},
+	{"basenc base32", "echo " + b32(payload) + " | basenc --base32 -d | sh", []Layer{layer(1, ViaBase32, payload)}},
+	{"basenc base64", "echo '" + b64(payload) + "' | basenc --base64 --decode | sh", []Layer{layer(1, ViaBase64, payload)}},
+	{"encoding only", "echo id | base32 | sh", nil},
+	{"file operand", "base32 -d payload.txt | sh", nil},
+}
+
+func TestBase32(t *testing.T) { runCases(t, base32Cases) }
 
 func nestBase64(inner string, levels int) []string {
 	out := []string{inner}
@@ -412,6 +428,8 @@ var pipeCases = []unwrapCase{
 	{"through cat", "echo 'import os' | cat | python3 -", []Layer{layer(1, ViaPipe, "import os")}},
 	{"after a runner", "echo id | sudo -u root bash", []Layer{layer(1, ViaPipe, "id")}},
 	{"interpreter with a script", "echo id | bash script.sh", nil},
+	{"-s given to the script", "echo id | bash ./x.sh -s", nil},
+	{"-s after an option argument", "echo id | bash -o pipefail -s", []Layer{layer(1, ViaPipe, "id")}},
 }
 
 func TestPipeToInterpreter(t *testing.T) { runCases(t, pipeCases) }
@@ -854,6 +872,10 @@ func tool(ignoreGarbage bool) func(string, *run) (string, bool) {
 	return func(s string, r *run) (string, bool) { return decodeBase64Tool(s, ignoreGarbage, r) }
 }
 
+func b32tool(ignoreGarbage bool) func(string, *run) (string, bool) {
+	return func(s string, r *run) (string, bool) { return decodeBase32Tool(s, ignoreGarbage, r) }
+}
+
 func xxd(plain bool, cols int) func(string, *run) (string, bool) {
 	return func(s string, r *run) (string, bool) { return xxdReverse(s, plain, cols, r) }
 }
@@ -885,6 +907,11 @@ func TestDecoders(t *testing.T) {
 		{"tool prefix before garbage", tool(false), "Y3VybCBo*dHRw", "curl h", true},
 		{"tool -i", tool(true), "Y3VybCBo*dHRw", "curl http", true},
 		{"tool partial group", tool(false), "QUI", "AB", true},
+		{"base32", b32tool(false), "NFSCA===", "id ", true},
+		{"base32 partial group", b32tool(false), "NFSA", "id", true},
+		{"base32 stops at garbage", b32tool(false), "NFSCA===*NFSA", "id ", true},
+		{"base32 -i", b32tool(true), "NFSCA===*NFSA", "id id", true},
+		{"base32 lower case is garbage", b32tool(false), "nfsa", "", false},
 		{"tool padding mid stream", tool(false), "YQ==YQ==", "aa", true},
 		{"tool nothing decoded", tool(false), "*", "", false},
 		{"xxd -p separators", xxd(true, 16), "63:75:72:6c", "curl", true},
@@ -981,6 +1008,7 @@ func TestScansSurviveDeadlineAtEveryStep(t *testing.T) {
 		"visible":          func(r *run) { visible("   \uFFFD"+text, r) },
 		"decodeBase64":     func(r *run) { decodeBase64("aWQgL WE=", r) },
 		"decodeBase64Tool": func(r *run) { decodeBase64Tool("aWQgL*WE=", true, r) },
+		"decodeBase32Tool": func(r *run) { decodeBase32Tool("NFSC*A===", true, r) },
 		"decodeHex":        func(r *run) { decodeHex("6964 0a", r) },
 		"xxdReverse plain": func(r *run) { xxdReverse("63 75:7z\n72", true, 16, r) },
 		"xxdReverse dump":  func(r *run) { xxdReverse("10: 6364\nzz\n0: 6162  ab", false, 16, r) },
@@ -1049,7 +1077,7 @@ func seeds() []string {
 	out = append(out, plainCommands...)
 	out = append(out, binaryCommands()...)
 	for _, cs := range [][]unwrapCase{
-		base64Cases, nestedBase64Cases(), shDashCCases, evalCases, heredocCases, interpreterCases,
+		base64Cases, base32Cases, nestedBase64Cases(), shDashCCases, evalCases, heredocCases, interpreterCases,
 		hexCases, ansiCases, printfCases, revCases, urlCases, echoCases, pipeCases, genericCases, sanitizeCases,
 	} {
 		for _, c := range cs {

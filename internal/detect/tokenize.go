@@ -5,6 +5,9 @@ import "strings"
 type word struct {
 	val string
 	pos int
+	// subFrom and subTo delimit the pipelines, in script.pipelines, of the
+	// substitutions inside the word; equal when it has none.
+	subFrom, subTo int
 }
 
 type input struct {
@@ -70,6 +73,9 @@ type frame struct {
 	wordPos int
 	redir   redir
 	redirOp string
+	// hasSub and subFrom track the substitutions of the current word.
+	hasSub  bool
+	subFrom int
 	cmd     *command
 	pipe    []*command
 }
@@ -320,6 +326,10 @@ func (lx *lexer) braces(f *frame) {
 // whose opening is skip bytes long.
 func (lx *lexer) push(f *frame, closer byte, skip int) {
 	f.begin(lx.i)
+	if !f.hasSub {
+		f.hasSub = true
+		f.subFrom = len(lx.out.pipelines)
+	}
 	if len(lx.frames) >= maxNest {
 		end := lx.skipNested(closer, lx.i+skip)
 		f.word = append(f.word, lx.text[lx.i:end]...)
@@ -465,6 +475,10 @@ func (lx *lexer) endWord(f *frame) {
 		return
 	}
 	w := word{val: string(f.word), pos: f.wordPos}
+	if f.hasSub {
+		w.subFrom, w.subTo = f.subFrom, len(lx.out.pipelines)
+		f.hasSub = false
+	}
 	f.word = f.word[:0]
 	f.inWord = false
 	r := f.redir
