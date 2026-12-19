@@ -183,6 +183,9 @@ func TestKeyAheadOfLogNotesMismatch(t *testing.T) {
 	if !strings.Contains(n.Message, "7") || !strings.Contains(n.Message, "3") {
 		t.Fatalf("note %q does not name both positions", n.Message)
 	}
+	if !n.KeyAhead {
+		t.Fatal("note does not mark the key as ahead of the log")
+	}
 	if seq, hash, _ := s.Last(); seq != 3 || hash != recs[2].Line.Hash {
 		t.Fatalf("Last() = %d %q, want the log's last entry", seq, hash)
 	}
@@ -201,7 +204,9 @@ func TestKeyAheadOfEmptyLogNotesMismatch(t *testing.T) {
 	dir, root := initDir(t)
 	setKey(t, dir, seal.State{Seq: 5, Key: seal.At(root, 5)})
 	s, notes := openWithNotes(t, dir)
-	onlyNote(t, notes, RuleKeyLogMismatch)
+	if n := onlyNote(t, notes, RuleKeyLogMismatch); !n.KeyAhead {
+		t.Fatal("note does not mark the key as ahead of the empty log")
+	}
 	b := mustAppend(t, s, event(1))
 	mustClose(t, s)
 	if b.Seq != 5 || b.Prev != "" {
@@ -221,6 +226,9 @@ func TestKeyBehindWithForgedEntriesNotesMismatch(t *testing.T) {
 	n := onlyNote(t, notes, RuleKeyLogMismatch)
 	if !strings.Contains(n.Message, "entry 4") {
 		t.Fatalf("note %q does not name the first entry that failed", n.Message)
+	}
+	if n.KeyAhead {
+		t.Fatal("a key behind the log is marked as ahead")
 	}
 	if st := loadKey(t, dir); st != (seal.State{Seq: 6, Key: seal.At(root, 6)}) {
 		t.Fatalf("key file = seq %d, want 6 with At(root, 6)", st.Seq)

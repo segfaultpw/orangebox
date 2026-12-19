@@ -15,6 +15,10 @@ import (
 type RecoveryNote struct {
 	Rule    string
 	Message string
+	// KeyAhead marks a key-log-mismatch where the key file was ahead of the
+	// log. Besides tampering, a power loss within the last sync window can
+	// cause that, because the kernel may write back the key file first.
+	KeyAhead bool
 }
 
 // Rules used in recovery notes.
@@ -68,8 +72,9 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 	if len(segs) == 0 {
 		if st.Seq != 1 {
 			notes = append(notes, RecoveryNote{
-				Rule:    RuleKeyLogMismatch,
-				Message: fmt.Sprintf("key file is at seq %d but the log has no entries", st.Seq),
+				Rule:     RuleKeyLogMismatch,
+				Message:  fmt.Sprintf("key file is at seq %d but the log has no entries", st.Seq),
+				KeyAhead: true,
 			})
 		}
 		return notes, nil
@@ -96,8 +101,9 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 	case st.Seq == next:
 	case st.Seq > next:
 		notes = append(notes, RecoveryNote{
-			Rule:    RuleKeyLogMismatch,
-			Message: fmt.Sprintf("key file is at seq %d but the log ends at seq %d; continuing from seq %d", st.Seq, s.lastSeq, st.Seq),
+			Rule:     RuleKeyLogMismatch,
+			Message:  fmt.Sprintf("key file is at seq %d but the log ends at seq %d; continuing from seq %d", st.Seq, s.lastSeq, st.Seq),
+			KeyAhead: true,
 		})
 	default:
 		key, problem, err := s.ratchet(segs, st)

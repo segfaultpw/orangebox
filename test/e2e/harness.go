@@ -1,0 +1,300 @@
+// Package e2e drives the real orangebox and orangeboxd binaries. TestMain
+// builds them; Start runs a daemon on temporary directories, without root,
+// network or systemd.
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/seal"
+	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/verify"
+)
+
+// Paths of the binaries built by TestMain.
+var (
+	OrangeboxBin  string
+	OrangeboxdBin string
+)
+
+const (
+	readyTimeout = 10 * time.Second
+	stopTimeout  = 10 * time.Second
+)
+
+// FixtureDir holds the recorded Claude Code hook payloads.
+var FixtureDir = filepath.Join("..", "..", "testdata", "claudecode")
+
+var trackOnce sync.Once
+
+// trackSources reads every source file of the module from inside a test.
+// go test caches a package's result by the files its tests open, and the
+// binaries are built by a subprocess it cannot see, so without this a
+// change to the daemon would leave a stale cached pass.
+func trackSources(t *testing.T) {
+	t.Helper()
+	trackOnce.Do(func() {
+		root := filepath.Join("..", "..")
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if path != root && strings.HasPrefix(d.Name(), ".") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if strings.HasSuffix(path, ".go") || d.Name() == "go.mod" || d.Name() == "go.sum" {
+				_, err = os.ReadFile(path) //nolint:gosec // walking the module's own tree
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatalf("read module sources: %v", err)
+		}
+	})
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// Instance is one orangeboxd under test.
+type Instance struct {
+	t          *testing.T
+	StateDir   string
+	RunDir     string
+	ConfigPath string
+	Root       seal.Key
+
+	socket string
+	cmd    *exec.Cmd
+	stderr *syncBuffer
+	exited chan struct{}
+	err    error
+}
+
+// Prepare writes a config and a fresh key under a new temporary directory
+// without starting the daemon. extra is TOML appended to the config.
+func Prepare(t *testing.T, extra string) *Instance {
+	t.Helper()
+	trackSources(t)
+	// Unix socket paths are limited to 108 bytes, which a test's TempDir can
+	// exceed.
+	base, err := os.MkdirTemp("", "obx-e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	i := &Instance{
+		t:          t,
+		StateDir:   filepath.Join(base, "state"),
+		RunDir:     filepath.Join(base, "run"),
+		ConfigPath: filepath.Join(base, "config.toml"),
+	}
+	i.socket = filepath.Join(i.RunDir, "ingest.sock")
+	if err := os.Mkdir(i.StateDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if i.Root, err = seal.NewRoot(); err != nil {
+		t.Fatal(err)
+	}
+	if err := seal.SaveState(filepath.Join(i.StateDir, store.KeyFileName), seal.State{Seq: 1, Key: i.Root}); err != nil {
+		t.Fatal(err)
+	}
+	text := fmt.Sprintf("state_dir = %q\nrun_dir = %q\nrules_dir = %q\n", i.StateDir, i.RunDir, filepath.Join(base, "rules.d")) + extra
+	if err := os.WriteFile(i.ConfigPath, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(i.kill)
+	return i
+}
+
+// Start prepares an instance with the default settings and starts it.
+func Start(t *testing.T) *Instance {
+	t.Helper()
+	i := Prepare(t, "")
+	i.Restart()
+	return i
+}
+
+// Socket is the ingest socket hooks of this instance send to.
+func (i *Instance) Socket() string { return i.socket }
+
+// SetSocket points Hook at another ingest socket, such as one passed to the
+// daemon by socket activation.
+func (i *Instance) SetSocket(path string) { i.socket = path }
+
+// Restart starts the daemon again on the same directories and waits until
+// it has written its start entries.
+func (i *Instance) Restart() {
+	i.t.Helper()
+	cmd := exec.CommandContext(context.Background(), OrangeboxdBin, "--config", i.ConfigPath) //nolint:gosec // the binary TestMain built
+	i.Launch(cmd)
+}
+
+// Launch starts cmd, which must run orangeboxd for this instance, and waits
+// until the daemon has written its start entries.
+func (i *Instance) Launch(cmd *exec.Cmd) {
+	i.t.Helper()
+	if i.cmd != nil {
+		i.t.Fatal("daemon is already running")
+	}
+	before := i.lastSeq()
+	i.stderr = &syncBuffer{}
+	cmd.Stdout, cmd.Stderr = i.stderr, i.stderr
+	if err := cmd.Start(); err != nil {
+		i.t.Fatal(err)
+	}
+	i.cmd, i.exited, i.err = cmd, make(chan struct{}), nil
+	go func() {
+		i.err = cmd.Wait()
+		close(i.exited)
+	}()
+	deadline := time.Now().Add(readyTimeout)
+	for {
+		recs := i.Log()
+		if n := len(recs); n > 0 && recs[n-1].Body.Seq > before && recs[n-1].Body.Kind == entry.KindConfigLoad {
+			return
+		}
+		select {
+		case <-i.exited:
+			i.cmd = nil
+			i.t.Fatalf("orangeboxd exited during start: %v\n%s", i.err, i.stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			i.t.Fatalf("orangeboxd not ready after %v\n%s", readyTimeout, i.stderr.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (i *Instance) lastSeq() uint64 {
+	recs := i.Log()
+	if len(recs) == 0 {
+		return 0
+	}
+	return recs[len(recs)-1].Body.Seq
+}
+
+// Stop sends SIGTERM and requires a clean exit.
+func (i *Instance) Stop() {
+	i.t.Helper()
+	if i.cmd == nil {
+		i.t.Fatal("daemon is not running")
+	}
+	if err := i.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		i.t.Fatal(err)
+	}
+	select {
+	case <-i.exited:
+	case <-time.After(stopTimeout):
+		i.t.Fatalf("orangeboxd did not stop within %v\n%s", stopTimeout, i.stderr.String())
+	}
+	i.cmd = nil
+	if i.err != nil {
+		i.t.Fatalf("orangeboxd exited with %v\n%s", i.err, i.stderr.String())
+	}
+}
+
+// Stderr is what the daemon has written to stdout and stderr so far.
+func (i *Instance) Stderr() string { return i.stderr.String() }
+
+func (i *Instance) kill() {
+	if i.cmd == nil {
+		return
+	}
+	_ = i.cmd.Process.Kill()
+	<-i.exited
+	i.cmd = nil
+}
+
+// Log reads every entry. Any unreadable line fails the test.
+func (i *Instance) Log() []store.Record {
+	i.t.Helper()
+	var out []store.Record
+	for rec, err := range store.Read(i.StateDir) {
+		if err != nil {
+			i.t.Fatal(err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+// Verify checks the log with the instance's root key.
+func (i *Instance) Verify() verify.Report {
+	i.t.Helper()
+	r, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: []seal.Key{i.Root}})
+	if err != nil {
+		i.t.Fatal(err)
+	}
+	return r
+}
+
+// HookResult is what one orangebox hook run did.
+type HookResult struct {
+	Code           int
+	Stdout, Stderr string
+	Took           time.Duration
+}
+
+// Hook runs orangebox hook for Claude Code with a fixture from
+// testdata/claudecode, named without its extension.
+func (i *Instance) Hook(fixture string) HookResult {
+	i.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(FixtureDir, fixture+".json")) //nolint:gosec // fixture names come from the tests
+	if err != nil {
+		i.t.Fatal(err)
+	}
+	return RunHook(i.t, raw, "--harness", "claude-code", "--socket", i.socket)
+}
+
+// RunHook runs orangebox hook with the given stdin and arguments.
+func RunHook(t *testing.T, stdin []byte, args ...string) HookResult {
+	t.Helper()
+	trackSources(t)
+	cmd := exec.CommandContext(context.Background(), OrangeboxBin, append([]string{"hook"}, args...)...) //nolint:gosec // the binary TestMain built
+	cmd.Stdin = bytes.NewReader(stdin)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	start := time.Now()
+	err := cmd.Run()
+	res := HookResult{Took: time.Since(start), Stdout: stdout.String(), Stderr: stderr.String()}
+	var ee *exec.ExitError
+	switch {
+	case errors.As(err, &ee):
+		res.Code = ee.ExitCode()
+	case err != nil:
+		t.Fatalf("run orangebox hook: %v", err)
+	}
+	return res
+}

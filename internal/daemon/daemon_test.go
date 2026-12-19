@@ -1,0 +1,950 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/segfaultpw/orangebox/internal/client"
+	"github.com/segfaultpw/orangebox/internal/config"
+	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/seal"
+	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/verify"
+	"github.com/segfaultpw/orangebox/internal/version"
+)
+
+const waitLimit = 5 * time.Second
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type env struct {
+	t       *testing.T
+	cfg     config.Config
+	cfgPath string
+	root    seal.Key
+}
+
+// newEnv prepares a state directory with a fresh key, a run directory that
+// does not exist yet, and a config file naming both.
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	base, err := os.MkdirTemp("", "obxd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	e := &env{t: t, cfg: config.Default()}
+	e.cfg.StateDir = filepath.Join(base, "state")
+	e.cfg.RunDir = filepath.Join(base, "run")
+	e.cfg.RulesDir = filepath.Join(base, "rules.d")
+	if err := os.Mkdir(e.cfg.StateDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	e.root, err = seal.NewRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: 1, Key: e.root}); err != nil {
+		t.Fatal(err)
+	}
+	e.cfgPath = filepath.Join(base, "config.toml")
+	e.writeConfig("")
+	return e
+}
+
+func (e *env) writeConfig(extra string) []byte {
+	e.t.Helper()
+	text := fmt.Sprintf("state_dir = %q\nrun_dir = %q\nrules_dir = %q\n", e.cfg.StateDir, e.cfg.RunDir, e.cfg.RulesDir) + extra
+	if err := os.WriteFile(e.cfgPath, []byte(text), 0o600); err != nil {
+		e.t.Fatal(err)
+	}
+	return []byte(text)
+}
+
+type running struct {
+	*env
+	d      *Daemon
+	logs   *syncBuffer
+	cancel context.CancelFunc
+	errc   chan error
+	done   bool
+}
+
+func (e *env) start(observers ...Observer) *running {
+	e.t.Helper()
+	before := len(e.records())
+	r := &running{env: e, d: New(e.cfg, e.cfgPath), logs: &syncBuffer{}, errc: make(chan error, 1)}
+	r.d.log = log.New(r.logs, "orangeboxd: ", 0)
+	for _, o := range observers {
+		r.d.AddObserver(o)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.cancel = cancel
+	go func() { r.errc <- r.d.Run(ctx) }()
+	e.t.Cleanup(func() {
+		if !r.done {
+			cancel()
+			if err := <-r.errc; err != nil {
+				e.t.Errorf("Run: %v", err)
+			}
+		}
+	})
+	r.waitFor("daemon ready", func() bool {
+		recs := e.records()
+		return len(recs) > before && recs[len(recs)-1].Body.Kind == entry.KindConfigLoad
+	})
+	return r
+}
+
+func (r *running) stop() {
+	r.t.Helper()
+	r.cancel()
+	select {
+	case err := <-r.errc:
+		r.done = true
+		if err != nil {
+			r.t.Fatalf("Run returned %v; log: %s", err, r.logs.String())
+		}
+	case <-time.After(waitLimit):
+		r.t.Fatal("daemon did not stop")
+	}
+}
+
+func (r *running) waitFor(what string, cond func() bool) {
+	r.t.Helper()
+	deadline := time.Now().Add(waitLimit)
+	for !cond() {
+		select {
+		case err := <-r.errc:
+			r.done = true
+			r.t.Fatalf("waiting for %s: Run returned %v; log: %s", what, err, r.logs.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			r.t.Fatalf("timed out waiting for %s; log: %s", what, r.logs.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (e *env) records() []store.Record {
+	e.t.Helper()
+	var out []store.Record
+	for rec, err := range store.Read(e.cfg.StateDir) {
+		var le *store.LineError
+		if errors.As(err, &le) {
+			continue
+		}
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func kinds(recs []store.Record) []entry.Kind {
+	out := make([]entry.Kind, len(recs))
+	for i, r := range recs {
+		out[i] = r.Body.Kind
+	}
+	return out
+}
+
+func fixture(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "claudecode", name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func compact(t *testing.T, b []byte) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, b); err != nil {
+		t.Fatalf("compact %q: %v", b, err)
+	}
+	return buf.String()
+}
+
+func (r *running) send(harness string, raw []byte) {
+	r.t.Helper()
+	if err := client.Send(r.cfg.IngestSocket(), harness, raw, 2*time.Second); err != nil {
+		r.t.Fatalf("Send: %v; log: %s", err, r.logs.String())
+	}
+}
+
+// sendRaw writes msg as the whole connection and returns the reply bytes.
+func (r *running) sendRaw(msg []byte) []byte {
+	r.t.Helper()
+	var dl net.Dialer
+	c, err := dl.DialContext(context.Background(), "unix", r.cfg.IngestSocket())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if err := c.SetDeadline(time.Now().Add(waitLimit)); err != nil {
+		r.t.Fatal(err)
+	}
+	if _, err := c.Write(msg); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := c.(*net.UnixConn).CloseWrite(); err != nil {
+		r.t.Fatal(err)
+	}
+	reply, err := io.ReadAll(c)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return reply
+}
+
+func dataMap(t *testing.T, rec store.Record) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(rec.Body.Data, &m); err != nil {
+		t.Fatalf("data of entry %d: %v (%s)", rec.Body.Seq, err, rec.Body.Data)
+	}
+	return m
+}
+
+func norm(t *testing.T, rec store.Record) event.Event {
+	t.Helper()
+	var ev event.Event
+	if err := json.Unmarshal(rec.Body.Norm, &ev); err != nil {
+		t.Fatalf("norm of entry %d: %v", rec.Body.Seq, err)
+	}
+	return ev
+}
+
+func lastOfKind(t *testing.T, recs []store.Record, k entry.Kind) store.Record {
+	t.Helper()
+	for i := len(recs) - 1; i >= 0; i-- {
+		if recs[i].Body.Kind == k {
+			return recs[i]
+		}
+	}
+	t.Fatalf("no %s entry in %v", k, kinds(recs))
+	return store.Record{}
+}
+
+func socketMode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("%s is not a socket: %v", path, fi.Mode())
+	}
+	return fi.Mode().Perm()
+}
+
+func TestStartWritesDaemonStartAndConfigLoad(t *testing.T) {
+	e := newEnv(t)
+	text := e.writeConfig("heartbeat_seconds = 60\n")
+	r := e.start()
+	recs := e.records()
+	if got := kinds(recs); !reflect.DeepEqual(got, []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad}) {
+		t.Fatalf("kinds = %v", got)
+	}
+	if recs[0].Body.Seq != 1 || recs[1].Body.Seq != 2 {
+		t.Fatalf("seqs %d %d", recs[0].Body.Seq, recs[1].Body.Seq)
+	}
+	if got := dataMap(t, recs[0]); !reflect.DeepEqual(got, map[string]any{"version": version.String()}) {
+		t.Fatalf("daemon_start data = %v", got)
+	}
+	sum := sha256.Sum256(text)
+	want := map[string]any{"file": e.cfgPath, "sha256": hex.EncodeToString(sum[:])}
+	if got := dataMap(t, recs[1]); !reflect.DeepEqual(got, want) {
+		t.Fatalf("config_load data = %v, want %v", got, want)
+	}
+	if m := socketMode(t, e.cfg.IngestSocket()); m != 0o666 {
+		t.Fatalf("ingest socket mode %o, want 0666", m)
+	}
+	if m := socketMode(t, e.cfg.AlertsSocket()); m != 0o660 {
+		t.Fatalf("alerts socket mode %o, want 0660", m)
+	}
+	r.stop()
+
+	t.Run("missing config file", func(t *testing.T) {
+		e := newEnv(t)
+		if err := os.Remove(e.cfgPath); err != nil {
+			t.Fatal(err)
+		}
+		e.start()
+		got := dataMap(t, lastOfKind(t, e.records(), entry.KindConfigLoad))
+		if !reflect.DeepEqual(got, map[string]any{"file": e.cfgPath, "missing": true}) {
+			t.Fatalf("config_load data = %v", got)
+		}
+	})
+}
+
+func TestEventIsAppendedBeforeAck(t *testing.T) {
+	r := newEnv(t).start()
+	for _, name := range []string{"pretooluse_bash", "userpromptsubmit", "posttooluse"} {
+		raw := fixture(t, name)
+		r.send("claude-code", raw)
+		last := r.records()[len(r.records())-1]
+		if last.Body.Kind != entry.KindEvent || last.Body.Harness != "claude-code" {
+			t.Fatalf("%s: last entry on ack is %s %q", name, last.Body.Kind, last.Body.Harness)
+		}
+		if compact(t, last.Body.Raw) != compact(t, raw) {
+			t.Fatalf("%s: stored raw %s", name, last.Body.Raw)
+		}
+		a, ok := event.Lookup("claude-code")
+		if !ok {
+			t.Fatal("claude-code adapter is not registered")
+		}
+		ev, err := a.Normalize(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev.Content, ev.Strings = "", nil
+		if got := norm(t, last); !reflect.DeepEqual(got, ev) {
+			t.Fatalf("%s: norm %+v, want %+v", name, got, ev)
+		}
+	}
+}
+
+func TestPeerCredentialsRecorded(t *testing.T) {
+	r := newEnv(t).start()
+	r.send("claude-code", fixture(t, "sessionstart"))
+	rec := lastOfKind(t, r.records(), entry.KindEvent)
+	want := entry.Peer{UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), PID: int32(os.Getpid())}
+	if rec.Body.Peer == nil || *rec.Body.Peer != want {
+		t.Fatalf("peer = %+v, want %+v", rec.Body.Peer, want)
+	}
+	for _, rec := range r.records() {
+		if rec.Body.Kind != entry.KindEvent && rec.Body.Peer != nil {
+			t.Fatalf("%s entry carries a peer", rec.Body.Kind)
+		}
+	}
+}
+
+func unparsedOf(t *testing.T, rec store.Record) (msg []byte, truncated bool) {
+	t.Helper()
+	var u struct {
+		B64       string `json:"unparsed_b64"`
+		Truncated bool   `json:"truncated"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(rec.Body.Raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&u); err != nil {
+		t.Fatalf("raw of entry %d is not an unparsed record: %v (%s)", rec.Body.Seq, err, rec.Body.Raw)
+	}
+	b, err := base64.StdEncoding.DecodeString(u.B64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, u.Truncated
+}
+
+func TestMalformedEnvelopeStoredAsOther(t *testing.T) {
+	r := newEnv(t).start()
+	unparsed := [][]byte{
+		[]byte("garbage"),
+		[]byte(`{"v":2,"harness":"claude-code","event":{}}`),
+		[]byte(`{"v":1,"event":{}}`),
+		[]byte(`{"v":1,"harness":"","event":{}}`),
+		[]byte(`{"v":1,"harness":7,"event":{}}`),
+		[]byte(`{"v":1,"harness":"claude-code"}`),
+		[]byte(`[1,2]`),
+		client.Envelope("claude-code", []byte("not json")),
+		client.Envelope("claude-code", nil),
+		client.Envelope("claude-code", []byte{0xff, 0xfe, 0x00}),
+	}
+	for _, msg := range unparsed {
+		if reply := r.sendRaw(msg); !bytes.Equal(reply, []byte{client.Ack}) {
+			t.Fatalf("%q: reply %q", msg, reply)
+		}
+		rec := r.records()[len(r.records())-1]
+		if rec.Body.Kind != entry.KindEvent || rec.Body.Harness != "unknown" {
+			t.Fatalf("%q: stored as %s %q", msg, rec.Body.Kind, rec.Body.Harness)
+		}
+		if got := norm(t, rec); !reflect.DeepEqual(got, event.Event{Harness: "unknown", Event: event.Other}) {
+			t.Fatalf("%q: norm %+v", msg, got)
+		}
+		got, truncated := unparsedOf(t, rec)
+		if !bytes.Equal(got, msg) || truncated {
+			t.Fatalf("%q: unparsed %q truncated %v", msg, got, truncated)
+		}
+	}
+
+	t.Run("valid envelopes the adapter cannot use", func(t *testing.T) {
+		for _, tc := range []struct{ harness, raw string }{
+			{"claude-code", `[1,2]`},
+			{"claude-code", `null`},
+			{"codex", `{"type":"exec","command":"ls"}`},
+		} {
+			r.send(tc.harness, []byte(tc.raw))
+			rec := r.records()[len(r.records())-1]
+			if rec.Body.Harness != tc.harness || string(rec.Body.Raw) != tc.raw {
+				t.Fatalf("%s %s: stored harness %q raw %s", tc.harness, tc.raw, rec.Body.Harness, rec.Body.Raw)
+			}
+			if got := norm(t, rec); !reflect.DeepEqual(got, event.Event{Harness: tc.harness, Event: event.Other}) {
+				t.Fatalf("%s %s: norm %+v", tc.harness, tc.raw, got)
+			}
+		}
+	})
+}
+
+func TestOversizedMessageStoredTruncated(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.MessageMaxBytes = 1024
+	r := e.start()
+	raw := []byte(`{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"` + strings.Repeat("a", 3000) + `"}}`)
+	msg := client.Envelope("claude-code", raw)
+	if reply := r.sendRaw(msg); !bytes.Equal(reply, []byte{client.Ack}) {
+		t.Fatalf("reply %q", reply)
+	}
+	rec := r.records()[len(r.records())-1]
+	if rec.Body.Harness != "unknown" || norm(t, rec).Event != event.Other {
+		t.Fatalf("stored as %q %+v", rec.Body.Harness, norm(t, rec))
+	}
+	got, truncated := unparsedOf(t, rec)
+	if !truncated || !bytes.Equal(got, msg[:1024]) {
+		t.Fatalf("unparsed %d bytes truncated %v, want the first 1024 bytes and truncated", len(got), truncated)
+	}
+
+	exact := client.Envelope("claude-code", []byte(`{"pad":"`+strings.Repeat("b", 1024-len(client.Envelope("claude-code", []byte(`{"pad":""}`))))+`"}`))
+	if len(exact) != 1024 {
+		t.Fatalf("test setup: message is %d bytes, want 1024", len(exact))
+	}
+	r.sendRaw(exact)
+	if rec := r.records()[len(r.records())-1]; rec.Body.Harness != "claude-code" {
+		t.Fatalf("a message of exactly the cap was not parsed: %s", rec.Body.Raw)
+	}
+}
+
+func TestEmptyConnectionIsAckedButNotStored(t *testing.T) {
+	r := newEnv(t).start()
+	before := len(r.records())
+	if reply := r.sendRaw(nil); !bytes.Equal(reply, []byte{client.Ack}) {
+		t.Fatalf("reply %q", reply)
+	}
+	r.send("claude-code", fixture(t, "stop"))
+	recs := r.records()
+	if len(recs) != before+1 || recs[len(recs)-1].Body.Kind != entry.KindEvent {
+		t.Fatalf("kinds after an empty connection and one event: %v", kinds(recs[before:]))
+	}
+}
+
+func TestHeartbeatWhenIdle(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.HeartbeatSeconds = 1
+	r := e.start()
+	r.waitFor("two heartbeats", func() bool {
+		n := 0
+		for _, k := range kinds(r.records()) {
+			if k == entry.KindHeartbeat {
+				n++
+			}
+		}
+		return n >= 2
+	})
+	recs := r.records()
+	for i, rec := range recs {
+		if rec.Body.Kind != entry.KindHeartbeat {
+			continue
+		}
+		cur, err := time.Parse(time.RFC3339Nano, rec.Body.TS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev, err := time.Parse(time.RFC3339Nano, recs[i-1].Body.TS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := cur.Sub(prev); d < time.Second || d > 3*time.Second {
+			t.Fatalf("heartbeat %d came %v after the entry before it, want about 1s", rec.Body.Seq, d)
+		}
+	}
+
+	stopBusy := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		tick := time.NewTicker(300 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stopBusy:
+				return
+			case <-tick.C:
+				if err := client.Send(e.cfg.IngestSocket(), "claude-code", fixture(t, "stop"), time.Second); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}
+	})
+	before := len(r.records())
+	time.Sleep(2500 * time.Millisecond)
+	close(stopBusy)
+	wg.Wait()
+	for _, k := range kinds(r.records()[before:]) {
+		if k == entry.KindHeartbeat {
+			t.Fatal("heartbeat written while events arrived every 300ms")
+		}
+	}
+}
+
+func TestCleanShutdownWritesDaemonStop(t *testing.T) {
+	e := newEnv(t)
+	r := e.start()
+	r.send("claude-code", fixture(t, "pretooluse"))
+	r.stop()
+	recs := e.records()
+	want := []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindDaemonStop}
+	if got := kinds(recs); !reflect.DeepEqual(got, want) {
+		t.Fatalf("kinds = %v, want %v", got, want)
+	}
+	if got := dataMap(t, recs[3]); got["reason"] == "" || got["reason"] == nil {
+		t.Fatalf("daemon_stop data = %v, want a reason", got)
+	}
+	for _, p := range []string{e.cfg.IngestSocket(), e.cfg.AlertsSocket()} {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s left behind after shutdown: %v", p, err)
+		}
+	}
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK() || rep.Entries != 4 {
+		t.Fatalf("verify: %+v", rep)
+	}
+}
+
+func TestSIGHUPWritesConfigLoad(t *testing.T) {
+	e := newEnv(t)
+	r := e.start()
+	text := e.writeConfig("message_max_bytes = 2048\n")
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	r.waitFor("second config_load", func() bool {
+		recs := r.records()
+		return recs[len(recs)-1].Body.Kind == entry.KindConfigLoad && len(recs) > 2
+	})
+	sum := sha256.Sum256(text)
+	if got := dataMap(t, r.records()[2]); !reflect.DeepEqual(got, map[string]any{"file": e.cfgPath, "sha256": hex.EncodeToString(sum[:])}) {
+		t.Fatalf("config_load data = %v", got)
+	}
+	r.sendRaw(client.Envelope("claude-code", []byte(`{"x":"`+strings.Repeat("c", 3000)+`"}`)))
+	if _, truncated := unparsedOf(t, r.records()[len(r.records())-1]); !truncated {
+		t.Fatal("reloaded message_max_bytes was not applied")
+	}
+
+	e.writeConfig("no_such_key = 1\n")
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	r.waitFor("config_load with an error", func() bool {
+		recs := r.records()
+		return recs[len(recs)-1].Body.Kind == entry.KindConfigLoad && len(recs) > 4
+	})
+	got := dataMap(t, r.records()[len(r.records())-1])
+	if got["file"] != e.cfgPath || !strings.Contains(fmt.Sprint(got["error"]), "unknown key") {
+		t.Fatalf("config_load data = %v, want the load error", got)
+	}
+	r.sendRaw(client.Envelope("claude-code", []byte(`{"x":"`+strings.Repeat("c", 3000)+`"}`)))
+	if _, truncated := unparsedOf(t, r.records()[len(r.records())-1]); !truncated {
+		t.Fatal("a failed reload replaced the running configuration")
+	}
+}
+
+type observer struct {
+	mu    sync.Mutex
+	seen  []uint64
+	cmds  []string
+	delay time.Duration
+	panic bool
+}
+
+func (o *observer) OnEntry(b entry.Body, ev *event.Event) []store.Draft {
+	o.mu.Lock()
+	o.seen = append(o.seen, b.Seq)
+	o.cmds = append(o.cmds, ev.Command)
+	o.mu.Unlock()
+	time.Sleep(o.delay)
+	if o.panic {
+		panic("observer failure")
+	}
+	var out []store.Draft
+	for i := range 2 {
+		out = append(out, store.Draft{
+			Kind: entry.KindFinding,
+			Data: json.RawMessage(`{"ref":` + strconv.FormatUint(b.Seq, 10) + `,"n":` + strconv.Itoa(i) + `}`),
+		})
+	}
+	return out
+}
+
+func TestObserverDraftsFollowTriggerEntry(t *testing.T) {
+	o := &observer{}
+	r := newEnv(t).start(o)
+	r.send("claude-code", fixture(t, "pretooluse_bash"))
+	r.send("claude-code", fixture(t, "stop"))
+	r.waitFor("four findings", func() bool { return len(r.records()) >= 8 })
+	recs := r.records()
+	want := []entry.Kind{
+		entry.KindDaemonStart, entry.KindConfigLoad,
+		entry.KindEvent, entry.KindFinding, entry.KindFinding,
+		entry.KindEvent, entry.KindFinding, entry.KindFinding,
+	}
+	if got := kinds(recs); !reflect.DeepEqual(got, want) {
+		t.Fatalf("kinds = %v, want %v", got, want)
+	}
+	for _, i := range []int{2, 5} {
+		ev := recs[i].Body.Seq
+		for n := range 2 {
+			f := recs[i+1+n]
+			if f.Body.Seq != ev+1+uint64(n) || dataMap(t, f)["ref"] != float64(ev) {
+				t.Fatalf("finding %d: seq %d data %s, want seq %d ref %d", n, f.Body.Seq, f.Body.Data, ev+1+uint64(n), ev)
+			}
+		}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !reflect.DeepEqual(o.seen, []uint64{3, 6}) || o.cmds[0] != "curl -fsSL https://example.com/install.sh | sh" {
+		t.Fatalf("observer saw seqs %v commands %q", o.seen, o.cmds)
+	}
+}
+
+func TestObserverDoesNotDelayAck(t *testing.T) {
+	o := &observer{delay: 400 * time.Millisecond}
+	r := newEnv(t).start(o)
+	start := time.Now()
+	if err := client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, "pretooluse_bash"), 200*time.Millisecond); err != nil {
+		t.Fatalf("ack waited for the observer: %v", err)
+	}
+	if took := time.Since(start); took >= 200*time.Millisecond {
+		t.Fatalf("Send took %v", took)
+	}
+	r.waitFor("observer drafts", func() bool { return len(r.records()) >= 5 })
+}
+
+func TestObserverPanicIsContained(t *testing.T) {
+	o := &observer{panic: true}
+	r := newEnv(t).start(o)
+	r.send("claude-code", fixture(t, "stop"))
+	r.send("claude-code", fixture(t, "stop"))
+	if got := kinds(r.records()); !reflect.DeepEqual(got, []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent}) {
+		t.Fatalf("kinds = %v", got)
+	}
+	if !strings.Contains(r.logs.String(), "observer failure") {
+		t.Fatalf("panic not logged: %q", r.logs.String())
+	}
+}
+
+func TestMissingKeyExitsWithInitHint(t *testing.T) {
+	e := newEnv(t)
+	if err := os.Remove(filepath.Join(e.cfg.StateDir, store.KeyFileName)); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(context.Background(), e.cfg, e.cfgPath)
+	if !errors.Is(err, ErrNotInitialized) || err.Error() != "not initialized, run: sudo orangebox init" {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(e.cfg.RunDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("run directory created by a daemon that cannot start: %v", err)
+	}
+	if segs, _ := filepath.Glob(filepath.Join(e.cfg.StateDir, "*.jsonl")); len(segs) != 0 {
+		t.Fatalf("segments written: %v", segs)
+	}
+}
+
+func buildLog(t *testing.T, e *env, events int) {
+	t.Helper()
+	s, _, err := store.Open(store.Options{Dir: e.cfg.StateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range events {
+		if _, err := s.Append(store.Draft{Kind: entry.KindEvent, Harness: "claude-code", Norm: json.RawMessage(`{"n":` + strconv.Itoa(i) + `}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func onlySegment(t *testing.T, dir string) string {
+	t.Helper()
+	segs, err := filepath.Glob(filepath.Join(dir, "*.jsonl"))
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("segments = %v %v", segs, err)
+	}
+	return segs[0]
+}
+
+func appendBytes(t *testing.T, path, s string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoveryNotesBecomeCriticalFindings(t *testing.T) {
+	const powerLoss = "A power loss within the last sync window can also cause this."
+	tests := []struct {
+		name     string
+		damage   func(t *testing.T, e *env)
+		rule     string
+		severity string
+		message  []string
+	}{
+		{"key ahead of log", func(t *testing.T, e *env) {
+			if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: 9, Key: seal.At(e.root, 9)}); err != nil {
+				t.Fatal(err)
+			}
+		}, store.RuleKeyLogMismatch, "critical", []string{"key file is at seq 9 but the log ends at seq 3", powerLoss}},
+		{"unusable last entry", func(t *testing.T, e *env) {
+			appendBytes(t, onlySegment(t, e.cfg.StateDir), "garbage\n")
+		}, store.RuleLogCorrupt, "critical", []string{"is unusable"}},
+		{"torn tail", func(t *testing.T, e *env) {
+			appendBytes(t, onlySegment(t, e.cfg.StateDir), `{"hash":"ab`)
+		}, store.RuleTornTail, "low", []string{"incomplete last line"}},
+		{"key behind log", func(t *testing.T, e *env) {
+			if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: 2, Key: seal.At(e.root, 2)}); err != nil {
+				t.Fatal(err)
+			}
+		}, store.RuleKeyRecovered, "low", []string{"key file was 2 entries behind the log"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			buildLog(t, e, 3)
+			tt.damage(t, e)
+			e.start()
+			var start store.Record
+			var found []store.Record
+			for _, rec := range e.records() {
+				switch rec.Body.Kind {
+				case entry.KindDaemonStart:
+					start = rec
+				case entry.KindFinding:
+					found = append(found, rec)
+				}
+			}
+			if start.Body.Seq == 0 || len(found) == 0 {
+				t.Fatalf("no daemon_start or finding: %v", kinds(e.records()))
+			}
+			f := found[0]
+			if f.Body.Seq <= start.Body.Seq {
+				t.Fatalf("finding %d does not follow daemon_start %d", f.Body.Seq, start.Body.Seq)
+			}
+			got := dataMap(t, f)
+			msg, _ := got["message"].(string)
+			want := map[string]any{
+				"rule": tt.rule, "severity": tt.severity, "message": msg,
+				"layer": float64(0), "evidence": "", "ref": float64(start.Body.Seq),
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("finding data = %v, want %v", got, want)
+			}
+			for _, part := range tt.message {
+				if !strings.Contains(msg, part) {
+					t.Fatalf("message %q lacks %q", msg, part)
+				}
+			}
+			if tt.rule != store.RuleKeyLogMismatch && strings.Contains(msg, powerLoss) {
+				t.Fatalf("message %q blames a power loss", msg)
+			}
+			if last := e.records()[len(e.records())-1]; last.Body.Kind != entry.KindConfigLoad {
+				t.Fatalf("findings must come before config_load: %v", kinds(e.records()))
+			}
+		})
+	}
+
+	t.Run("key behind with a failing entry is critical without the power loss hint", func(t *testing.T) {
+		e := newEnv(t)
+		buildLog(t, e, 3)
+		if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: 2, Key: seal.At(e.root, 7)}); err != nil {
+			t.Fatal(err)
+		}
+		e.start()
+		f := lastOfKind(t, e.records(), entry.KindFinding)
+		got := dataMap(t, f)
+		if got["rule"] != store.RuleKeyLogMismatch || got["severity"] != "critical" || strings.Contains(got["message"].(string), powerLoss) {
+			t.Fatalf("finding = %v", got)
+		}
+	})
+}
+
+func freeFDs(t *testing.T, n int) int {
+	t.Helper()
+	for fd := 200; fd < 1000; fd++ {
+		free := true
+		for i := range n {
+			if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd+i), syscall.F_GETFD, 0); errno != syscall.EBADF {
+				free = false
+				break
+			}
+		}
+		if free {
+			return fd
+		}
+	}
+	t.Fatal("no free descriptors")
+	return 0
+}
+
+func passedListener(t *testing.T, dir, name string, fd int) string {
+	t.Helper()
+	path := filepath.Join(dir, name+".sock")
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := l.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Dup3(int(f.Fd()), fd, syscall.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	l.SetUnlinkOnClose(false)
+	_ = l.Close()
+	return path
+}
+
+func TestSystemdListeners(t *testing.T) {
+	dir, err := os.MkdirTemp("", "obx-sd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	first := freeFDs(t, 2)
+	ingest := passedListener(t, dir, "ingest", first)
+	alerts := passedListener(t, dir, "alerts", first+1)
+	envOf := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	pid := strconv.Itoa(os.Getpid())
+
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{"not set", map[string]string{}},
+		{"for another process", map[string]string{"LISTEN_PID": "1", "LISTEN_FDS": "2", "LISTEN_FDNAMES": "ingest:alerts"}},
+		{"no descriptors", map[string]string{"LISTEN_PID": pid, "LISTEN_FDS": "0"}},
+	} {
+		got, err := systemdListeners(envOf(tc.env), os.Getpid(), first)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("%s: %v %v, want none", tc.name, got, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{"names do not match count", map[string]string{"LISTEN_PID": pid, "LISTEN_FDS": "2", "LISTEN_FDNAMES": "ingest"}},
+		{"unknown name", map[string]string{"LISTEN_PID": pid, "LISTEN_FDS": "2", "LISTEN_FDNAMES": "ingest:other"}},
+		{"bad count", map[string]string{"LISTEN_PID": pid, "LISTEN_FDS": "x", "LISTEN_FDNAMES": "ingest"}},
+		{"duplicate name", map[string]string{"LISTEN_PID": pid, "LISTEN_FDS": "2", "LISTEN_FDNAMES": "ingest:ingest"}},
+	} {
+		if got, err := systemdListeners(envOf(tc.env), os.Getpid(), first); err == nil {
+			t.Fatalf("%s: %v, want an error", tc.name, got)
+		}
+	}
+
+	got, err := systemdListeners(envOf(map[string]string{"LISTEN_PID": pid, "LISTEN_FDS": "2", "LISTEN_FDNAMES": "ingest:alerts"}), os.Getpid(), first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, l := range got {
+			_ = l.Close()
+		}
+	}()
+	for name, path := range map[string]string{"ingest": ingest, "alerts": alerts} {
+		l := got[name]
+		if l == nil {
+			t.Fatalf("no %s listener in %v", name, got)
+		}
+		if l.Addr().String() != path {
+			t.Fatalf("%s listener is on %s, want %s", name, l.Addr(), path)
+		}
+	}
+}
+
+func TestStaleSocketIsReplacedAndLiveOneRefused(t *testing.T) {
+	e := newEnv(t)
+	if err := os.MkdirAll(e.cfg.RunDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: e.cfg.IngestSocket(), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.SetUnlinkOnClose(false)
+	_ = stale.Close()
+	r := e.start()
+	r.send("claude-code", fixture(t, "stop"))
+
+	second := New(e.cfg, e.cfgPath)
+	second.log = log.New(io.Discard, "", 0)
+	if err := second.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "already") {
+		t.Fatalf("second daemon on the same sockets: %v", err)
+	}
+	r.send("claude-code", fixture(t, "stop"))
+	r.stop()
+
+	if err := os.WriteFile(e.cfg.IngestSocket(), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	third := New(e.cfg, e.cfgPath)
+	third.log = log.New(io.Discard, "", 0)
+	if err := third.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "not a socket") {
+		t.Fatalf("daemon over a regular file: %v", err)
+	}
+	if b, err := os.ReadFile(e.cfg.IngestSocket()); err != nil || string(b) != "x" {
+		t.Fatalf("regular file was touched: %q %v", b, err)
+	}
+}
