@@ -9,7 +9,27 @@ import (
 	"time"
 )
 
-// Via values say how a layer was obtained from its parent.
+// Via values say how a layer was obtained from its parent. These are all
+// the values Unwrap emits; rules and findings key on them.
+//
+//   - original: layer 0, the command as received.
+//   - sh -c: the script of sh, bash, zsh, dash, ksh, mksh, ash, fish or
+//     rbash -c, or of su, runuser or script -c.
+//   - eval: the arguments of eval, joined by spaces.
+//   - python -c, perl -e, node -e: a program given on the command line.
+//   - heredoc: a here-document or here-string read by a shell or
+//     interpreter as its program, directly or through cat.
+//   - pipe: echo or printf output piped into a shell or interpreter as its
+//     program, directly or through cat.
+//   - base64: base64 -d or openssl base64 -d input, a base64 run in the
+//     text, or the argument of a decoding call such as atob.
+//   - hex: xxd -r input, a bare hex run, or the text with \xHH escapes
+//     decoded in place.
+//   - printf: printf output whose format or %b arguments use code escapes.
+//   - echo -e: echo -e output that uses code escapes.
+//   - ansi-c: the text with every $'...' replaced by its value.
+//   - rev: rev output.
+//   - url: the text with %XX escapes decoded in place.
 const (
 	ViaOriginal = "original"
 	ViaShC      = "sh -c"
@@ -289,9 +309,7 @@ func sortByPos(cs []cand, r *run) []cand {
 
 func (r *run) pipelineCands(p []*command, cs []cand) []cand {
 	for k, c := range p {
-		if w, ok := r.scriptArg(c.words); ok {
-			cs = append(cs, w)
-		}
+		cs = r.scriptArgs(c.words, cs)
 		name, args := c.split()
 		switch name {
 		case "":
@@ -450,72 +468,118 @@ func isPython(name string) bool { return isVersioned(name, "python") || isVersio
 func isPerl(name string) bool   { return isVersioned(name, "perl") }
 func isNode(name string) bool   { return name == "node" || name == "nodejs" }
 
-// scriptArg finds a script passed on the command line: a shell, python,
-// perl or node word followed by its -c or -e form, or su, runuser or script
-// with -c. Every word is tried, not only the command name, so that any
-// runner (sudo, xargs, find -exec, ionice, one not known here) is covered.
-func (r *run) scriptArg(words []word) (cand, bool) {
+// grammar is the option syntax of a family of programs that take a script
+// on the command line.
+type grammar uint8
+
+const (
+	noGrammar grammar = iota
+	shellGrammar
+	suGrammar
+	scriptGrammar
+	pythonGrammar
+	perlGrammar
+	nodeGrammar
+	grammars
+)
+
+func grammarOf(name string) (grammar, string) {
+	switch {
+	case shells[name]:
+		return shellGrammar, ViaShC
+	case name == "su" || name == "runuser":
+		return suGrammar, ViaShC
+	case name == "script":
+		return scriptGrammar, ViaShC
+	case isPython(name):
+		return pythonGrammar, ViaPython
+	case isPerl(name):
+		return perlGrammar, ViaPerl
+	case isNode(name):
+		return nodeGrammar, ViaNode
+	}
+	return noGrammar, ""
+}
+
+// scriptArgs finds every script passed on the command line: a shell,
+// python, perl or node word followed by its -c or -e form, or su, runuser
+// or script with -c. Every word is tried, not only the command name, so any
+// runner (sudo, xargs, find -exec, one not known here) is covered, and a
+// decoy such as the sh in "find -name sh -exec sh -c ..." cannot hide the
+// real script.
+//
+// A word that an earlier scan of the same grammar read as one of its
+// options or option arguments starts no scan of its own: it cannot be the
+// program that runs, and skipping it keeps the work linear in the number of
+// words, where rescanning from each word would be quadratic.
+func (r *run) scriptArgs(words []word, cs []cand) []cand {
+	var skip [grammars]int
 	for i, w := range words {
 		if r.tick() {
 			break
 		}
-		name := w.val[strings.LastIndexByte(w.val, '/')+1:]
+		g, via := grammarOf(w.val[strings.LastIndexByte(w.val, '/')+1:])
+		if g == noGrammar || i < skip[g] {
+			continue
+		}
 		rest := words[i+1:]
 		var x word
 		var ok bool
-		via := ViaShC
-		switch {
-		case shells[name]:
-			x = shellScript(rest)
-			ok = x.pos >= 0
-		case name == "su" || name == "runuser":
-			x, ok = optionArg(rest, 'c', "command", "gGsuw", r)
-		case name == "script":
-			x, ok = optionArg(rest, 'c', "command", "BEIOTm", r)
-		case isPython(name):
-			x, ok = pythonCode(rest)
-			via = ViaPython
-		case isPerl(name):
-			x, ok = perlCode(rest)
-			via = ViaPerl
-		case isNode(name):
-			x, ok = nodeCode(rest)
-			via = ViaNode
+		var end int
+		switch g {
+		case shellGrammar:
+			x, ok, end = shellScript(rest)
+		case suGrammar:
+			x, ok, end = optionArg(rest, 'c', "command", "gGsuw")
+		case scriptGrammar:
+			x, ok, end = optionArg(rest, 'c', "command", "BEIOTm")
+		case pythonGrammar:
+			x, ok, end = pythonCode(rest)
+		case perlGrammar:
+			x, ok, end = perlCode(rest)
+		case nodeGrammar:
+			x, ok, end = nodeCode(rest)
 		}
+		skip[g] = i + 1 + end
 		if ok {
-			return cand{via: via, text: x.val, pos: x.pos}, true
+			cs = append(cs, cand{via: via, text: x.val, pos: x.pos})
 		}
 	}
-	return cand{}, false
+	return cs
 }
+
+// The scanners below read the arguments after a program name. Each returns
+// the script it found and end, the number of leading arguments it read as
+// options, option arguments or program text; the script's own word is not
+// counted unless it is program text inside an option run.
 
 // optionArg finds the argument of the option letter, or of --long, with
 // GNU getopt rules: options may follow operands, and withArg lists the
 // other letters that take an argument.
-func optionArg(args []word, letter byte, long, withArg string, r *run) (word, bool) {
-	for i := 0; i < len(args) && !r.tick(); i++ {
+func optionArg(args []word, letter byte, long, withArg string) (word, bool, int) {
+	for i := 0; i < len(args); i++ {
 		v := args[i].val
 		switch {
 		case v == "--":
-			return word{}, false
+			return word{}, false, i + 1
 		case v == "--"+long:
 			if i+1 < len(args) {
-				return args[i+1], true
+				return args[i+1], true, i + 1
 			}
-			return word{}, false
+			return word{}, false, len(args)
 		case strings.HasPrefix(v, "--"+long+"="):
-			return word{val: v[len(long)+3:], pos: args[i].pos}, true
+			return word{val: v[len(long)+3:], pos: args[i].pos}, true, i + 1
 		case strings.HasPrefix(v, "--"), len(v) < 2 || v[0] != '-':
 		default:
 			for j := 1; j < len(v); j++ {
 				if v[j] == letter {
 					if j+1 < len(v) {
-						return word{val: v[j+1:], pos: args[i].pos}, true
+						return word{val: v[j+1:], pos: args[i].pos}, true, i + 1
 					}
 					if i+1 < len(args) {
-						return args[i+1], true
+						return args[i+1], true, i + 1
 					}
-					return word{}, false
+					return word{}, false, len(args)
 				}
 				if strings.IndexByte(withArg, v[j]) >= 0 {
 					if j+1 == len(v) {
@@ -526,7 +590,7 @@ func optionArg(args []word, letter byte, long, withArg string, r *run) (word, bo
 			}
 		}
 	}
-	return word{}, false
+	return word{}, false, len(args)
 }
 
 // isStdinName reports an operand that names standard input.
@@ -538,20 +602,18 @@ func isStdinName(s string) bool {
 	return false
 }
 
-var noWord = word{pos: -1}
-
 // shellScript finds the command string of sh -c: the first operand after
 // an option cluster containing c.
-func shellScript(args []word) word {
+func shellScript(args []word) (word, bool, int) {
 	sawC := false
 	for i := 0; i < len(args); i++ {
 		v := args[i].val
 		switch {
 		case v == "-" || v == "--":
 			if sawC && i+1 < len(args) {
-				return args[i+1]
+				return args[i+1], true, i + 1
 			}
-			return noWord
+			return word{}, false, i + 1
 		case strings.HasPrefix(v, "--"):
 			if longWithArg[v] {
 				i++
@@ -564,22 +626,19 @@ func shellScript(args []word) word {
 				i++
 			}
 		default:
-			if sawC {
-				return args[i]
-			}
-			return noWord
+			return args[i], sawC, i
 		}
 	}
-	return noWord
+	return word{}, false, len(args)
 }
 
 // pythonCode reads options the way Python does: -c takes the rest of its
 // cluster or the next word, and -m ends option processing.
-func pythonCode(args []word) (word, bool) {
+func pythonCode(args []word) (word, bool, int) {
 	for i := 0; i < len(args); i++ {
 		v := args[i].val
 		if len(v) < 2 || v[0] != '-' || v == "--" {
-			return word{}, false
+			return word{}, false, i
 		}
 		if v[1] == '-' {
 			if longWithArg[v] {
@@ -591,14 +650,14 @@ func pythonCode(args []word) (word, bool) {
 			switch v[j] {
 			case 'c':
 				if j+1 < len(v) {
-					return word{val: v[j+1:], pos: args[i].pos}, true
+					return word{val: v[j+1:], pos: args[i].pos}, true, i + 1
 				}
 				if i+1 < len(args) {
-					return args[i+1], true
+					return args[i+1], true, i + 1
 				}
-				return word{}, false
+				return word{}, false, len(args)
 			case 'm':
-				return word{}, false
+				return word{}, false, i + 1
 			case 'W', 'X':
 				if j+1 == len(v) {
 					i++
@@ -607,14 +666,15 @@ func pythonCode(args []word) (word, bool) {
 			}
 		}
 	}
-	return word{}, false
+	return word{}, false, len(args)
 }
 
 // perlCode joins every -e and -E program, as perl does.
-func perlCode(args []word) (word, bool) {
+func perlCode(args []word) (word, bool, int) {
 	var parts []string
 	pos := -1
-	for i := 0; i < len(args); i++ {
+	i := 0
+	for ; i < len(args); i++ {
 		v := args[i].val
 		if len(v) < 2 || v[0] != '-' || v == "--" {
 			break
@@ -641,38 +701,39 @@ func perlCode(args []word) (word, bool) {
 			}
 		}
 	}
+	end := min(i, len(args))
 	if pos < 0 {
-		return word{}, false
+		return word{}, false, end
 	}
-	return word{val: strings.Join(parts, "\n"), pos: pos}, true
+	return word{val: strings.Join(parts, "\n"), pos: pos}, true, end
 }
 
-func nodeCode(args []word) (word, bool) {
+func nodeCode(args []word) (word, bool, int) {
 	for i := 0; i < len(args); i++ {
 		v := args[i].val
 		switch {
 		case v == "--eval" || v == "--print":
 			if i+1 < len(args) {
-				return args[i+1], true
+				return args[i+1], true, i + 1
 			}
-			return word{}, false
+			return word{}, false, len(args)
 		case strings.HasPrefix(v, "--eval=") || strings.HasPrefix(v, "--print="):
-			return word{val: v[strings.IndexByte(v, '=')+1:], pos: args[i].pos}, true
+			return word{val: v[strings.IndexByte(v, '=')+1:], pos: args[i].pos}, true, i + 1
 		case v == "-r" || longWithArg[v]:
 			i++
 		case strings.HasPrefix(v, "--"):
 		case len(v) > 1 && v[0] == '-':
 			if strings.ContainsAny(v[1:], "ep") {
 				if i+1 < len(args) {
-					return args[i+1], true
+					return args[i+1], true, i + 1
 				}
-				return word{}, false
+				return word{}, false, len(args)
 			}
 		default:
-			return word{}, false
+			return word{}, false, i
 		}
 	}
-	return word{}, false
+	return word{}, false, len(args)
 }
 
 // readsStdin reports whether an interpreter command takes its program from
@@ -681,7 +742,7 @@ func readsStdin(name string, args []word) bool {
 	var withArg string
 	switch {
 	case shells[name]:
-		if shellScript(args).pos >= 0 {
+		if _, ok, _ := shellScript(args); ok {
 			return false
 		}
 		if hasShortFlag(args, 's') {
@@ -689,17 +750,17 @@ func readsStdin(name string, args []word) bool {
 		}
 		withArg = "oO"
 	case isPython(name):
-		if _, ok := pythonCode(args); ok || hasShortFlag(args, 'm') {
+		if _, ok, _ := pythonCode(args); ok || hasShortFlag(args, 'm') {
 			return false
 		}
 		withArg = "WX"
 	case isPerl(name):
-		if _, ok := perlCode(args); ok {
+		if _, ok, _ := perlCode(args); ok {
 			return false
 		}
 		withArg = "IMm"
 	case isNode(name):
-		if _, ok := nodeCode(args); ok {
+		if _, ok, _ := nodeCode(args); ok {
 			return false
 		}
 		withArg = "r"

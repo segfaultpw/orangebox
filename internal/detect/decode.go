@@ -149,16 +149,30 @@ scan:
 	return string(out), len(out) > 0
 }
 
-// xxdReverse follows the loop xxd -r uses to read hex (huntype in xxd.c),
-// without its seeks. In plain mode (-p) whitespace is skipped; otherwise
-// each line is an offset, then at most cols bytes of hex. Leading garbage
-// on a line is ignored, a non-hex byte breaks a pending digit pair, and
-// three non-hex bytes in a row end the line.
+// xxdReverse follows the loop xxd -r uses to read hex (huntype in xxd.c).
+// In plain mode (-p) whitespace is skipped; otherwise each line is an
+// offset, then at most cols bytes of hex, and bytes land at their offsets
+// as they do in a file xxd writes, so reordered lines cannot scramble the
+// script. An offset beyond the room left in MaxBytes appends instead.
+// Leading garbage on a line is ignored, a non-hex byte breaks a pending
+// digit pair, and three non-hex bytes in a row end the line.
 func xxdReverse(s string, plain bool, cols int, r *run) (string, bool) {
 	var out []byte
 	n1, n2, n3 := -1, 0, 0
 	p := cols
 	ignore := true
+	off, at := 0, 0
+	put := func(b byte) {
+		if len(out) < at {
+			out = append(out, make([]byte, at-len(out))...)
+		}
+		if at < len(out) {
+			out[at] = b
+		} else {
+			out = append(out, b)
+		}
+		at++
+	}
 	for i := 0; i < len(s); i++ {
 		if r.tick() {
 			return "", false
@@ -173,14 +187,22 @@ func xxdReverse(s string, plain bool, cols int, r *run) (string, bool) {
 		}
 		ignore = false
 		if !plain && p >= cols {
-			if n1 < 0 {
-				p = 0
+			if n1 >= 0 {
+				if off <= r.room() {
+					off = off<<4 | n1
+				}
+				continue
+			}
+			p = 0
+			at = off
+			if off > r.room() {
+				at = len(out)
 			}
 			continue
 		}
 		switch {
 		case n1 >= 0 && n2 >= 0:
-			out = append(out, byte((n2<<4|n1)&0xff))
+			put(byte((n2<<4 | n1) & 0xff))
 			n1 = -1
 			if !plain {
 				if p++; p >= cols {
@@ -193,6 +215,7 @@ func xxdReverse(s string, plain bool, cols int, r *run) (string, bool) {
 		if c == '\n' {
 			p = cols
 			ignore = true
+			off = 0
 		}
 	}
 	return string(out), len(out) > 0
@@ -667,6 +690,9 @@ func hexRunLayer(text string, spans []span, r *run) (cand, bool) {
 // operators.
 const urlStop = " \t\n\r'\"`;|&<>()"
 
+// printfConversions are the conversion letters of printf formats.
+const printfConversions = "diouxXeEfFgGaAcsb"
+
 // isUnreserved reports the characters RFC 3986 never needs to escape; an
 // escape of one of them only hides text.
 func isUnreserved(c byte) bool {
@@ -692,17 +718,27 @@ func urlLayer(text string, r *run) (cand, bool) {
 			continue
 		}
 		j := i
-		escapes := 0
-		hiding := false
 		for j < len(text) && strings.IndexByte(urlStop, text[j]) < 0 && !r.tick() {
-			if text[j] == '%' && j+2 < len(text) && isHexDigit(text[j+1]) && isHexDigit(text[j+2]) {
-				escapes++
-				v, _ := digitsValue(text[j+1:], 2, 16)
-				hiding = hiding || isUnreserved(byte(v&0xff))
-			}
 			j++
 		}
 		tok := text[i:j]
+		urlish := strings.Contains(tok, "://") || tok[0] == '/' || strings.HasPrefix(tok, "./")
+		escapes := 0
+		hiding := false
+		for k := 0; k+2 < len(tok); k++ {
+			if tok[k] != '%' || !isHexDigit(tok[k+1]) || !isHexDigit(tok[k+2]) {
+				continue
+			}
+			// %30s or %-10s is a printf or awk field width, not an escape.
+			// Outside a URL or path, %63s and the like therefore stay
+			// encoded; that gap is accepted to keep format strings quiet.
+			if !urlish && k+3 < len(tok) && strings.IndexByte(printfConversions, tok[k+3]) >= 0 {
+				continue
+			}
+			escapes++
+			v, _ := digitsValue(tok[k+1:], 2, 16)
+			hiding = hiding || isUnreserved(byte(v&0xff))
+		}
 		if escapes < minURLEscapes && !hiding {
 			b.WriteString(tok)
 			i = j
