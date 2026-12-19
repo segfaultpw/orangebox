@@ -876,21 +876,27 @@ func TestURLLayerSurvivesDeadlineOnFirstTick(t *testing.T) {
 	}
 }
 
-// expiredRun is a run whose deadline has passed and whose next clock read
-// happens after start more ticks, so a loop exits at that step.
-func expiredRun(start int) *run {
+// lateRun is a run that goes late at tick step, or one that is late before
+// its first tick when step is 0.
+func lateRun(step uint) *run {
 	r := newRun(testLimits)
-	r.deadline = time.Now().Add(-time.Second)
-	r.ticks = uint(256 - start%256)
+	if step == 0 {
+		r.late = true
+	}
+	r.stopAt = step
 	return r
 }
 
-// TestScansSurviveDeadlineAtEveryStep stops every scan at each possible
-// step of a short input that exercises it, so the code after each loop
-// meets every partial state.
+// TestScansSurviveDeadlineAtEveryStep stops every scan at each step of a
+// short input that exercises it, from before its first tick to its last,
+// so the code after each loop meets every partial state. tokenize and
+// candidates tick more than 256 times on this input, so this covers steps
+// past the first clock read too.
 func TestScansSurviveDeadlineAtEveryStep(t *testing.T) {
 	text := "x=$'\\x41' \"$(echo aWQgLWE= | base64 -d)\" atob('aWQ=') 0x4142434445464748 %61%62%63 " +
-		"cat <<E | sh\nid\nE\nprintf '%b\\x41%s' '\\0101' a | rev | xxd -r -p ${y:-z} `id` \\x63\\x75 /p%61th"
+		"cat <<E | sh\nid\nE\nprintf '%b\\x41%s' '\\0101' a | rev | xxd -r -p ${y:-z} `id` \\x63\\x75 /p%61th" +
+		"\nsh -c 'id' | python3 -c 'print(1)' <<< x; echo ${a:0:1}${b} >(cat) 2>&1 && perl -e 1 || node -e 1 # c\n" +
+		"sh <<-T\n\techo \"$(rev <<< 'di')\" | base64 -d\n\tT\nsudo -u root bash -lc \"$(printf '\\151\\144')\" &"
 	scans := map[string]func(r *run){
 		"tokenize":   func(r *run) { tokenize(text, r) },
 		"candidates": func(r *run) { r.candidates(node{Layer: Layer{Text: text}, then: []step{revStep}}) },
@@ -924,15 +930,27 @@ func TestScansSurviveDeadlineAtEveryStep(t *testing.T) {
 		},
 	}
 	for name, scan := range scans {
-		for start := range 300 {
+		full := newRun(testLimits)
+		scan(full)
+		if full.late {
+			t.Fatalf("%s: the full scan ran out of time", name)
+		}
+		if (name == "tokenize" || name == "candidates") && full.ticks <= 256 {
+			t.Fatalf("%s: only %d ticks, want more than 256", name, full.ticks)
+		}
+		for step := uint(0); step <= full.ticks; step++ {
+			r := lateRun(step)
 			func() {
 				defer func() {
 					if p := recover(); p != nil {
-						t.Fatalf("%s stopped at step %d: panic %v", name, start, p)
+						t.Fatalf("%s stopped at step %d of %d: panic %v", name, step, full.ticks, p)
 					}
 				}()
-				scan(expiredRun(start))
+				scan(r)
 			}()
+			if !r.late {
+				t.Fatalf("%s: the run did not go late at step %d of %d", name, step, full.ticks)
+			}
 		}
 	}
 }

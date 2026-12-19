@@ -169,6 +169,10 @@ type run struct {
 	deep     bool // a layer was found below MaxDepth
 	used     int
 	seen     map[string]struct{}
+	// stopAt, when not zero, makes the run late at exactly that tick. The
+	// clock is read only every 256 ticks, so tests need this to stop a scan
+	// at any later step.
+	stopAt uint
 }
 
 func newRun(lim Limits) *run {
@@ -183,7 +187,7 @@ func (r *run) tick() bool {
 		return true
 	}
 	r.ticks++
-	if r.ticks%256 == 0 && time.Now().After(r.deadline) {
+	if r.ticks == r.stopAt || r.ticks%256 == 0 && time.Now().After(r.deadline) {
 		r.late = true
 	}
 	return r.late
