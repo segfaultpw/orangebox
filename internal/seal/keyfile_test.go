@@ -182,6 +182,61 @@ func TestSaveCreatesExactModeDespiteUmask(t *testing.T) {
 	}
 }
 
+func TestWriteStateOverwritesOpenFileInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "seal.key")
+	if err := SaveState(path, State{Seq: 1, Key: fixedKey(1)}); err != nil {
+		t.Fatal(err)
+	}
+	before := inode(t, path)
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	for seq := uint64(2); seq <= 3; seq++ {
+		want := State{Seq: seq, Key: fixedKey(byte(seq))}
+		if err := WriteState(f, want); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LoadState(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	}
+	if after := inode(t, path); after != before {
+		t.Fatalf("inode changed from %d to %d", before, after)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 44 {
+		t.Fatalf("size = %d, want 44", len(raw))
+	}
+	k2 := fixedKey(2)
+	if bytes.Contains(raw, k2[:]) {
+		t.Fatal("previous key bytes are still present in the file")
+	}
+}
+
+func TestWriteStateFailsOnReadOnlyHandle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "seal.key")
+	if err := SaveState(path, State{Seq: 1, Key: fixedKey(1)}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := WriteState(f, State{Seq: 2}); err == nil {
+		t.Fatal("expected an error")
+	}
+}
+
 func TestSaveFailsWhenDirectoryMissing(t *testing.T) {
 	err := SaveState(filepath.Join(t.TempDir(), "nope", "seal.key"), State{})
 	if err == nil {

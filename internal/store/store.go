@@ -1,0 +1,308 @@
+// Package store keeps the append-only log: hash-chained, per-entry sealed
+// entries in daily JSON Lines segments, and the ratcheting key file beside
+// them.
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/seal"
+)
+
+const (
+	// KeyFileName is the name of the key file inside the log directory.
+	KeyFileName = "seal.key"
+	// DefaultSegmentMaxBytes is the size at which a segment is rotated.
+	DefaultSegmentMaxBytes int64 = 256 << 20
+
+	tsLayout     = "2006-01-02T15:04:05.000000000Z07:00"
+	syncInterval = 100 * time.Millisecond
+)
+
+// Options configures Open.
+type Options struct {
+	Dir             string
+	SegmentMaxBytes int64            // DefaultSegmentMaxBytes when zero or negative
+	Now             func() time.Time // time.Now when nil
+}
+
+// Draft is an entry before the store assigns its seq, time and links.
+type Draft struct {
+	Kind    entry.Kind
+	Peer    *entry.Peer
+	Harness string
+	Norm    json.RawMessage
+	Raw     json.RawMessage
+	Data    json.RawMessage
+}
+
+// Store appends to the log. It must be used from one goroutine only.
+type Store struct {
+	dir      string
+	maxBytes int64
+	now      func() time.Time
+
+	root    *os.Root
+	keyFile *os.File
+	state   seal.State
+
+	seg     *os.File
+	segName string
+	segDate string
+	segSize int64
+	// headerFor is the previous segment's name while the active segment
+	// still lacks its header entry.
+	headerFor string
+
+	lastSeq  uint64
+	lastHash string
+	lastTS   time.Time
+
+	dirty    bool
+	lastSync time.Time
+	mono     func() time.Time
+	datasync func(*os.File) error
+
+	closed bool
+	broken error
+}
+
+// Open opens the log in o.Dir, repairing what a crash can leave behind and
+// reporting it in the returned notes. It returns seal.ErrNoKey when the key
+// file does not exist.
+func Open(o Options) (*Store, []RecoveryNote, error) {
+	if o.Dir == "" {
+		return nil, nil, errors.New("store: no directory given")
+	}
+	st, err := seal.LoadState(filepath.Join(o.Dir, KeyFileName))
+	if err != nil {
+		return nil, nil, err
+	}
+	if st.Seq == 0 {
+		return nil, nil, fmt.Errorf("key file %s holds seq 0", filepath.Join(o.Dir, KeyFileName))
+	}
+	s := &Store{
+		dir:      o.Dir,
+		maxBytes: o.SegmentMaxBytes,
+		now:      o.Now,
+		mono:     time.Now,
+		datasync: fdatasync,
+	}
+	if s.maxBytes <= 0 {
+		s.maxBytes = DefaultSegmentMaxBytes
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if s.root, err = os.OpenRoot(o.Dir); err != nil {
+		return nil, nil, fmt.Errorf("open log directory: %w", err)
+	}
+	if s.keyFile, err = s.root.OpenFile(KeyFileName, os.O_WRONLY, 0); err != nil {
+		_ = s.root.Close()
+		return nil, nil, fmt.Errorf("open key file: %w", err)
+	}
+	if err := s.keyFile.Chmod(0o600); err != nil {
+		s.closeFiles()
+		return nil, nil, fmt.Errorf("chmod key file: %w", err)
+	}
+	notes, err := s.recover(st)
+	if err != nil {
+		s.closeFiles()
+		return nil, nil, err
+	}
+	s.lastSync = s.mono()
+	return s, notes, nil
+}
+
+// Append writes one entry and advances the key. The entry is in the segment
+// file, and the key that sealed it is overwritten in the key file, before
+// Append returns; both files are synced at most every 100 ms and on Close.
+//
+// When the entry was written but a later step failed, Append returns the
+// entry's body together with the error. A zero body means nothing was
+// written and the seq was not used.
+func (s *Store) Append(d Draft) (entry.Body, error) {
+	if err := s.usable(); err != nil {
+		return entry.Body{}, err
+	}
+	now := s.now()
+	if err := s.prepare(now); err != nil {
+		return entry.Body{}, err
+	}
+	return s.write(now, d)
+}
+
+// Rekey appends a rekey entry sealed by the current chain, then continues
+// with next as the key for the following entry. The rekey entry's data names
+// the first seq of the new chain.
+func (s *Store) Rekey(next seal.Key) error {
+	if err := s.usable(); err != nil {
+		return err
+	}
+	now := s.now()
+	if err := s.prepare(now); err != nil {
+		return err
+	}
+	data, err := json.Marshal(struct {
+		NextSeq uint64 `json:"next_seq"`
+	}{s.state.Seq + 1})
+	if err != nil {
+		return fmt.Errorf("encode rekey data: %w", err)
+	}
+	b, werr := s.write(now, Draft{Kind: entry.KindRekey, Data: data})
+	if b.Seq == 0 {
+		return werr
+	}
+	s.state = seal.State{Seq: b.Seq + 1, Key: next}
+	s.dirty = true
+	if err := seal.WriteState(s.keyFile, s.state); err != nil {
+		return errors.Join(werr, err)
+	}
+	return errors.Join(werr, s.Sync())
+}
+
+// Last returns the seq, hash and time of the newest entry in the log, or
+// zero values when the log is empty.
+func (s *Store) Last() (seq uint64, hash string, ts time.Time) {
+	return s.lastSeq, s.lastHash, s.lastTS
+}
+
+// Sync flushes the segment and then the key file to disk. Syncing the segment
+// first means a crash can leave the key behind the log, which Open repairs,
+// but not ahead of it.
+func (s *Store) Sync() error {
+	if s.closed || !s.dirty {
+		return nil
+	}
+	if s.seg != nil {
+		if err := s.datasync(s.seg); err != nil {
+			return err
+		}
+	}
+	if err := s.datasync(s.keyFile); err != nil {
+		return err
+	}
+	s.dirty = false
+	s.lastSync = s.mono()
+	return nil
+}
+
+// Close syncs and closes the log. Closing twice is not an error.
+func (s *Store) Close() error {
+	if s.closed {
+		return nil
+	}
+	err := s.Sync()
+	s.closeFiles()
+	s.closed = true
+	return err
+}
+
+func (s *Store) closeFiles() {
+	if s.seg != nil {
+		_ = s.seg.Close()
+		s.seg = nil
+	}
+	if s.keyFile != nil {
+		_ = s.keyFile.Close()
+	}
+	if s.root != nil {
+		_ = s.root.Close()
+	}
+}
+
+func (s *Store) usable() error {
+	if s.closed {
+		return errors.New("store is closed")
+	}
+	return s.broken
+}
+
+// prepare rotates the segment when needed and writes a pending segment
+// header, so the caller's entry gets the seq that follows.
+func (s *Store) prepare(now time.Time) error {
+	date := utcDate(now)
+	if s.seg == nil || date != s.segDate || s.segSize >= s.maxBytes {
+		name := segmentName(date, s.state.Seq)
+		f, err := createSegment(s.root, name)
+		if err != nil {
+			return err
+		}
+		prev := s.segName
+		if s.seg != nil {
+			// The old segment is synced before it is closed because Sync only
+			// reaches the active segment.
+			if err := s.datasync(s.seg); err != nil {
+				_ = f.Close()
+				_ = s.root.Remove(name)
+				return err
+			}
+			_ = s.seg.Close()
+		}
+		s.seg, s.segName, s.segDate, s.segSize = f, name, date, 0
+		s.headerFor = prev
+	}
+	if s.headerFor == "" {
+		return nil
+	}
+	data, err := json.Marshal(struct {
+		PrevSegment string `json:"prev_segment"`
+	}{s.headerFor})
+	if err != nil {
+		return fmt.Errorf("encode segment header: %w", err)
+	}
+	b, err := s.write(now, Draft{Kind: entry.KindSegmentHeader, Data: data})
+	if b.Seq != 0 {
+		s.headerFor = ""
+	}
+	return err
+}
+
+// write seals d as the next entry of the active segment.
+func (s *Store) write(now time.Time, d Draft) (entry.Body, error) {
+	now = now.UTC().Round(0)
+	body := entry.Body{
+		Seq:     s.state.Seq,
+		TS:      now.Format(tsLayout),
+		Prev:    s.lastHash,
+		Kind:    d.Kind,
+		Peer:    d.Peer,
+		Harness: d.Harness,
+		Norm:    d.Norm,
+		Raw:     d.Raw,
+		Data:    d.Data,
+	}
+	line, err := entry.Seal(body, s.state.Key)
+	if err != nil {
+		return entry.Body{}, err
+	}
+	buf := append(line.Encode(), '\n')
+	if n, err := s.seg.Write(buf); err != nil {
+		if n > 0 {
+			if terr := s.seg.Truncate(s.segSize); terr != nil {
+				s.broken = fmt.Errorf("segment %s holds a partial line that could not be removed: %w", s.segName, terr)
+				return entry.Body{}, errors.Join(err, s.broken)
+			}
+		}
+		return entry.Body{}, fmt.Errorf("append to %s: %w", s.segName, err)
+	}
+	s.segSize += int64(len(buf))
+	s.lastSeq, s.lastHash, s.lastTS = body.Seq, line.Hash, now
+	s.state = seal.State{Seq: body.Seq + 1, Key: seal.Next(s.state.Key)}
+	s.dirty = true
+	if err := seal.WriteState(s.keyFile, s.state); err != nil {
+		return body, fmt.Errorf("entry %d written but the key file was not advanced: %w", body.Seq, err)
+	}
+	if s.mono().Sub(s.lastSync) >= syncInterval {
+		if err := s.Sync(); err != nil {
+			return body, err
+		}
+	}
+	return body, nil
+}

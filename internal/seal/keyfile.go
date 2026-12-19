@@ -50,11 +50,7 @@ func LoadState(path string) (State, error) {
 // instead of replaced through a temporary file and rename, so the previous
 // key bytes are not left behind in a second copy on disk.
 func SaveState(path string, s State) error {
-	buf := make([]byte, keyFileSize)
-	copy(buf, magic)
-	binary.BigEndian.PutUint64(buf[len(magic):], s.Seq)
-	copy(buf[len(magic)+8:], s.Key[:])
-
+	buf := encodeState(s)
 	created := true
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // path comes from daemon configuration
 	if errors.Is(err, fs.ErrExist) {
@@ -77,6 +73,23 @@ func SaveState(path string, s State) error {
 		}
 	}
 	return nil
+}
+
+// WriteState overwrites the start of an open, valid key file with s, in place
+// and without syncing, for callers that batch their syncs.
+func WriteState(f *os.File, s State) error {
+	if _, err := f.WriteAt(encodeState(s), 0); err != nil {
+		return fmt.Errorf("write key file: %w", err)
+	}
+	return nil
+}
+
+func encodeState(s State) []byte {
+	buf := make([]byte, keyFileSize)
+	copy(buf, magic)
+	binary.BigEndian.PutUint64(buf[len(magic):], s.Seq)
+	copy(buf[len(magic)+8:], s.Key[:])
+	return buf
 }
 
 func writeSynced(f *os.File, buf []byte) error {
