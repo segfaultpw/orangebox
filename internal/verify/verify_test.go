@@ -1,0 +1,479 @@
+package verify
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/seal"
+	"github.com/segfaultpw/orangebox/internal/store"
+)
+
+type clock struct{ t time.Time }
+
+func (c *clock) Now() time.Time          { return c.t }
+func (c *clock) Advance(d time.Duration) { c.t = c.t.Add(d) }
+
+func testRoot(b byte) seal.Key {
+	var k seal.Key
+	for i := range k {
+		k[i] = b
+	}
+	return k
+}
+
+type testLog struct {
+	t    *testing.T
+	dir  string
+	root seal.Key
+	clk  *clock
+	s    *store.Store
+	n    int
+}
+
+// newLog starts a log the way "orangebox init" and the daemon do, with a
+// fake clock that moves one second after every entry.
+func newLog(t *testing.T, segmentMaxBytes int64) *testLog {
+	t.Helper()
+	l := &testLog{
+		t:    t,
+		dir:  t.TempDir(),
+		root: testRoot(0x11),
+		clk:  &clock{t: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)},
+	}
+	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), seal.State{Seq: 1, Key: l.root}); err != nil {
+		t.Fatal(err)
+	}
+	l.open(segmentMaxBytes)
+	return l
+}
+
+func (l *testLog) open(segmentMaxBytes int64) []store.RecoveryNote {
+	l.t.Helper()
+	s, notes, err := store.Open(store.Options{Dir: l.dir, Now: l.clk.Now, SegmentMaxBytes: segmentMaxBytes})
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.s = s
+	return notes
+}
+
+func (l *testLog) add(kind entry.Kind) entry.Body {
+	l.t.Helper()
+	d := store.Draft{Kind: kind}
+	if kind == entry.KindEvent {
+		l.n++
+		d.Harness = "claude-code"
+		d.Norm = json.RawMessage(`{"event":"tool_pre","n":` + strconv.Itoa(l.n) + `}`)
+	}
+	b, err := l.s.Append(d)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.clk.Advance(time.Second)
+	return b
+}
+
+func (l *testLog) events(n int) []entry.Body {
+	l.t.Helper()
+	var out []entry.Body
+	for range n {
+		out = append(out, l.add(entry.KindEvent))
+	}
+	return out
+}
+
+func (l *testLog) rekey(next seal.Key) {
+	l.t.Helper()
+	if err := l.s.Rekey(next); err != nil {
+		l.t.Fatal(err)
+	}
+	l.clk.Advance(time.Second)
+}
+
+func (l *testLog) close() {
+	l.t.Helper()
+	if err := l.s.Close(); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+func (l *testLog) verify(roots ...seal.Key) Report {
+	l.t.Helper()
+	r, err := Run(Options{Dir: l.dir, Roots: roots, Now: l.clk.Now})
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return r
+}
+
+func records(t *testing.T, dir string) []store.Record {
+	t.Helper()
+	var out []store.Record
+	for rec, err := range store.Read(dir) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func ts(t *testing.T, b entry.Body) time.Time {
+	t.Helper()
+	v, err := time.Parse(time.RFC3339Nano, b.TS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func assertChainOK(t *testing.T, r Report) {
+	t.Helper()
+	if !r.ChainOK || r.ChainBreakSeq != 0 || r.ChainBreak != "" || r.BreakCount != 0 || len(r.Breaks) != 0 {
+		t.Fatalf("chain not OK: break at %d (%s), %d breaks", r.ChainBreakSeq, r.ChainBreak, r.BreakCount)
+	}
+}
+
+func assertMACsOK(t *testing.T, r Report) {
+	t.Helper()
+	if !r.MACChecked || !r.MACOK || r.MACBadSeq != 0 || r.BadMACCount != 0 || len(r.BadMACs) != 0 || r.MACUncheckedFrom != 0 {
+		t.Fatalf("MACs not all checked and OK: checked %v ok %v bad %v unchecked from %d",
+			r.MACChecked, r.MACOK, r.BadMACs, r.MACUncheckedFrom)
+	}
+}
+
+func TestCleanLogVerifies(t *testing.T) {
+	l := newLog(t, 700)
+	bodies := l.events(25)
+	l.close()
+	recs := records(t, l.dir)
+	if segs, _ := filepath.Glob(filepath.Join(l.dir, "*.jsonl")); len(segs) < 3 {
+		t.Fatalf("test needs several segments, got %v", segs)
+	}
+
+	r := l.verify(l.root)
+	if !r.OK() {
+		t.Fatalf("clean log does not verify: %+v", r)
+	}
+	assertChainOK(t, r)
+	assertMACsOK(t, r)
+	last := recs[len(recs)-1].Body
+	if r.Entries != uint64(len(recs)) || r.FirstSeq != 1 || r.LastSeq != last.Seq {
+		t.Fatalf("entries %d first %d last %d, want %d 1 %d", r.Entries, r.FirstSeq, r.LastSeq, len(recs), last.Seq)
+	}
+	if !r.FirstTS.Equal(ts(t, bodies[0])) || !r.LastTS.Equal(ts(t, bodies[len(bodies)-1])) {
+		t.Fatalf("times %v..%v, want %v..%v", r.FirstTS, r.LastTS, bodies[0].TS, bodies[len(bodies)-1].TS)
+	}
+	if want := l.clk.Now().Sub(r.LastTS); r.LastAge != want {
+		t.Fatalf("LastAge = %v, want %v", r.LastAge, want)
+	}
+	if len(r.Gaps) != 0 || len(r.Rekeys) != 0 {
+		t.Fatalf("gaps %v rekeys %v, want none", r.Gaps, r.Rekeys)
+	}
+}
+
+func TestWithoutRootsSkipsMACs(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(5)
+	l.close()
+	r := l.verify()
+	if r.MACChecked {
+		t.Fatal("MACChecked is true without roots")
+	}
+	if !r.OK() {
+		t.Fatalf("OK() = false without roots on a clean log: %+v", r)
+	}
+	if r.Entries != 5 || len(r.BadMACs) != 0 || r.MACBadSeq != 0 {
+		t.Fatalf("report = %+v", r)
+	}
+}
+
+func TestGapAfterSuspendIsClean(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(2)
+	suspend := l.add(entry.KindSuspend)
+	l.clk.Advance(10 * time.Minute)
+	resume := l.add(entry.KindResume)
+	l.events(1)
+	stop := l.add(entry.KindDaemonStop)
+	l.clk.Advance(time.Hour)
+	start := l.add(entry.KindDaemonStart)
+	l.close()
+
+	r := l.verify(l.root)
+	if !r.OK() {
+		t.Fatalf("log does not verify: %+v", r)
+	}
+	want := []Gap{
+		{AfterSeq: suspend.Seq, From: ts(t, suspend), To: ts(t, resume), Clean: true},
+		{AfterSeq: stop.Seq, From: ts(t, stop), To: ts(t, start), Clean: true},
+	}
+	if !gapsEqual(r.Gaps, want) {
+		t.Fatalf("gaps = %+v, want %+v", r.Gaps, want)
+	}
+}
+
+func TestGapWithoutMarkerIsUnclean(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(2)
+	a := l.add(entry.KindHeartbeat)
+	l.clk.Advance(3*DefaultHeartbeat - time.Second)
+	b := l.add(entry.KindEvent)
+	l.clk.Advance(3*DefaultHeartbeat - time.Second + time.Nanosecond)
+	c := l.add(entry.KindEvent)
+	l.close()
+	if ts(t, b).Sub(ts(t, a)) != 3*DefaultHeartbeat {
+		t.Fatal("test setup: first pause must be exactly three heartbeats")
+	}
+
+	r := l.verify(l.root)
+	if !r.OK() {
+		t.Fatalf("a gap must not fail verification: %+v", r)
+	}
+	want := []Gap{{AfterSeq: b.Seq, From: ts(t, b), To: ts(t, c), Clean: false}}
+	if !gapsEqual(r.Gaps, want) {
+		t.Fatalf("gaps = %+v, want %+v", r.Gaps, want)
+	}
+
+	short, err := Run(Options{Dir: l.dir, Heartbeat: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(short.Gaps) != 2 || short.Gaps[0].AfterSeq != a.Seq || short.Gaps[1].AfterSeq != b.Seq {
+		t.Fatalf("with a 10s heartbeat gaps = %+v, want after %d and %d", short.Gaps, a.Seq, b.Seq)
+	}
+}
+
+func TestBackwardsClockIsNotAGapOrBreak(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(3)
+	l.clk.Advance(-time.Hour)
+	later := l.events(3)
+	l.close()
+	r := l.verify(l.root)
+	if !r.OK() {
+		t.Fatalf("log does not verify: %+v", r)
+	}
+	assertChainOK(t, r)
+	if len(r.Gaps) != 0 {
+		t.Fatalf("gaps = %+v, want none", r.Gaps)
+	}
+	if !r.LastTS.Equal(ts(t, later[2])) || !r.LastTS.Before(r.FirstTS) {
+		t.Fatalf("LastTS = %v, want the last entry's time %s, before FirstTS %v", r.LastTS, later[2].TS, r.FirstTS)
+	}
+}
+
+func TestPrunedPrefixVerifiesFromFirstPresentSeq(t *testing.T) {
+	l := newLog(t, 700)
+	l.events(25)
+	l.close()
+	segs, err := filepath.Glob(filepath.Join(l.dir, "*.jsonl"))
+	if err != nil || len(segs) < 4 {
+		t.Fatalf("test needs at least four segments: %v %v", segs, err)
+	}
+	slices.Sort(segs)
+	for _, p := range segs[:2] {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := records(t, l.dir)[0].Body
+	if first.Seq < 3 {
+		t.Fatalf("first present seq = %d; test needs a pruned prefix", first.Seq)
+	}
+
+	r := l.verify(l.root)
+	if !r.OK() {
+		t.Fatalf("pruned log does not verify: %+v", r)
+	}
+	assertChainOK(t, r)
+	assertMACsOK(t, r)
+	if r.FirstSeq != first.Seq || !r.FirstTS.Equal(ts(t, first)) {
+		t.Fatalf("history starts at seq %d %v, want %d %s", r.FirstSeq, r.FirstTS, first.Seq, first.TS)
+	}
+}
+
+func TestRekeyedLogNeedsBothRoots(t *testing.T) {
+	l := newLog(t, 0)
+	r2, r3 := testRoot(0x22), testRoot(0x33)
+	l.events(2)
+	l.rekey(r2)
+	l.events(2)
+	l.rekey(r3)
+	l.events(2)
+	l.close()
+
+	all := l.verify(l.root, r2, r3)
+	if !all.OK() {
+		t.Fatalf("rekeyed log does not verify with every root: %+v", all)
+	}
+	assertMACsOK(t, all)
+	if !slices.Equal(all.Rekeys, []uint64{3, 6}) {
+		t.Fatalf("rekeys = %v, want [3 6]", all.Rekeys)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		roots     []seal.Key
+		unchecked uint64
+	}{
+		{"first root only", []seal.Key{l.root}, 4},
+		{"first two roots", []seal.Key{l.root, r2}, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := l.verify(tc.roots...)
+			if !r.MACChecked || !r.MACOK || len(r.BadMACs) != 0 {
+				t.Fatalf("MACs past the last root must be unchecked, not bad: %+v", r)
+			}
+			if r.MACUncheckedFrom != tc.unchecked {
+				t.Fatalf("MACUncheckedFrom = %d, want %d", r.MACUncheckedFrom, tc.unchecked)
+			}
+			if !r.OK() {
+				t.Fatal("OK() = false; unchecked MACs are not failures")
+			}
+		})
+	}
+
+	t.Run("wrong middle root", func(t *testing.T) {
+		r := l.verify(l.root, testRoot(0x99), r3)
+		if r.OK() || r.MACOK || r.MACBadSeq != 4 {
+			t.Fatalf("OK %v MACOK %v MACBadSeq %d, want a failure at 4", r.OK(), r.MACOK, r.MACBadSeq)
+		}
+		if !slices.Equal(r.BadMACs, []uint64{4, 5, 6}) || r.BadMACCount != 3 {
+			t.Fatalf("bad MACs = %v (%d), want [4 5 6]: the third root still checks 7 and 8", r.BadMACs, r.BadMACCount)
+		}
+		assertChainOK(t, r)
+	})
+}
+
+func TestWrongRootFailsAtFirstEntry(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(4)
+	l.close()
+	r := l.verify(testRoot(0x99))
+	if r.OK() || r.MACOK || r.MACBadSeq != 1 {
+		t.Fatalf("OK %v MACOK %v MACBadSeq %d, want a failure at 1", r.OK(), r.MACOK, r.MACBadSeq)
+	}
+	assertChainOK(t, r)
+}
+
+func TestEmptyLogVerifies(t *testing.T) {
+	l := newLog(t, 0)
+	l.close()
+	r := l.verify(l.root)
+	if !r.OK() || r.Entries != 0 || r.LastAge != 0 || !r.LastTS.IsZero() {
+		t.Fatalf("empty log report = %+v", r)
+	}
+}
+
+func TestRunEnvironmentErrors(t *testing.T) {
+	if _, err := Run(Options{}); err == nil {
+		t.Fatal("Run without a directory succeeded")
+	}
+	if _, err := Run(Options{Dir: filepath.Join(t.TempDir(), "absent")}); err == nil {
+		t.Fatal("Run on a missing directory succeeded")
+	}
+}
+
+func TestDefaultsApply(t *testing.T) {
+	l := newLog(t, 0)
+	a := l.add(entry.KindEvent)
+	l.clk.Advance(2 * time.Minute)
+	l.add(entry.KindEvent)
+	l.clk.Advance(3*DefaultHeartbeat + time.Second)
+	b := l.add(entry.KindEvent)
+	l.close()
+	if DefaultHeartbeat != 60*time.Second {
+		t.Fatalf("DefaultHeartbeat = %v, want 60s", DefaultHeartbeat)
+	}
+	before := time.Now()
+	r, err := Run(Options{Dir: l.dir, Heartbeat: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Gaps) != 1 || r.Gaps[0].AfterSeq != b.Seq-1 {
+		t.Fatalf("gaps = %+v, want one before seq %d (after %d)", r.Gaps, b.Seq, a.Seq)
+	}
+	if floor := before.Sub(r.LastTS); r.LastAge < floor {
+		t.Fatalf("LastAge = %v, want at least %v from the real clock", r.LastAge, floor)
+	}
+}
+
+func TestKeyAheadRecoveryIsABreak(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(3)
+	l.close()
+	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), seal.State{Seq: 7, Key: seal.At(l.root, 7)}); err != nil {
+		t.Fatal(err)
+	}
+	notes := l.open(0)
+	if len(notes) != 1 || notes[0].Rule != store.RuleKeyLogMismatch {
+		t.Fatalf("notes = %+v", notes)
+	}
+	l.events(2)
+	l.close()
+
+	r := l.verify(l.root)
+	if r.OK() || r.ChainBreakSeq != 7 || !strings.Contains(r.ChainBreak, "seq 7 follows seq 3") {
+		t.Fatalf("break at %d (%s), want seq 7 after seq 3", r.ChainBreakSeq, r.ChainBreak)
+	}
+	assertMACsOK(t, r)
+}
+
+func TestDamagedTailIsReportedAsBreak(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(2)
+	l.close()
+	segs, err := filepath.Glob(filepath.Join(l.dir, "*.jsonl"))
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("segments = %v %v", segs, err)
+	}
+	f, err := os.OpenFile(segs[0], os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("garbage\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	notes := l.open(0)
+	if len(notes) == 0 || notes[0].Rule != store.RuleLogCorrupt {
+		t.Fatalf("notes = %+v, want log-corrupt first", notes)
+	}
+	after := l.events(2)
+	l.close()
+
+	r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{l.root}, Now: l.clk.Now})
+	if err != nil {
+		t.Fatalf("a damaged line must be reported, not returned as an error: %v", err)
+	}
+	if r.OK() || r.ChainOK {
+		t.Fatal("log with a damaged line verifies")
+	}
+	name := filepath.Base(segs[0])
+	if r.ChainBreakSeq != 3 || !strings.Contains(r.ChainBreak, name+" line 3") || !strings.Contains(r.ChainBreak, "cannot be read") {
+		t.Fatalf("break at %d (%s), want seq 3 naming %s line 3", r.ChainBreakSeq, r.ChainBreak, name)
+	}
+	if r.BreakCount != 1 {
+		t.Fatalf("breaks = %+v, want only the damaged line", r.Breaks)
+	}
+	assertMACsOK(t, r)
+	if r.Entries != 5 || r.LastSeq != after[1].Seq {
+		t.Fatalf("entries %d last %d, want 5 entries ending at %d", r.Entries, r.LastSeq, after[1].Seq)
+	}
+}
+
+func gapsEqual(a, b []Gap) bool {
+	return slices.EqualFunc(a, b, func(x, y Gap) bool {
+		return x.AfterSeq == y.AfterSeq && x.From.Equal(y.From) && x.To.Equal(y.To) && x.Clean == y.Clean
+	})
+}
