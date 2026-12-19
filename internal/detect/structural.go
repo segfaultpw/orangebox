@@ -26,16 +26,16 @@ const (
 // than what it touches. s is l.Text parsed with ParseShell; it is not read
 // for a layer in another language. Each rule fires at most once per layer.
 //
-// The rules that read shell structure apply only to shell text, an empty
-// Lang counting as shell. They say what running the text would do, so on
-// a Weak layer, which may never run, their findings are capped at medium
-// and say so. The rules on characters and tokens apply to every layer at
-// full severity.
+// The rules that read shell structure apply only to shell text that is not
+// Data, an empty Lang counting as shell: decoded output that nothing runs
+// is no command, whatever it looks like when read as one. They say what
+// running the text would do, so on a Weak layer, which may never run, their
+// findings are capped at medium and say so. The rules on characters and
+// tokens apply to every layer at full severity.
 func structural(l Layer, s Script) []Finding {
 	rs := &rules{layer: l.Depth, weak: l.Weak}
 	rs.invisible(l.Text)
-	shell := l.Lang == "" || l.Lang == LangShell
-	if !shell {
+	if !isShellCode(l) {
 		rs.pathTokens(l.Text, true)
 		rs.highEntropy(l.Text)
 		return rs.out
@@ -53,6 +53,11 @@ func structural(l Layer, s Script) []Finding {
 	rs.pathTokens(l.Text, false)
 	rs.highEntropy(l.Text)
 	return rs.out
+}
+
+// isShellCode reports a layer whose text is a shell command that may run.
+func isShellCode(l Layer) bool {
+	return (l.Lang == "" || l.Lang == LangShell) && !l.Data
 }
 
 // rules collects the findings of one layer.
@@ -275,10 +280,14 @@ func runsDecoded(c *Cmd, base string) (string, bool) {
 // run as a program and its arguments.
 func remoteCommand(c *Cmd, base string) (int, bool, bool) {
 	var ops []word
-	n := 2
+	const n = 2
 	switch base {
 	case "ssh":
-		ops, n = remoteOperands(argWords(c), sshWithArg, nil), 1
+		_, rest := sshParse(argWords(c))
+		if len(rest) == 0 {
+			return 0, false, false
+		}
+		return rest[0].pos, true, true
 	case "docker", "podman":
 		ops = remoteOperands(argWords(c), "euw", containerLong)
 	case "kubectl":
@@ -286,13 +295,10 @@ func remoteCommand(c *Cmd, base string) (int, bool, bool) {
 	default:
 		return 0, false, false
 	}
-	if base != "ssh" && (len(ops) == 0 || ops[0].val != "exec") {
+	if len(ops) <= n || ops[0].val != "exec" {
 		return 0, false, false
 	}
-	if len(ops) <= n {
-		return 0, false, false
-	}
-	return ops[n].pos, base == "ssh", true
+	return ops[n].pos, false, true
 }
 
 var (

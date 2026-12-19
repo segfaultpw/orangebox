@@ -110,7 +110,7 @@ var knownLang = map[string]bool{LangShell: true, LangPython: true, LangPerl: tru
 var knownVia = map[string]bool{
 	ViaShC: true, ViaEval: true, ViaBase64: true, ViaHex: true, ViaPrintf: true, ViaANSIC: true,
 	ViaRev: true, ViaURL: true, ViaHeredoc: true, ViaPython: true, ViaPerl: true, ViaNode: true,
-	ViaPipe: true, ViaEcho: true, ViaBase32: true, ViaSSH: true,
+	ViaPipe: true, ViaEcho: true, ViaBase32: true, ViaSSH: true, ViaSSHOpt: true,
 }
 
 // mostlyPrintable restates the layer filter independently of the code under
@@ -185,6 +185,9 @@ var plainCommands = []string{
 	"rsync -e 'ssh -p 2222' a host:b",
 	"git -c core.sshCommand='ssh -i key' pull",
 	"scp a host:b",
+	"ssh -o ProxyJump=bastion host",
+	"ssh -o ProxyCommand=none -o StrictHostKeyChecking=no host",
+	"ssh -oProxyCommand host",
 }
 
 func TestPlainCommandHasOneLayer(t *testing.T) {
@@ -330,6 +333,25 @@ var sshCases = []unwrapCase{
 	}},
 	{"encoded remote pipeline", "ssh host 'echo " + b64(payload) + " | base64 -d | sh'", []Layer{
 		layer(1, ViaSSH, "echo "+b64(payload)+" | base64 -d | sh"), layer(1, ViaBase64, payload),
+	}},
+	{"end of options first, option-like command", "ssh -- host -o 'x; id'", []Layer{layer(1, ViaSSH, "-o x; id")}},
+	{"end of options first, port-like command", "ssh -- host -p '1; id'", []Layer{layer(1, ViaSSH, "-p 1; id")}},
+	{"options, end of options, option-like command", "ssh -p 22 -- host -o 'x; id'", []Layer{layer(1, ViaSSH, "-o x; id")}},
+	{"end of options after the destination", "ssh host -p 22 -- -o x", []Layer{layer(1, ViaSSH, "-o x")}},
+	{"proxy command", "ssh -o ProxyCommand='nc %h %p' host", []Layer{layer(1, ViaSSHOpt, "nc %h %p")}},
+	{"proxy command attached", "ssh -oProxyCommand='nc %h %p' host", []Layer{layer(1, ViaSSHOpt, "nc %h %p")}},
+	{"proxy command with a space", "ssh -o 'proxycommand  nc %h %p' host id", []Layer{
+		layer(1, ViaSSHOpt, "nc %h %p"), layer(1, ViaSSH, "id"),
+	}},
+	{"proxy command after the destination", "ssh host -o 'ProxyCommand = nc %h %p' id", []Layer{
+		layer(1, ViaSSHOpt, "nc %h %p"), layer(1, ViaSSH, "id"),
+	}},
+	{"local command with a script", `ssh -o PermitLocalCommand=yes -o LocalCommand='sh -c "id"' host`, []Layer{
+		layer(1, ViaSSHOpt, `sh -c "id"`), layer(2, ViaShC, "id"),
+	}},
+	{"known hosts command", "ssh -o KnownHostsCommand='/usr/bin/kh %H' host", []Layer{layer(1, ViaSSHOpt, "/usr/bin/kh %H")}},
+	{"option-like word after end of options is no option", "ssh -- host -o ProxyCommand=id", []Layer{
+		layer(1, ViaSSH, "-o ProxyCommand=id"),
 	}},
 }
 
@@ -846,54 +868,98 @@ func TestLayerProvenance(t *testing.T) {
 	type L = Layer
 	sh, py, pl, nd := LangShell, LangPython, LangPerl, LangNode
 	revB64 := b64(reverse("print(1)"))
+	const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+	const jwtText = `{"alg":"HS256","typ":"JWT"}`
 	for _, tc := range []struct {
 		cmd  string
 		want []Layer
 	}{
-		{`useradd -s /bin/bash -c "Full Name" bob`, []L{{1, ViaShC, "Full Name", 0, true, sh}}},
-		{"grep -rn perl -e foo .", []L{{1, ViaPerl, "foo", 0, true, pl}}},
-		{"sudo -u root sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"env FOO=1 timeout 5 bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{`find . -name sh -exec sh -c 'id' \;`, []L{{1, ViaShC, "sh", 0, true, sh}, {1, ViaShC, "id", 0, false, sh}}},
-		{"find . -okdir sudo bash -c 'id' ';'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"echo x | xargs -I{} -n 1 bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"watch -n 1 sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"docker exec -it c sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"kubectl exec p -- grep -rn perl -e foo .", []L{{1, ViaPerl, "foo", 0, false, pl}}},
-		{"docker run --rm alpine sh -c 'id' -- x", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"docker exec -w /usr/lib/python3 c sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"coproc w { sh -c 'id'; }", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"kubectl exec p -- sudo bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"ip netns exec ns1 sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"ip addr show sh -c 'id'", []L{{1, ViaShC, "id", 0, true, sh}}},
-		{"tmux new -d sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"tmux ls sh -c 'id'", []L{{1, ViaShC, "id", 0, true, sh}}},
-		{"coproc sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"function f { bash -c 'id'; }", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"mywrap sh -c 'id'", []L{{1, ViaShC, "id", 0, true, sh}}},
-		{`ssh host "sh -c 'id'"`, []L{{1, ViaSSH, "sh -c 'id'", 0, false, sh}, {2, ViaShC, "id", 1, false, sh}}},
-		{"useradd -s /bin/bash -c 'id' bob; bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
+		{`useradd -s /bin/bash -c "Full Name" bob`, []L{{1, ViaShC, "Full Name", 0, true, sh, false}}},
+		{"grep -rn perl -e foo .", []L{{1, ViaPerl, "foo", 0, true, pl, false}}},
+		{"sudo -u root sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"env FOO=1 timeout 5 bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{`find . -name sh -exec sh -c 'id' \;`, []L{{1, ViaShC, "sh", 0, true, sh, false}, {1, ViaShC, "id", 0, false, sh, false}}},
+		{"find . -okdir sudo bash -c 'id' ';'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"echo x | xargs -I{} -n 1 bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"watch -n 1 sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"docker exec -it c sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"kubectl exec p -- grep -rn perl -e foo .", []L{{1, ViaPerl, "foo", 0, false, pl, false}}},
+		{"docker run --rm alpine sh -c 'id' -- x", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"docker exec -w /usr/lib/python3 c sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"coproc w { sh -c 'id'; }", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"kubectl exec p -- sudo bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"ip netns exec ns1 sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"ip addr show sh -c 'id'", []L{{1, ViaShC, "id", 0, true, sh, false}}},
+		{"tmux new -d sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"tmux ls sh -c 'id'", []L{{1, ViaShC, "id", 0, true, sh, false}}},
+		{"coproc sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"function f { bash -c 'id'; }", []L{{1, ViaShC, "id", 0, false, sh, false}}},
+		{"mywrap sh -c 'id'", []L{{1, ViaShC, "id", 0, true, sh, false}}},
+		{`ssh host "sh -c 'id'"`, []L{{1, ViaSSH, "sh -c 'id'", 0, false, sh, false}, {2, ViaShC, "id", 1, false, sh, false}}},
+		{"useradd -s /bin/bash -c 'id' bob; bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh, false}}},
 		{`useradd -s /bin/bash -c "bash -c 'id'" bob`, []L{
-			{1, ViaShC, "bash -c 'id'", 0, true, sh}, {2, ViaShC, "id", 1, true, sh},
+			{1, ViaShC, "bash -c 'id'", 0, true, sh, false}, {2, ViaShC, "id", 1, true, sh, false},
 		}},
 		{`bash -c "useradd -s /bin/sh -c 'id' bob"`, []L{
-			{1, ViaShC, "useradd -s /bin/sh -c 'id' bob", 0, false, sh}, {2, ViaShC, "id", 1, true, sh},
+			{1, ViaShC, "useradd -s /bin/sh -c 'id' bob", 0, false, sh, false}, {2, ViaShC, "id", 1, true, sh, false},
 		}},
-		{"python3 -c 'print(1)'", []L{{1, ViaPython, "print(1)", 0, false, py}}},
-		{"node -e 1", []L{{1, ViaNode, "1", 0, false, nd}}},
-		{"python3 - <<EOF\nimport os\nEOF", []L{{1, ViaHeredoc, "import os\n", 0, false, py}}},
-		{"echo 'print(1)' | python3", []L{{1, ViaPipe, "print(1)", 0, false, py}}},
-		{"echo " + b64("print(1)") + " | base64 -d | python3", []L{{1, ViaBase64, "print(1)", 0, false, py}}},
+		{"python3 -c 'print(1)'", []L{{1, ViaPython, "print(1)", 0, false, py, false}}},
+		{"node -e 1", []L{{1, ViaNode, "1", 0, false, nd, false}}},
+		{"python3 - <<EOF\nimport os\nEOF", []L{{1, ViaHeredoc, "import os\n", 0, false, py, false}}},
+		{"echo 'print(1)' | python3", []L{{1, ViaPipe, "print(1)", 0, false, py, false}}},
+		{"echo " + b64("print(1)") + " | base64 -d | python3", []L{{1, ViaBase64, "print(1)", 0, false, py, false}}},
 		{"echo " + revB64 + " | base64 -d | rev | perl", []L{
-			{1, ViaBase64, reverse("print(1)"), 0, false, pl}, {2, ViaRev, "print(1)", 1, false, pl},
+			{1, ViaBase64, reverse("print(1)"), 0, false, pl, false}, {2, ViaRev, "print(1)", 1, false, pl, false},
 		}},
 		{": " + revB64 + "; echo " + revB64 + " | base64 -d | rev | sh", []L{
-			{1, ViaBase64, reverse("print(1)"), 0, false, sh}, {2, ViaRev, "print(1)", 1, false, sh},
+			{1, ViaBase64, reverse("print(1)"), 0, false, sh, false}, {2, ViaRev, "print(1)", 1, false, sh, false},
 		}},
 		{`python3 -c "exec(unquote('%69%6d%70ort os'))" x`, []L{
-			{1, ViaPython, "exec(unquote('%69%6d%70ort os'))", 0, false, py},
-			{1, ViaURL, `python3 -c "exec(unquote('import os'))" x`, 0, false, sh},
-			{2, ViaURL, "exec(unquote('import os'))", 1, false, py},
+			{1, ViaPython, "exec(unquote('%69%6d%70ort os'))", 0, false, py, false},
+			{1, ViaURL, `python3 -c "exec(unquote('import os'))" x`, 0, false, sh, false},
+			{2, ViaURL, "exec(unquote('import os'))", 1, false, py, false},
+		}},
+		{"ssh -o ProxyCommand='sh -c id' host", []L{
+			{1, ViaSSHOpt, "sh -c id", 0, false, sh, false}, {2, ViaShC, "id", 1, false, sh, false},
+		}},
+
+		// Decoded output that nothing runs is data.
+		{"echo " + jwt + " | base64 -d", []L{{1, ViaBase64, jwtText, 0, false, sh, true}}},
+		{"echo " + jwt, []L{{1, ViaBase64, jwtText, 0, false, sh, true}}},
+		{"echo " + jwt + " | base64 -d | jq .", []L{{1, ViaBase64, jwtText, 0, false, sh, true}}},
+		{"echo " + jwt + " | base64 -d > header.json", []L{{1, ViaBase64, jwtText, 0, false, sh, true}}},
+		{"echo " + jwt + " | base64 -d | sh script.sh", []L{{1, ViaBase64, jwtText, 0, false, sh, true}}},
+		{"echo " + revB64 + " | base64 -d | rev", []L{
+			{1, ViaBase64, reverse("print(1)"), 0, false, sh, true}, {2, ViaRev, "print(1)", 1, false, sh, true},
+		}},
+		{`printf '\x69\x64'`, []L{{1, ViaPrintf, "id", 0, false, sh, true}, {1, ViaHex, "printf 'id'", 0, false, sh, false}}},
+		{`echo -e '\x69\x64' | tee out`, []L{
+			{1, ViaEcho, "id", 0, false, sh, true}, {1, ViaHex, "echo -e 'id' | tee out", 0, false, sh, false},
+		}},
+		{"echo " + b64("sh -c 'echo three'") + " | base64 -d", []L{
+			{1, ViaBase64, "sh -c 'echo three'", 0, false, sh, true}, {2, ViaShC, "echo three", 1, false, sh, true},
+		}},
+		{"X=" + jwt + "; echo $X | base64 -d", []L{{1, ViaBase64, jwtText, 0, false, sh, true}}},
+
+		// Decoded output that may run is not.
+		{"echo " + jwt + " | base64 -d | sh", []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{"echo " + jwt + " | base64 -d | sudo bash -s", []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{"echo " + jwt + " | base64 -d | tee x | sh", []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{"echo " + jwt + " | base64 -d | ( sh )", []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{"echo " + jwt + " | base64 -d | xargs -0 sh -c", []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{"echo " + jwt + " | base64 -d | ssh host sh", []L{
+			{1, ViaBase64, jwtText, 0, false, sh, false}, {1, ViaSSH, "sh", 0, false, sh, false},
+		}},
+		{"echo " + jwt + " | base64 -d | source /dev/stdin", []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{"x=$(echo " + jwt + " | base64 -d)", []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{"bash <(echo " + jwt + " | base64 -d)", []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{`printf '\x69\x64' | sh`, []L{{1, ViaPrintf, "id", 0, false, sh, false}, {1, ViaHex, "printf 'id' | sh", 0, false, sh, false}}},
+		{`$(printf '\x69\x64')`, []L{{1, ViaPrintf, "id", 0, false, sh, false}, {1, ViaHex, "$(printf 'id')", 0, false, sh, false}}},
+		{"X=" + jwt + "; echo $X | base64 -d | sh", []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{"echo " + jwt + "; echo " + jwt + " | base64 -d | sh", []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{`ruby -e 'eval("` + jwt + `".unpack1("m"))'`, []L{{1, ViaBase64, jwtText, 0, false, sh, false}}},
+		{`python3 -c 'exec(d("` + jwt + `"))'`, []L{
+			{1, ViaPython, `exec(d("` + jwt + `"))`, 0, false, py, false}, {1, ViaBase64, jwtText, 0, false, sh, false},
 		}},
 	} {
 		got, _ := Unwrap(tc.cmd, testLimits)

@@ -22,6 +22,9 @@ type command struct {
 	words  []word
 	stdin  *input
 	redirs []redirWord
+	// piped is set when a pipe follows the command, whether or not the
+	// stage after it is a command the tokenizer kept.
+	piped bool
 }
 
 // redirWord is a redirection: its operator, with the file descriptor
@@ -427,12 +430,21 @@ func (lx *lexer) bar(f *frame) {
 		lx.endCommand(f)
 		lx.i += 2
 	case '&':
-		lx.pipe(f)
+		lx.pipeOn(f)
 		lx.i += 2
 	default:
-		lx.pipe(f)
+		lx.pipeOn(f)
 		lx.i++
 	}
+}
+
+// pipeOn ends a pipeline stage at a pipe operator.
+func (lx *lexer) pipeOn(f *frame) {
+	lx.endWord(f)
+	if f.cmd != nil {
+		f.cmd.piped = true
+	}
+	lx.pipe(f)
 }
 
 func (lx *lexer) redirect(f *frame) {

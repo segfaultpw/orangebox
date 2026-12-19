@@ -21,6 +21,9 @@ import (
 //     spaces as ssh joins them. Substitutions and variables in it are kept
 //     as written: the local shell expands them before the remote one reads
 //     the text.
+//   - ssh -o: the value of an ssh -o ProxyCommand, LocalCommand or
+//     KnownHostsCommand option, which ssh gives to the user's shell on this
+//     machine.
 //   - python -c, perl -e, node -e: a program given on the command line.
 //   - heredoc: a here-document or here-string read by a shell or
 //     interpreter as its program, directly or through cat.
@@ -42,6 +45,7 @@ const (
 	ViaShC      = "sh -c"
 	ViaEval     = "eval"
 	ViaSSH      = "ssh"
+	ViaSSHOpt   = "ssh -o"
 	ViaBase64   = "base64"
 	ViaBase32   = "base32"
 	ViaHex      = "hex"
@@ -76,6 +80,23 @@ type Layer struct {
 	// Lang is the language the text is in: LangShell unless a python,
 	// perl or node interpreter reads it as its program.
 	Lang string
+	// Data reports that the text is decoded output that nothing is seen to
+	// run, on every way it is reached: what "echo X | base64 -d" prints to
+	// the terminal, a file or a program that runs no code, or an encoded run
+	// found in shell text that no command decodes and runs. It is set too for
+	// every layer found only inside such text. Data is not a command, so the
+	// rules that read shell structure do not apply to it.
+	//
+	// Decoded output counts as run, and Data stays false, when a later stage
+	// of its pipeline is a shell or interpreter reading its program from
+	// standard input or a program that runs commands it is given (xargs, ssh,
+	// docker and the other runners), when the pipeline feeds a compound
+	// command, and when it stands in a command or process substitution,
+	// whose reader is not known here. An encoded run found by scanning counts
+	// as run in program text of python, perl or node, as the argument of a
+	// decoding call, and in shell text that has an interpreter not unwrapped
+	// here or a decoder whose input cannot be read and whose output runs.
+	Data bool
 }
 
 // Lang values.
@@ -182,7 +203,7 @@ func unwrap(cmd string, r *run) (layers []Layer, exhausted bool) {
 			}
 			text, dup, ok := r.admit(c)
 			if dup {
-				edges = append(edges, edge{from: i, to: r.seen[text], weak: c.weak})
+				edges = append(edges, edge{from: i, to: r.seen[text], weak: c.weak, data: c.data})
 			}
 			if !ok && (!dup || len(c.then) == 0) {
 				continue
@@ -195,7 +216,7 @@ func unwrap(cmd string, r *run) (layers []Layer, exhausted bool) {
 			if lang == "" {
 				lang = LangShell
 			}
-			next := node{Layer: Layer{Depth: n.Depth + 1, Via: c.via, Text: text, Lang: lang}, then: c.then, parent: i}
+			next := node{Layer: Layer{Depth: n.Depth + 1, Via: c.via, Text: text, Lang: lang}, then: c.then, thenData: c.data, parent: i}
 			if dup {
 				// The text is already a layer, but the decoders queued after it
 				// in this pipeline must still run, or a copy of an encoded
@@ -207,11 +228,12 @@ func unwrap(cmd string, r *run) (layers []Layer, exhausted bool) {
 				r.seen[text] = len(nodes)
 				r.used += len(text)
 			}
-			edges = append(edges, edge{from: i, to: len(nodes), weak: c.weak})
+			edges = append(edges, edge{from: i, to: len(nodes), weak: c.weak, data: c.data})
 			nodes = append(nodes, next)
 		}
 	}
-	strong := strength(len(nodes), edges)
+	strong := reach(len(nodes), edges, func(e edge) bool { return !e.weak })
+	code := reach(len(nodes), edges, func(e edge) bool { return !e.data })
 	index := make([]int, len(nodes))
 	for i, n := range nodes {
 		if n.hidden {
@@ -220,6 +242,7 @@ func unwrap(cmd string, r *run) (layers []Layer, exhausted bool) {
 		index[i] = len(layers)
 		l := n.Layer
 		l.Weak = !strong[i]
+		l.Data = !code[i]
 		if i > 0 {
 			l.Parent = index[nodes[n.parent].alias]
 		}
@@ -229,17 +252,18 @@ func unwrap(cmd string, r *run) (layers []Layer, exhausted bool) {
 }
 
 // edge says that node to was reached from node from; weak marks a script
-// of an interpreter that is not known to run.
+// of an interpreter that is not known to run, and data decoded output that
+// nothing is seen to run.
 type edge struct {
-	from, to int
-	weak     bool
+	from, to   int
+	weak, data bool
 }
 
-// strength marks the nodes reachable from node 0 without a weak edge.
-func strength(n int, edges []edge) []bool {
+// reach marks the nodes reachable from node 0 over the edges keep accepts.
+func reach(n int, edges []edge, keep func(edge) bool) []bool {
 	out := make([][]int, n)
 	for _, e := range edges {
-		if !e.weak {
+		if keep(e) {
 			out[e.from] = append(out[e.from], e.to)
 		}
 	}
@@ -340,9 +364,11 @@ func (r *run) admit(c cand) (text string, dup, ok bool) {
 // hidden node repeats an existing layer only to run its pending decoders.
 type node struct {
 	Layer
-	then   []step
-	hidden bool
-	parent int
+	then []step
+	// thenData is the data mark of the layers the pending decoders give.
+	thenData bool
+	hidden   bool
+	parent   int
 	// alias is the node whose layer has this text: the node itself, or for
 	// a hidden node the one it repeats.
 	alias int
@@ -381,6 +407,8 @@ type cand struct {
 	weak bool
 	// lang is the language of text, empty for LangShell.
 	lang string
+	// data marks decoded output that nothing is seen to run; see Layer.Data.
+	data bool
 }
 
 func (r *run) candidates(n node) []cand {
@@ -388,7 +416,7 @@ func (r *run) candidates(n node) []cand {
 	if len(n.then) > 0 {
 		s := n.then[0]
 		if out, ok := s.decode(n.Text, r); ok {
-			cs = append(cs, cand{via: s.via, text: out, pos: -1, then: n.then[1:], lang: n.Lang})
+			cs = append(cs, cand{via: s.via, text: out, pos: -1, then: n.then[1:], lang: n.Lang, data: n.thenData})
 		}
 	}
 	if n.hidden {
@@ -398,11 +426,13 @@ func (r *run) candidates(n node) []cand {
 	if r.late {
 		return nil
 	}
-	for _, p := range sc.pipelines {
+	nested := substituted(sc, r)
+	scan := scanState{}
+	for i, p := range sc.pipelines {
 		if r.tick() {
 			return nil
 		}
-		cs = r.pipelineCands(p, cs)
+		cs = r.pipelineCands(p, nested[i], &scan, cs)
 	}
 	// These rewrite the whole text, which stays in its language.
 	if c, ok := ansiLayer(n.Text, sc.ansi, r); ok {
@@ -417,10 +447,112 @@ func (r *run) candidates(n node) []cand {
 		c.lang = n.Lang
 		cs = append(cs, c)
 	}
-	cs = append(cs, base64Runs(n.Text, r)...)
+	// An encoded run in shell text is data unless something there may
+	// decode and run it.
+	inert := n.Lang == LangShell && !scan.runsHidden
+	for _, c := range base64Runs(n.Text, r) {
+		c.data = inert
+		cs = append(cs, c)
+	}
 	cs = append(cs, decodeCallArgs(n.Text, r)...)
-	cs = append(cs, hexRuns(n.Text, r)...)
+	for _, c := range hexRuns(n.Text, r) {
+		c.data = inert
+		cs = append(cs, c)
+	}
 	return sortByPos(cs, r)
+}
+
+// scanState is what the pipelines of one text say about the encoded runs
+// found in it by scanning.
+type scanState struct {
+	// runsHidden: a command may decode and run text that cannot be read
+	// here. It is an interpreter that is not unwrapped, such as ruby or php,
+	// or a decoder without literal input whose output runs.
+	runsHidden bool
+}
+
+// substituted marks the pipelines of sc that are inside a command or
+// process substitution. The marking is linear: substitutions nest at most
+// maxNest deep, so a pipeline is in the range of at most that many words.
+func substituted(sc script, r *run) []bool {
+	nested := make([]bool, len(sc.pipelines))
+	mark := func(w word) {
+		for i := w.subFrom; i < w.subTo && i < len(nested); i++ {
+			nested[i] = true
+		}
+	}
+	for _, p := range sc.pipelines {
+		for _, c := range p {
+			if r.tick() {
+				return nested
+			}
+			for _, w := range c.words {
+				mark(w)
+			}
+			for _, rd := range c.redirs {
+				mark(rd.target)
+			}
+		}
+	}
+	return nested
+}
+
+// otherInterpreters run code given on their command line that Unwrap does
+// not make a layer of.
+var otherInterpreters = map[string]bool{
+	"awk": true, "gawk": true, "mawk": true, "tclsh": true, "Rscript": true, "deno": true, "bun": true,
+	"pwsh": true, "powershell": true, "osascript": true, "elixir": true, "erl": true, "julia": true,
+	"groovy": true, "jshell": true,
+}
+
+func isOtherInterpreter(name string) bool {
+	return otherInterpreters[name] || isVersioned(name, "ruby") || isVersioned(name, "php") || isVersioned(name, "lua")
+}
+
+// stdinRunners run what they read on standard input, as commands or as
+// arguments of one.
+var stdinRunners = map[string]bool{
+	"xargs": true, "at": true, "batch": true, "crontab": true, "su": true, "runuser": true, "read": true,
+}
+
+// runsInput reports a pipeline stage that may run what it reads on
+// standard input.
+func runsInput(c *command) bool {
+	name, args := c.split()
+	switch {
+	case name == "":
+		return true
+	case name == "source" || name == ".":
+		ops := operands(args, "")
+		return len(ops) > 0 && isStdinName(ops[0].val)
+	case shells[name] || isPython(name) || isPerl(name) || isNode(name):
+		return readsStdin(name, args)
+	}
+	return runners[name] || stdinRunners[name] || isOtherInterpreter(name)
+}
+
+// outputRuns answers, for the stages of one pipeline, whether a stage's
+// output may be run: a later stage may run its input, the pipeline feeds a
+// compound command, or it is inside a substitution. The stages are read
+// once, on the first question, so a long pipeline of decoders stays linear.
+type outputRuns struct {
+	p      []*command
+	nested bool
+	// from[k] reports that stage k or a later one may run its input.
+	from []bool
+}
+
+func (o *outputRuns) after(k int) bool {
+	if o.nested || o.p[len(o.p)-1].piped {
+		return true
+	}
+	if o.from == nil {
+		o.from = make([]bool, len(o.p)+1)
+		for i := len(o.p) - 1; i >= 0; i-- {
+			o.from[i] = o.from[i+1] || runsInput(o.p[i])
+		}
+	}
+	return o.from[k+1]
 }
 
 // sortByPos is a stable merge sort, so that at one offset a wrapper or
@@ -460,10 +592,14 @@ func sortByPos(cs []cand, r *run) []cand {
 	return cs
 }
 
-func (r *run) pipelineCands(p []*command, cs []cand) []cand {
+func (r *run) pipelineCands(p []*command, nested bool, scan *scanState, cs []cand) []cand {
+	runs := outputRuns{p: p, nested: nested}
 	for k, c := range p {
 		cs = r.scriptArgs(c.words, commandNames(c.words), cs)
 		name, args := c.split()
+		if isOtherInterpreter(name) {
+			scan.runsHidden = true
+		}
 		switch name {
 		case "":
 			continue
@@ -476,7 +612,13 @@ func (r *run) pipelineCands(p []*command, cs []cand) []cand {
 				cs = append(cs, cand{via: ViaEval, text: strings.Join(vals, " "), pos: args[0].pos})
 			}
 		case "ssh":
-			if rest := sshCommand(args); len(rest) > 0 {
+			opts, rest := sshParse(args)
+			for _, o := range opts {
+				if local, ok := sshLocalCommand(o.val); ok {
+					cs = append(cs, cand{via: ViaSSHOpt, text: local, pos: o.pos})
+				}
+			}
+			if len(rest) > 0 {
 				vals := make([]string, len(rest))
 				for i, a := range rest {
 					vals[i] = a.val
@@ -485,16 +627,19 @@ func (r *run) pipelineCands(p []*command, cs []cand) []cand {
 			}
 		case "printf":
 			if out, numeric, ok := r.printf(args); ok && numeric {
-				cs = append(cs, cand{via: ViaPrintf, text: out, pos: c.words[0].pos})
+				cs = append(cs, cand{via: ViaPrintf, text: out, pos: c.words[0].pos, data: !runs.after(k)})
 			}
 		case "echo":
 			if out, numeric := echoOutput(args, r); numeric {
-				cs = append(cs, cand{via: ViaEcho, text: out, pos: c.words[0].pos})
+				cs = append(cs, cand{via: ViaEcho, text: out, pos: c.words[0].pos, data: !runs.after(k)})
 			}
 		}
 		if d, ok := decoderFor(name, args); ok {
 			if dc, ok := r.decoderCand(p, k, d); ok {
+				dc.data = !runs.after(k)
 				cs = append(cs, dc)
+			} else if runs.after(k) {
+				scan.runsHidden = true
 			}
 		}
 		if readsStdin(name, args) {
@@ -624,39 +769,77 @@ func (r *run) printf(args []word) (out string, numeric, ok bool) {
 // sshWithArg lists the options of ssh that take an argument.
 const sshWithArg = "BbcDEeFIiJLlmOoPpQRSWw"
 
-// sshCommand returns the words of the remote command in the arguments of
-// ssh: what follows the destination. ssh reads options before and after
-// the destination, and "--" ends them.
-func sshCommand(args []word) []word {
-	i := sshOptions(args, 0)
+// sshParse reads the arguments of ssh. It returns the values of its -o
+// options and the words of the remote command: what follows the
+// destination. ssh reads options before and after the destination, but a
+// "--" before the destination ends them for good, so every word after the
+// destination is then the command, even one that looks like an option.
+func sshParse(args []word) (opts, command []word) {
+	i, ended, opts := sshOptions(args, 0, nil)
 	if i >= len(args) {
-		return nil
+		return opts, nil
 	}
-	return args[min(sshOptions(args, i+1), len(args)):]
+	i++
+	if !ended {
+		i, _, opts = sshOptions(args, i, opts)
+	}
+	return opts, args[min(i, len(args)):]
 }
 
 // sshOptions returns the index of the first word of args at or after i
-// that is not an option of ssh or an option's argument.
-func sshOptions(args []word, i int) int {
+// that is not an option of ssh or an option's argument, and whether "--"
+// ended the options. It appends the values of -o options to opts.
+func sshOptions(args []word, i int, opts []word) (int, bool, []word) {
 	for i < len(args) {
 		v := args[i].val
 		if v == "--" {
-			return i + 1
+			return i + 1, true, opts
 		}
 		if len(v) < 2 || v[0] != '-' {
-			return i
+			return i, false, opts
 		}
 		for j := 1; j < len(v); j++ {
-			if strings.IndexByte(sshWithArg, v[j]) >= 0 {
-				if j+1 == len(v) {
-					i++
-				}
-				break
+			if strings.IndexByte(sshWithArg, v[j]) < 0 {
+				continue
 			}
+			switch {
+			case j+1 < len(v):
+				if v[j] == 'o' {
+					opts = append(opts, word{val: v[j+1:], pos: args[i].pos})
+				}
+			case i+1 < len(args):
+				i++
+				if v[j] == 'o' {
+					opts = append(opts, args[i])
+				}
+			}
+			break
 		}
 		i++
 	}
-	return i
+	return i, false, opts
+}
+
+// sshLocalCommand returns the command in the value of an ssh -o option
+// that names one for this machine, written "Keyword=command" or
+// "Keyword command" with the keyword in any case.
+func sshLocalCommand(opt string) (string, bool) {
+	opt = strings.TrimLeft(opt, " \t")
+	n := 0
+	for n < len(opt) && isAlnum(opt[n]) {
+		n++
+	}
+	switch strings.ToLower(opt[:n]) {
+	case "proxycommand", "localcommand", "knownhostscommand":
+	default:
+		return "", false
+	}
+	rest := strings.TrimLeft(opt[n:], " \t")
+	rest = strings.TrimLeft(strings.TrimPrefix(rest, "="), " \t")
+	if rest == "" || strings.EqualFold(rest, "none") {
+		return "", false
+	}
+	return rest, true
 }
 
 var shells = map[string]bool{
