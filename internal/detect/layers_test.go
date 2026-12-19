@@ -826,7 +826,10 @@ func TestLayerProvenance(t *testing.T) {
 		{"echo x | xargs -I{} -n 1 bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
 		{"watch -n 1 sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
 		{"docker exec -it c sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
-		{"kubectl exec p -- grep -rn perl -e foo .", []L{{1, ViaPerl, "foo", 0, true, pl}}},
+		{"kubectl exec p -- grep -rn perl -e foo .", []L{{1, ViaPerl, "foo", 0, false, pl}}},
+		{"docker run --rm alpine sh -c 'id' -- x", []L{{1, ViaShC, "id", 0, false, sh}}},
+		{"docker exec -w /usr/lib/python3 c sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
+		{"coproc w { sh -c 'id'; }", []L{{1, ViaShC, "id", 0, false, sh}}},
 		{"kubectl exec p -- sudo bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
 		{"ip netns exec ns1 sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
 		{"ip addr show sh -c 'id'", []L{{1, ViaShC, "id", 0, true, sh}}},
@@ -863,6 +866,23 @@ func TestLayerProvenance(t *testing.T) {
 		want := append([]Layer{orig(tc.cmd)}, tc.want...)
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("Unwrap(%q)\n got %+v\nwant %+v", tc.cmd, got, want)
+		}
+	}
+}
+
+// TestOptionArgumentAtTheEnd covers an option that takes an argument as
+// the last word, which once indexed past the end of the words.
+func TestOptionArgumentAtTheEnd(t *testing.T) {
+	for _, cmd := range []string{"xargs -I", "echo x | xargs -n", "sudo -u", "timeout", "find . -exec", "xargs -I {} xargs -n"} {
+		if _, _, err := UnwrapChecked(cmd, testLimits); err != nil {
+			t.Fatalf("UnwrapChecked(%q): %v", cmd, err)
+		}
+		for _, p := range tokenize(cmd, newRun(testLimits)).pipelines {
+			for _, c := range p {
+				if names := commandNames(c.words); len(names) != len(c.words) {
+					t.Fatalf("%q: %d marks for %d words", cmd, len(names), len(c.words))
+				}
+			}
 		}
 	}
 }

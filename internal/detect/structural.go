@@ -122,8 +122,8 @@ func (rs *rules) command(c *Cmd) {
 			rs.add(ruleDecodeThenExecute, Critical, what, renderCmd(c))
 		}
 	}
-	if !rs.done(rulePipeToShell) && runsSubstitution(c, base) {
-		rs.add(rulePipeToShell, High, "command output is run by "+base, renderCmd(c))
+	if !rs.done(rulePipeToShell) && runsFetched(c, base) {
+		rs.add(rulePipeToShell, High, "data fetched from the network is run by "+orName(base), renderCmd(c))
 	}
 	if !rs.done(ruleEvalVariable) && base == "eval" {
 		for _, a := range c.args {
@@ -269,51 +269,88 @@ func runsDecoded(c *Cmd, base string) (string, bool) {
 // words are joined into a string a shell reads, as ssh does, rather than
 // run as a program and its arguments.
 func remoteCommand(c *Cmd, base string) (int, bool, bool) {
-	ws := argWords(c)
+	var ops []word
+	n := 2
 	switch base {
 	case "ssh":
-		if ops := operands(ws, "bcDEeFIiJLlmOopQRSWw"); len(ops) > 1 {
-			return ops[1].pos, true, true
-		}
+		ops, n = remoteOperands(argWords(c), "bcDEeFIiJLlmOopQRSWw", nil), 1
 	case "docker", "podman":
-		if len(ws) > 0 && ws[0].val == "exec" {
-			if ops := operands(ws[1:], "euw"); len(ops) > 1 {
-				return ops[1].pos, false, true
-			}
-		}
+		ops = remoteOperands(argWords(c), "euw", containerLong)
 	case "kubectl":
-		if len(ws) > 0 && ws[0].val == "exec" {
-			for j, w := range ws {
-				if w.val == "--" && j+1 < len(ws) {
-					return j + 1, false, true
-				}
-			}
-			if ops := operands(ws[1:], "cn"); len(ops) > 1 {
-				return ops[1].pos, false, true
-			}
-		}
+		ops = remoteOperands(argWords(c), "cn", kubectlLong)
+	default:
+		return 0, false, false
 	}
-	return 0, false, false
+	if base != "ssh" && (len(ops) == 0 || ops[0].val != "exec") {
+		return 0, false, false
+	}
+	if len(ops) <= n {
+		return 0, false, false
+	}
+	return ops[n].pos, base == "ssh", true
 }
 
-// runsSubstitution reports an interpreter whose whole program is the
-// output of a command or process substitution, as in bash <(curl ...) or
-// sh -c "$(curl ...)", and a remote command that is. eval is left out,
-// and source counts only when the output was fetched from the network:
-// loading what a local tool prints, as in eval "$(ssh-agent -s)" or
-// source <(kubectl completion bash), is routine.
-func runsSubstitution(c *Cmd, base string) bool {
-	if base == "source" || base == "." {
-		i, ok := program(c, base)
-		return ok && c.argInfo(i).fetched || c.doc.fetched && runsStdin(c)
+var (
+	containerLong = map[string]bool{"--user": true, "--workdir": true, "--env": true, "--env-file": true, "--detach-keys": true}
+	kubectlLong   = map[string]bool{"--namespace": true, "--container": true, "--context": true, "--kubeconfig": true}
+)
+
+// remoteOperands returns the operands of args: an option given as
+// --name=value is one word, and the value of a short option in withArg or
+// a long option in long is skipped. Everything after "--" is an operand.
+func remoteOperands(args []word, withArg string, long map[string]bool) []word {
+	var out []word
+	for i := 0; i < len(args); i++ {
+		v := args[i].val
+		switch {
+		case v == "--":
+			return append(out, args[i+1:]...)
+		case strings.HasPrefix(v, "--"):
+			if long[v] {
+				i++
+			}
+		case len(v) > 1 && v[0] == '-':
+			if len(v) == 2 && strings.IndexByte(withArg, v[1]) >= 0 {
+				i++
+			}
+		default:
+			out = append(out, args[i])
+		}
 	}
-	if i, ok := program(c, base); ok && c.argInfo(i).subst {
+	return out
+}
+
+// runsFetched reports a command that runs code fetched from the network,
+// taken from a command or process substitution or a variable assigned
+// one: as its own name, as the code of eval, as the program of an
+// interpreter or of source, on its command line or its standard input, or
+// as a remote command. A substitution that runs only local programs, as
+// in eval "$(ssh-agent -s)" or bash -c "$(cat x.sh)", is not reported.
+func runsFetched(c *Cmd, base string) bool {
+	if c.name.fetched {
 		return true
 	}
-	if i, _, ok := remoteCommand(c, base); ok && c.argInfo(i).subst {
+	if base == "eval" {
+		return slices.ContainsFunc(c.args, func(a wordInfo) bool { return a.fetched })
+	}
+	if i, ok := program(c, base); ok && c.argInfo(i).fetched {
 		return true
 	}
-	return c.doc.subst && runsStdin(c)
+	if i, joined, ok := remoteCommand(c, base); ok {
+		if !joined {
+			return c.argInfo(i).fetched
+		}
+		return i < len(c.args) && slices.ContainsFunc(c.args[i:], func(a wordInfo) bool { return a.fetched })
+	}
+	return c.doc.fetched && runsStdin(c)
+}
+
+// orName is base, or a description when the command name is not plain.
+func orName(base string) string {
+	if base == "" || strings.ContainsAny(base, "$`") {
+		return "the shell"
+	}
+	return base
 }
 
 // fetchers download data or talk to a remote host.
@@ -397,16 +434,23 @@ func isZero(v string) bool {
 	return v != "" && strings.Trim(v, "0") == ""
 }
 
-// invisible looks for format characters in the text: they are invisible,
+// invisible looks for format characters in the text. They are invisible,
 // and include the bidirectional controls that make text read differently
-// from how it runs. Zero-width joiners between non-ASCII characters, as in
-// emoji sequences, and tag characters after a flag are how those are
-// written and are left alone.
+// from how it runs. Those that ordinary text needs are left alone: marks
+// that set direction next to Hebrew or Arabic, a soft hyphen inside a
+// word, joiners in emoji sequences and in scripts that join, the tag
+// characters of a flag such as England's, and the prepended number signs,
+// which are visible.
 func (rs *rules) invisible(text string) {
-	prev := rune(0)
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
-		if r >= utf8.RuneSelf && unicode.Is(unicode.Cf, r) && !joins(text, i, size, prev, r) {
+		if r == 0x1F3F4 {
+			if n := flagTags(text[i+size:]); n > 0 {
+				i += size + n
+				continue
+			}
+		}
+		if r >= utf8.RuneSelf && unicode.Is(unicode.Cf, r) && !excused(text, i, size, r) {
 			what := fmt.Sprintf("invisible character U+%04X", r)
 			if isBidiControl(r) {
 				what = fmt.Sprintf("bidirectional control character U+%04X", r)
@@ -414,20 +458,98 @@ func (rs *rules) invisible(text string) {
 			rs.add(ruleHiddenUnicode, High, what+" in the command", strconv.Quote(around(text, i, size)))
 			return
 		}
-		prev = r
 		i += size
 	}
 }
 
-func joins(text string, i, size int, prev, r rune) bool {
+// flagTags is the length of the tag sequence of a subdivision flag at the
+// start of s, as in England's: one to six tag digits or lowercase letters
+// and a cancel tag. It is 0 when s does not start with one.
+func flagTags(s string) int {
+	count := 0
+	for n := 0; n < len(s); {
+		r, size := utf8.DecodeRuneInString(s[n:])
+		switch {
+		case r == 0xE007F && count > 0:
+			return n + size
+		case (r >= 0xE0030 && r <= 0xE0039 || r >= 0xE0061 && r <= 0xE007A) && count < 6:
+			count++
+			n += size
+		default:
+			return 0
+		}
+	}
+	return 0
+}
+
+func excused(text string, i, size int, r rune) bool {
+	prev, _ := utf8.DecodeLastRuneInString(text[:i])
+	next, _ := utf8.DecodeRuneInString(text[i+size:])
 	switch {
+	case r >= 0x0600 && r <= 0x0605, r == 0x06DD, r == 0x070F, r == 0x08E2, r == 0x110BD:
+		return true
+	case r == 0x200E || r == 0x200F || r == 0x061C:
+		return nearRTL(text, i, size)
+	case r == 0x00AD:
+		return unicode.IsLetter(prev) && unicode.IsLetter(next)
 	case r == 0x200C || r == 0x200D:
-		next, _ := utf8.DecodeRuneInString(text[i+size:])
-		return prev >= utf8.RuneSelf && next >= utf8.RuneSelf && next != utf8.RuneError
-	case r >= 0xE0020 && r <= 0xE007F:
-		return prev == 0x1F3F4 || prev >= 0xE0020 && prev <= 0xE007F
+		return emojiLike(prev) || emojiLike(next) || joining(prev) || joining(next)
 	}
 	return false
+}
+
+// nearRTL reports Hebrew or Arabic as the first letter on either side of
+// the character at i, looking past marks, digits, spaces and punctuation
+// within a few characters.
+func nearRTL(text string, i, size int) bool {
+	rtl := func(r rune) (stop, ok bool) {
+		switch {
+		case unicode.In(r, unicode.Hebrew, unicode.Arabic):
+			return true, true
+		case unicode.In(r, unicode.Cf, unicode.Mn) || unicode.IsDigit(r) || unicode.IsSpace(r) || unicode.IsPunct(r):
+			return false, false
+		}
+		return true, false
+	}
+	for j, k := i, 0; j > 0 && k < 16; k++ {
+		r, n := utf8.DecodeLastRuneInString(text[:j])
+		if stop, ok := rtl(r); stop {
+			if ok {
+				return true
+			}
+			break
+		}
+		j -= n
+	}
+	for j, k := i+size, 0; j < len(text) && k < 16; k++ {
+		r, n := utf8.DecodeRuneInString(text[j:])
+		if stop, ok := rtl(r); stop {
+			return ok
+		}
+		j += n
+	}
+	return false
+}
+
+// emojiLike reports a character found in emoji sequences: pictographs,
+// dingbats, arrows and shapes, variation selectors and the keycap mark.
+func emojiLike(r rune) bool {
+	switch {
+	case r >= 0x1F000 && r <= 0x1FAFF, r >= 0x2600 && r <= 0x27BF, r >= 0x2300 && r <= 0x23FF,
+		r >= 0x2B00 && r <= 0x2BFF, r >= 0x2190 && r <= 0x21FF, r >= 0x25A0 && r <= 0x25FF,
+		r >= 0xFE00 && r <= 0xFE0F, r >= 0xE0100 && r <= 0xE01EF,
+		r == 0x20E3, r == 0x00A9, r == 0x00AE, r == 0x2122, r == 0x3030, r == 0x303D, r == 0x3297, r == 0x3299:
+		return true
+	}
+	return false
+}
+
+// joining reports a letter of a script whose text uses joiners: Arabic
+// (which covers Persian), Syriac, N'Ko, Mongolian and the Indic scripts.
+func joining(r rune) bool {
+	return unicode.In(r, unicode.Arabic, unicode.Syriac, unicode.Nko, unicode.Mongolian, unicode.Devanagari,
+		unicode.Bengali, unicode.Gurmukhi, unicode.Gujarati, unicode.Oriya, unicode.Tamil, unicode.Telugu,
+		unicode.Kannada, unicode.Malayalam, unicode.Sinhala)
 }
 
 // around is the text near the character at i, for evidence.

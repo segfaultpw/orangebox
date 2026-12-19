@@ -1,0 +1,7 @@
+go test fuzz v1
+string("xargs -a")
+uint16(150)
+uint16(213)
+byte('v')
+byte(':')
+bool(false)

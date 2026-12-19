@@ -1130,11 +1130,12 @@ var positionals = map[string]int{"timeout": 1, "chroot": 1, "chrt": 1, "taskset"
 
 var reserved = map[string]bool{
 	"!": true, "{": true, "if": true, "then": true, "else": true, "elif": true,
-	"do": true, "while": true, "until": true, "coproc": true,
+	"do": true, "while": true, "until": true,
 }
 
-// runners run a command given among their arguments, with option syntax
-// too varied to read exactly; runnerCommand finds the command.
+// runners run a command given among their arguments. Their option syntax
+// varies too much to find where that command starts, so every interpreter
+// among their arguments counts as run.
 var runners = map[string]bool{
 	"watch": true, "strace": true, "ltrace": true, "valgrind": true, "unshare": true, "nsenter": true,
 	"firejail": true, "bwrap": true, "systemd-run": true, "xvfb-run": true, "dbus-run-session": true,
@@ -1149,7 +1150,7 @@ var runners = map[string]bool{
 // commandNames marks the words of ws that name a program that runs: the
 // command name after assignments and precommands, the command after the
 // options of xargs, the command after find -exec, -execdir, -ok or -okdir,
-// and the command a runner runs.
+// and every argument of a runner.
 func commandNames(ws []word) []bool {
 	names := make([]bool, len(ws))
 	i := commandStart(ws)
@@ -1159,7 +1160,7 @@ func commandNames(ws []word) []bool {
 		b := v[strings.LastIndexByte(v, '/')+1:]
 		switch {
 		case b == "xargs":
-			j := skipOptions(ws, i+1, "adEILnPs")
+			j := min(skipOptions(ws, i+1, "adEILnPs"), len(ws))
 			i = j + commandStart(ws[j:])
 			continue
 		case b == "find":
@@ -1172,9 +1173,8 @@ func commandNames(ws []word) []bool {
 				}
 			}
 		case isRunner(ws, i, b):
-			if k, ok := runnerCommand(ws, i); ok {
-				i = k
-				continue
+			for j := i + 1; j < len(ws); j++ {
+				names[j] = true
 			}
 		}
 		break
@@ -1199,26 +1199,6 @@ func isRunner(ws []word, i int, b string) bool {
 	return runners[b]
 }
 
-// runnerCommand finds the command a runner at word i runs: the word after
-// a "--", skipping precommands, or else the first shell or interpreter
-// among its arguments. In "kubectl exec p -- grep -rn perl -e x" the
-// command is grep, and perl is only an argument of it.
-func runnerCommand(ws []word, i int) (int, bool) {
-	for j := i + 1; j < len(ws); j++ {
-		if ws[j].val == "--" {
-			k := j + 1 + commandStart(ws[j+1:])
-			return k, k < len(ws)
-		}
-	}
-	for j := i + 1; j < len(ws); j++ {
-		v := ws[j].val
-		if g, _ := grammarOf(v[strings.LastIndexByte(v, '/')+1:]); g != noGrammar {
-			return j, true
-		}
-	}
-	return 0, false
-}
-
 func commandStart(ws []word) int {
 	i, _, _ := skipPrecommands(ws, false)
 	return i
@@ -1230,9 +1210,17 @@ func commandStart(ws []word) int {
 func skipPrecommands(ws []word, collect bool) (i int, wrappers, assigns []string) {
 	for i < len(ws) {
 		v := ws[i].val
-		if v == "function" {
+		switch {
+		case v == "function":
 			// function NAME { ...; }: the body's first command runs.
 			i += 2
+			continue
+		case v == "coproc" && i+2 < len(ws) && ws[i+2].val == "{":
+			// coproc NAME { ...; }
+			i += 2
+			continue
+		case v == "coproc":
+			i++
 			continue
 		}
 		if reserved[v] || isAssignment(v) {
