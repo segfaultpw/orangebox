@@ -284,8 +284,11 @@ func (cs *catState) wget(v *view) {
 // running it.
 func (cs *catState) downloaded(p string, sev Severity) {
 	if p != "" {
-		k := cs.cleanRun(p)
-		cs.downloads[k] = max(cs.downloads[k], sev)
+		// Keyed by the resolved path and by the name as written, so that a
+		// run where the directory is unknown still matches by name.
+		for _, k := range []string{cs.cleanRun(p), cleanFile(p)} {
+			cs.downloads[k] = max(cs.downloads[k], sev)
+		}
 	}
 }
 
@@ -323,6 +326,7 @@ func (cs *catState) pipedOutputs(p []view) {
 			}
 			if decoding {
 				cs.decoded[cs.cleanRun(o)] = true
+				cs.decoded[cleanFile(o)] = true
 			}
 		}
 	}
@@ -351,11 +355,16 @@ func (cs *catState) runsDownload(v *view) {
 	if file == "" {
 		return
 	}
-	k := cs.cleanRun(cs.expandWord(file))
-	if sev, ok := cs.downloads[k]; ok {
+	file = cs.expandWord(file)
+	k, name := cs.cleanRun(file), cleanFile(file)
+	sev, ok := cs.downloads[k]
+	if !ok {
+		sev, ok = cs.downloads[name]
+	}
+	if ok {
 		cs.rs.add(ruleDownloadAndExecute, sev, "a file downloaded earlier in the command is run", v.evidence())
 	}
-	if cs.decoded[k] {
+	if cs.decoded[k] || cs.decoded[name] {
 		cs.rs.add(ruleDecodeThenExecute, Critical, "a file written with decoded data earlier in the command is run", v.evidence())
 	}
 }

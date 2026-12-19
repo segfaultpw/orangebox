@@ -20,8 +20,10 @@ type Script struct {
 	// loops are the for loops over a word list, in order.
 	loops []loopVar
 	// meta says, for each pipeline, where it stands; the token fallback
-	// leaves it empty.
-	meta []pipeMeta
+	// leaves it empty. parents gives, for each list scope, the scope it
+	// stands in; -1 for the top level.
+	meta    []pipeMeta
+	parents []int
 }
 
 // pipeMeta places a pipeline in the command's lists. scope numbers the
@@ -29,11 +31,13 @@ type Script struct {
 // substitution, function, loop and conditional body has its own. orRight
 // marks a pipeline that runs only when the one before it failed, on the
 // right of ||. sub marks a pipeline whose stage is a one-command subshell,
-// as in (cd /).
+// as in (cd /). async marks a pipeline run in the background or as a
+// coprocess, which bash runs in a subshell of its own.
 type pipeMeta struct {
 	scope   int
 	orRight bool
 	sub     bool
+	async   bool
 }
 
 // loopVar is a for loop: its variable, the words it takes, as written
@@ -156,9 +160,9 @@ func parseTree(src string, r *run) (Script, bool) {
 	if err != nil {
 		return Script{}, false
 	}
-	b := &builder{src: src, r: r, vars: map[string]wordInfo{}}
+	b := &builder{src: src, r: r, vars: map[string]wordInfo{}, parents: []int{-1}}
 	b.stmts(f.Stmts)
-	return Script{Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta}, true
+	return Script{Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta, parents: b.parents}, true
 }
 
 // builder turns a syntax tree into a Script.
@@ -171,13 +175,15 @@ type builder struct {
 	decoders, fetchers int
 	// vars holds, for each variable assigned so far, whether its value
 	// came from a decoding or fetching substitution.
-	vars  map[string]wordInfo
-	loops []loopVar
-	meta  []pipeMeta
+	vars    map[string]wordInfo
+	loops   []loopVar
+	meta    []pipeMeta
+	parents []int
 	// scope is the list being read, scopes the number handed out so far;
-	// orRight and sub describe the pipeline being read, see pipeMeta.
-	scope, scopes int
-	orRight, sub  bool
+	// orRight, sub and async describe the pipeline being read, see
+	// pipeMeta.
+	scope, scopes       int
+	orRight, sub, async bool
 }
 
 // enter reads f in a list scope of its own.
@@ -185,6 +191,7 @@ func (b *builder) enter(f func()) {
 	saved := b.scope
 	b.scopes++
 	b.scope = b.scopes
+	b.parents = append(b.parents, saved)
 	f()
 	b.scope = saved
 }
@@ -196,11 +203,11 @@ func (b *builder) stmts(ss []*syntax.Stmt) {
 }
 
 func (b *builder) stmt(s *syntax.Stmt) {
-	sub := b.sub
-	b.sub = false
+	sub, async := b.sub, b.async
+	b.sub, b.async = false, false
 	p := b.stage(s, nil, false)
-	m := pipeMeta{scope: b.scope, orRight: b.orRight, sub: b.sub}
-	b.sub = sub
+	m := pipeMeta{scope: b.scope, orRight: b.orRight, sub: b.sub, async: b.async || s.Background || s.Coprocess || s.Disown}
+	b.sub, b.async = sub, async
 	if len(p) == 0 {
 		return
 	}
@@ -276,9 +283,25 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 			p = b.stage(c.Stmt, p, piped)
 		}
 	case *syntax.CoprocClause:
+		b.async = true
 		if c.Stmt != nil {
 			p = b.stage(c.Stmt, p, piped)
 		}
+	case *syntax.CaseClause:
+		// Each branch is a list of its own: a cd in one does not reach
+		// another.
+		b.enter(func() {
+			b.nested(c.Word)
+			for _, it := range c.Items {
+				b.enter(func() {
+					for _, pat := range it.Patterns {
+						b.nested(pat)
+					}
+					b.stmts(it.Stmts)
+				})
+			}
+		})
+		p = b.opaque(s, p, piped)
 	default:
 		if f, ok := c.(*syntax.ForClause); ok {
 			b.loop(f)

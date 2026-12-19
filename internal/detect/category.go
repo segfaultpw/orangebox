@@ -109,6 +109,7 @@ func categoryInto(rs *rules, l Layer, s Script, ind *indicators) {
 		return
 	}
 	cs := newCatState(rs, ind, len(l.Text))
+	cs.parents = s.parents
 	loops := s.loops
 	placed := len(s.meta) == len(s.Pipelines)
 	for i, p := range s.Pipelines {

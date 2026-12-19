@@ -371,8 +371,16 @@ func execReads(b string) bool {
 	return b != "" && !listing[b] && !modeFirst[b] && !noFiles[b] && b != "rm" && b != "touch" && b != "mkdir"
 }
 
-// findTargets is what find looks at: its starting points joined with the
-// patterns of -name, -iname and -path, or the starting points alone.
+// maxFindJoins bounds the starting points and the name patterns of one
+// find that are joined into paths; the join is a product.
+const maxFindJoins = 64
+
+// findTargets is what find looks at: its starting points, its -name,
+// -iname and -path patterns on their own, and the patterns joined to the
+// starting points. Most credentials are caught by the pattern alone
+// (id_rsa) or the starting point alone (~/.ssh); the join, for
+// find ~/.aws -name credentials, is made for the first maxFindJoins of
+// each, so its cost stays linear.
 func findTargets(args []string) []string {
 	starts := findStarts(args)
 	if len(starts) == 0 {
@@ -381,23 +389,17 @@ func findTargets(args []string) []string {
 	var names []string
 	for i := 0; i+1 < len(args); i++ {
 		switch args[i] {
-		case "-name", "-iname":
-			names = append(names, args[i+1])
-		case "-path", "-ipath", "-wholename":
+		case "-name", "-iname", "-path", "-ipath", "-wholename":
 			names = append(names, args[i+1])
 		}
 	}
-	if len(names) == 0 {
-		return starts
-	}
-	var out []string
-	for _, s := range starts {
-		for _, n := range names {
+	out := append(append([]string{}, starts...), names...)
+	for _, s := range starts[:min(len(starts), maxFindJoins)] {
+		for _, n := range names[:min(len(names), maxFindJoins)] {
 			if strings.HasPrefix(n, "/") {
-				out = append(out, n)
-			} else {
-				out = append(out, joinDir(s, n))
+				continue
 			}
+			out = append(out, joinDir(s, n))
 		}
 	}
 	return out
@@ -460,22 +462,29 @@ func mountRefs(args []string) []fileRef {
 	if len(mounts) == 0 {
 		return out
 	}
-	// The pairing of arguments with mounts below is a product; a command
-	// line with more mounts than any real one is read for the first few.
+	// The pairing of words with mounts below is a product; a command line
+	// with more mounts than any real one is read for the first few. The
+	// container's command may be a script, as in sh -c 'tar c /k | nc ..',
+	// so words are taken from inside arguments too.
 	mounts = mounts[:min(len(mounts), 16)]
-	dump := false
+	var words []string
 	for _, a := range args {
-		dump = dump || dumpers[baseName(a)]
+		words = append(words, strings.Fields(a)...)
+	}
+	dump := false
+	for _, w := range words {
+		dump = dump || dumpers[baseName(w)]
 	}
 	if !dump {
 		return out
 	}
-	for _, a := range args {
+	for _, w := range words {
 		for _, m := range mounts {
-			if m.dst == "" {
-				continue
-			}
-			if rest, ok := strings.CutPrefix(a, m.dst+"/"); ok {
+			switch rest, ok := strings.CutPrefix(w, m.dst+"/"); {
+			case m.dst == "":
+			case w == m.dst:
+				out = append(out, fileRef{path: m.src, role: roleRead})
+			case ok:
 				out = append(out, fileRef{path: joinDir(m.src, rest), role: roleRead})
 			}
 		}

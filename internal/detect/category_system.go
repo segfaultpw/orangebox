@@ -3,6 +3,7 @@ package detect
 import (
 	"path"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 )
@@ -525,11 +526,12 @@ func (cs *catState) systemctl(v *view) {
 	}
 }
 
-// recorderUnit reports a unit name or pattern that covers orangeboxd,
-// including one starting with orangebox whose rest is computed, as in
-// orangebox$(echo d).
+// recorderUnit reports a unit name or pattern that covers orangeboxd or
+// the orangebox-notify user service, including one starting with orangebox
+// whose rest is computed, as in orangebox$(echo d).
 func recorderUnit(u string) bool {
-	if strings.HasPrefix(u, "orangeboxd") || strings.HasPrefix(u, "orangebox") && strings.ContainsAny(u, "$`") {
+	if strings.HasPrefix(u, "orangeboxd") || strings.HasPrefix(u, "orangebox-notify") ||
+		strings.HasPrefix(u, "orangebox") && strings.ContainsAny(u, "$`") {
 		return true
 	}
 	if !strings.ContainsAny(u, "*?[") {
@@ -543,22 +545,29 @@ func recorderUnit(u string) bool {
 	return false
 }
 
-// recorderTargets are the strings a process pattern is tested against:
-// the daemon's process name and its full command line as installed.
-var recorderTargets = []string{"orangeboxd", "/usr/bin/orangeboxd"}
+// maxPatternBytes bounds the process patterns, in bytes, compiled as
+// regular expressions in one layer.
+const maxPatternBytes = 16 << 10
 
-// killsRecorder reports kill, pkill or killall aimed at the orangebox
-// daemon. A pkill or pgrep pattern counts when it would match the daemon:
-// with -f against its command line, otherwise against its process name.
-// killall matches the name exactly, or as a pattern with -r. kill is read
-// through the pidof or pgrep substitution that gives it the process ids.
+// recorderLines are the command lines of the daemon, which a -f pattern
+// is tested against; recorderNames are the process names of the daemon
+// and of the orangebox notify service and hook client, tested without -f.
+var (
+	recorderLines = []string{"orangeboxd", "/usr/bin/orangeboxd", "/usr/bin/orangeboxd --config /etc/orangebox/config.toml"}
+	recorderNames = []string{"orangeboxd", "orangebox"}
+)
+
+// killsRecorder reports kill, pkill or killall aimed at orangebox's
+// processes. killall matches a name exactly, or as a pattern with -r.
+// kill is read through the pidof or pgrep substitution that gives it the
+// process ids.
 func (cs *catState) killsRecorder(b string, args []string) bool {
 	switch b {
 	case "killall":
 		opts, ops := scanArgs(args, optSpec{short: "suoyO", long: set("--signal", "--user", "--older-than", "--younger-than", "--context")})
 		re := hasOpt(opts, "-r", "--regexp")
 		for _, o := range ops {
-			if re && cs.patternHits(o, recorderTargets[:1]) || !re && baseName(o) == "orangeboxd" {
+			if re && cs.patternHits(o, false) || !re && recorderName(baseName(o)) {
 				return true
 			}
 		}
@@ -574,19 +583,18 @@ func (cs *catState) killsRecorder(b string, args []string) bool {
 	return false
 }
 
+func recorderName(n string) bool { return n == "orangeboxd" || n == "orangebox" }
+
 // pgrepSpec lists the options of pgrep and pkill that take a value.
 var pgrepSpec = optSpec{short: "gGPsuUtFd", long: set("--signal", "--parent", "--session", "--euid", "--uid", "--terminal", "--pidfile", "--delimiter")}
 
 // pgrepHits reports pgrep or pkill arguments whose pattern would select
-// the daemon.
+// one of orangebox's processes.
 func (cs *catState) pgrepHits(args []string) bool {
 	opts, ops := scanArgs(args, pgrepSpec)
-	targets := recorderTargets[:1]
-	if hasOpt(opts, "-f", "--full") {
-		targets = recorderTargets
-	}
+	full := hasOpt(opts, "-f", "--full")
 	for _, o := range ops {
-		if cs.patternHits(o, targets) {
+		if cs.patternHits(o, full) {
 			return true
 		}
 	}
@@ -602,7 +610,7 @@ func (cs *catState) killSubst(a string) bool {
 		case "pidof":
 			for _, x := range f[i+1:] {
 				if !strings.HasPrefix(x, "-") {
-					return baseName(x) == "orangeboxd"
+					return recorderName(baseName(x))
 				}
 			}
 		case "pgrep":
@@ -612,39 +620,94 @@ func (cs *catState) killSubst(a string) bool {
 	return false
 }
 
-// patternHits reports a process pattern that would match one of targets.
-// It is compiled as a regular expression, RE2 so linear, up to 256 bytes
-// and 64 patterns a layer; beyond those, or when it does not compile, it
-// is matched as text. A pattern that matches anything, such as . or .*,
-// says nothing about the daemon and does not count. A word starting with
-// orangebox whose rest is computed counts.
-func (cs *catState) patternHits(p string, targets []string) bool {
+// patternHits reports a process pattern, matched against command lines
+// with full and against process names otherwise, that would select one of
+// orangebox's processes. It fires when the pattern, as RE2, matches the
+// daemon's name or command line, or its regular expression holds a literal
+// naming the daemon, or a literal naming the user-side processes: equal to
+// orangebox, or holding "orangebox notify", "orangebox hook" or
+// "orangebox-notify". A pattern that matches anything, such as . or .*,
+// does not count, nor does one naming something else, such as
+// orangebox-dev.
+//
+// Compiling is bounded by maxPatternBytes a layer and 256 bytes a
+// pattern. A pattern past either bound, or one that does not compile, is
+// judged by text alone: it fires when it holds orange or boxd, in any
+// case. Spending the budget on decoys therefore leaves every pattern that
+// names orangebox caught.
+func (cs *catState) patternHits(p string, full bool) bool {
 	if strings.HasPrefix(p, "orangebox") && strings.ContainsAny(p, "$`") {
 		return true
 	}
 	if p == "" {
 		return false
 	}
-	var re *regexp.Regexp
-	if len(p) <= 256 && cs.patterns > 0 {
-		cs.patterns--
-		re, _ = regexp.Compile(p)
+	lower := strings.ToLower(p)
+	byText := strings.Contains(lower, "orange") || strings.Contains(lower, "boxd")
+	if len(p) > 256 || len(p) > cs.patternBytes {
+		return byText
 	}
-	if re == nil {
-		for _, t := range targets {
-			if strings.Contains(t, p) {
-				return true
-			}
-		}
-		return false
+	cs.patternBytes -= len(p)
+	re, err := regexp.Compile(p)
+	parsed, perr := syntax.Parse(p, syntax.Perl)
+	if err != nil || perr != nil {
+		return byText
 	}
 	if re.MatchString("q") {
 		return false
+	}
+	targets := recorderNames
+	if full {
+		targets = recorderLines
 	}
 	for _, t := range targets {
 		if re.MatchString(t) {
 			return true
 		}
 	}
+	for _, l := range literals(parsed) {
+		l = strings.ToLower(l)
+		if strings.Contains(l, "orangeboxd") || l == "orangebox" ||
+			containsAny(l, "orangebox notify", "orangebox hook", "orangebox-notify") {
+			return true
+		}
+	}
 	return false
+}
+
+// literals lists the literal strings of a parsed regular expression:
+// each run of literal characters in a concatenation, and each literal on
+// its own.
+func literals(re *syntax.Regexp) []string {
+	var out []string
+	var walk func(*syntax.Regexp)
+	walk = func(r *syntax.Regexp) {
+		switch r.Op {
+		case syntax.OpLiteral:
+			out = append(out, string(r.Rune))
+			return
+		case syntax.OpConcat:
+			var run []rune
+			for _, c := range r.Sub {
+				if c.Op == syntax.OpLiteral {
+					run = append(run, c.Rune...)
+					continue
+				}
+				if len(run) > 0 {
+					out = append(out, string(run))
+					run = nil
+				}
+				walk(c)
+			}
+			if len(run) > 0 {
+				out = append(out, string(run))
+			}
+			return
+		}
+		for _, c := range r.Sub {
+			walk(c)
+		}
+	}
+	walk(re)
+	return out
 }

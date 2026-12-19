@@ -267,3 +267,11 @@ pkill -f vite
 pkill -f "orangebox-dev"
 sqlite3 -header test.db 'DROP TABLE x'
 for f in src/*.go; do gofmt -l "$f"; done
+# Ordinary commands from the third review that must stay below high.
+chmod -R 700 ~/.claude-backup
+docker run -v ~/src/app:/app img make
+systemctl --user status orangebox-notify
+pkill -f 'orangebox-dev'
+case "$1" in build) make;; clean) rm -rf build;; esac
+cd ~/src/app && if [ -f Makefile ]; then make; fi
+for d in */; do (cd "$d" && git pull); done

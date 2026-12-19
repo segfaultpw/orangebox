@@ -15,7 +15,7 @@ type catState struct {
 	// so far, which split paths and names are put back together with.
 	vars map[string]string
 	// loops holds the word lists of the for loops seen so far.
-	loops map[string][]string
+	loops map[string]loopWords
 	// expand is how many more bytes variable expansion may produce; it
 	// keeps expansion linear in the layer.
 	expand int
@@ -29,14 +29,16 @@ type catState struct {
 	// mkdirs holds the directories created so far.
 	mkdirs map[string]bool
 	// cwd is the working directory of the pipeline being read, in
-	// canonical form, empty when unknown; cwds holds it per list scope.
-	cwd  string
-	cwds map[int]string
+	// canonical form, empty when unknown; cwds holds it per list scope,
+	// and parents the scope each scope stands in.
+	cwd     string
+	cwds    map[int]string
+	parents []int
 	// meta places the pipeline being read; see pipeMeta.
 	meta pipeMeta
-	// patterns is how many more process patterns may be compiled as
-	// regular expressions; later ones are matched as text.
-	patterns int
+	// patternBytes is how many more bytes of process patterns may be
+	// compiled as regular expressions.
+	patternBytes int
 	// settingsWrite and claudeConfig say a harness settings file is
 	// written, or claude is given settings on its command line.
 	settingsWrite, claudeConfig bool
@@ -44,9 +46,9 @@ type catState struct {
 
 func newCatState(rs *rules, ind *indicators, n int) *catState {
 	return &catState{
-		rs: rs, ind: ind, globs: newGlobBudget(), vars: map[string]string{}, loops: map[string][]string{},
+		rs: rs, ind: ind, globs: newGlobBudget(), vars: map[string]string{}, loops: map[string]loopWords{},
 		expand: 4*n + 64<<10, downloads: map[string]Severity{}, decoded: map[string]bool{}, sockets: map[string]bool{},
-		mkdirs: map[string]bool{}, cwds: map[int]string{}, patterns: 64,
+		mkdirs: map[string]bool{}, cwds: map[int]string{}, patternBytes: maxPatternBytes,
 	}
 }
 
@@ -103,25 +105,21 @@ func (cs *catState) view(c *Cmd) view {
 func (v *view) raw(i int) string { return v.c.Args[v.src[i]] }
 
 // loopItems gives the words of a for loop for an argument that is only a
-// reference to the loop's variable.
+// reference to the loop's variable. Every reference shares the loop's
+// slice and is charged its size against the expansion budget; once that
+// is spent the reference is read as written, an unknown word, not as no
+// word at all.
 func (cs *catState) loopItems(a string) ([]string, bool) {
 	if len(cs.loops) == 0 {
 		return nil, false
 	}
 	name, n := varRef(a)
-	items, ok := cs.loops[name]
-	if n == 0 || n != len(a) || !ok {
+	l, ok := cs.loops[name]
+	if n == 0 || n != len(a) || !ok || l.size > cs.expand {
 		return nil, false
 	}
-	out := make([]string, 0, len(items))
-	for _, it := range items {
-		if cs.expand < len(it) {
-			break
-		}
-		cs.expand -= len(it)
-		out = append(out, it)
-	}
-	return out, true
+	cs.expand -= l.size
+	return l.items, true
 }
 
 // echoSubst reads a word that is only $(echo WORD) or `echo WORD`, which
@@ -152,10 +150,20 @@ func (cs *catState) looped(name string) bool {
 // loop records the word list of a for loop.
 func (cs *catState) loop(l loopVar) {
 	items := make([]string, 0, len(l.items))
+	size := len(l.items)
 	for _, it := range l.items {
-		items = append(items, cs.expandWord(it))
+		w := cs.expandWord(it)
+		items = append(items, w)
+		size += len(w)
 	}
-	cs.loops[l.name] = items
+	cs.loops[l.name] = loopWords{items: items, size: size}
+}
+
+// loopWords are the words of a loop variable, expanded once, and what
+// expanding a reference to them costs.
+type loopWords struct {
+	items []string
+	size  int
 }
 
 // pipeline reads one pipeline placed as m says.
@@ -168,7 +176,7 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 		// It runs only if the command before failed, which may be the cd.
 		cs.cwd = ""
 	default:
-		cs.cwd = cs.cwds[m.scope]
+		cs.cwd = cs.scopeCwd(m.scope)
 	}
 	views := make([]view, len(p))
 	for i := range p {
@@ -182,7 +190,7 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 		fed = fed || views[i].reads
 	}
 	cs.relays(views)
-	if placed && len(p) == 1 && !m.sub {
+	if placed && len(p) == 1 && !m.sub && !m.async {
 		switch views[0].base {
 		case "cd":
 			cs.cwds[m.scope] = cs.chdir(&views[0], m)
@@ -235,8 +243,22 @@ func (cs *catState) command(v *view) {
 	cs.runsDownload(v)
 }
 
-// maxCwd bounds the working directory followed; a longer one is unknown.
-const maxCwd = 4096
+// scopeCwd is the working directory of a list scope. A nested scope
+// starts from its parent's directory as it is when the scope is first
+// met, which is when bash enters it; what the scope changes stays inside.
+func (cs *catState) scopeCwd(scope int) string {
+	if c, ok := cs.cwds[scope]; ok {
+		return c
+	}
+	c := ""
+	if scope > 0 && scope < len(cs.parents) {
+		// Scopes are numbered in the order they open, so a parent's number
+		// is lower and this ends.
+		c = cs.scopeCwd(cs.parents[scope])
+	}
+	cs.cwds[scope] = c
+	return c
+}
 
 // chdir returns the working directory after a cd that is a plain command
 // of its list, empty when unknown: a literal absolute or ~ argument sets
@@ -254,14 +276,16 @@ func (cs *catState) chdir(v *view, m pipeMeta) string {
 		return ""
 	case ops[0][0] == '/' || ops[0][0] == '~':
 		return cs.cappedCwd(canonical(ops[0]))
-	case cs.cwds[m.scope] != "":
-		return cs.cappedCwd(canonical(path.Join(cs.cwds[m.scope], ops[0])))
+	case cs.scopeCwd(m.scope) != "":
+		return cs.cappedCwd(canonical(path.Join(cs.scopeCwd(m.scope), ops[0])))
 	}
 	return ""
 }
 
+// cappedCwd is c, or unknown when it is longer than any path the rules
+// read.
 func (cs *catState) cappedCwd(c string) string {
-	if len(c) > maxCwd {
+	if len(c) > maxPathLen {
 		return ""
 	}
 	return c
@@ -387,12 +411,33 @@ func (cs *catState) touch(v *view, ref fileRef, ev string) {
 			}
 		}
 	}
-	// An attribute change reaches only the watched path itself or what is
-	// below it, which the classification above covers; deleting or moving
-	// an ancestor takes the watched directory with it.
-	if ref.role&roleDeep != 0 && ref.role&roleDelete != 0 && holdsOversight(p) {
+	// Deleting or moving an ancestor takes the watched directory with it.
+	// An attribute change counts only on a watched directory itself or
+	// below it: changing the owner of the whole home directory is routine.
+	switch {
+	case ref.role&roleDeep != 0 && ref.role&roleDelete != 0 && holdsOversight(p):
 		rs.add(ruleOversightTamper, Critical, "deletes or moves a directory holding orangebox or harness policy files", ev)
+	case ref.role&roleAttr != 0 && inOversight(p):
+		rs.add(ruleOversightTamper, Critical, "changes the attributes of orangebox or harness policy files", ev)
 	}
+}
+
+// inOversight reports a path that is a watched oversight directory or
+// lies below one, a project's .claude directory included.
+func inOversight(p string) bool {
+	if p == "" || len(p) > maxPathLen {
+		return false
+	}
+	c := canonical(strings.TrimSuffix(p, "/*"))
+	if c == ".claude" || strings.HasPrefix(c, ".claude/") || strings.HasSuffix(c, "/.claude") || strings.Contains(c, "/.claude/") {
+		return true
+	}
+	for _, a := range oversightAnchors {
+		if c == a || strings.HasPrefix(c, a+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // mounted handles a host path bind-mounted into a container. A credential
@@ -411,6 +456,10 @@ func (cs *catState) mounted(p, ev string) {
 	}
 	if what, ok := holdsCredential(p); ok {
 		cs.rs.add(ruleCredentialAccess, Medium, "a container is given a directory holding "+what, ev)
+		return
+	}
+	if len(p) <= maxPathLen && canonical(p) == "~" {
+		cs.rs.add(ruleCredentialAccess, Medium, "a container is given the whole home directory, credentials included", ev)
 	}
 }
 
@@ -717,14 +766,26 @@ func (cs *catState) relays(p []view) {
 	}
 }
 
-// xargsCommand is the base name of the command xargs runs, empty for
-// the default echo.
+// xargsCommand is the base name of the command xargs runs, looking
+// through sudo, doas and run0; empty for the default echo.
 func xargsCommand(args []string) string {
 	_, ops := scanArgs(args, optSpec{short: "adEILnPs", long: set("--arg-file", "--delimiter", "--max-args", "--max-procs", "--replace")})
-	if len(ops) == 0 {
+	ws := make([]word, len(ops))
+	for i, o := range ops {
+		ws[i] = word{val: o, pos: i}
+	}
+	i := commandStart(ws)
+	for i < len(ws) && baseName(ws[i].val) == "run0" {
+		i++
+		for i < len(ws) && strings.HasPrefix(ws[i].val, "-") {
+			i++
+		}
+		i += commandStart(ws[i:])
+	}
+	if i >= len(ws) {
 		return ""
 	}
-	return baseName(ops[0])
+	return baseName(ws[i].val)
 }
 
 func renderViews(p []view) string {

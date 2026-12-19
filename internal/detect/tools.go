@@ -42,24 +42,33 @@ func tool(ev event.Event) []Finding { return toolWith(ev, builtinIndicators) }
 // kept, with one analysis-error finding.
 func toolWith(ev event.Event, ind *indicators) (out []Finding) {
 	rs := &rules{category: true}
+	var shell []Finding
 	defer func() {
 		if p := recover(); p != nil {
-			out = append(rs.out, analysisError("tool rules", p, Layer{}))
+			out = append(mergeFindings(rs.out, shell), analysisError("tool rules", p, Layer{}))
 		}
 	}()
-	return toolInto(rs, ev, ind, false)
+	return toolInto(rs, ev, ind, false, &shell)
 }
 
 // toolRaw is tool without the recovers, for the fuzz targets.
 func toolRaw(ev event.Event) []Finding {
-	return toolInto(&rules{category: true}, ev, builtinIndicators, true)
+	var shell []Finding
+	return toolInto(&rules{category: true}, ev, builtinIndicators, true, &shell)
 }
+
+// layerHook is nil except in tests, which set it to inject a panic while
+// a layer of a tool's command is read.
+var layerHook func(Layer)
 
 // maxCommandString is the longest one-line string of a tool whose shell
 // shapes count at full severity.
 const maxCommandString = 512
 
-func toolInto(rs *rules, ev event.Event, ind *indicators, raw bool) []Finding {
+// toolInto applies the tool rules into rs, and adds the findings of the
+// tool's shell command to shell layer by layer, so that a recover keeps
+// those of the layers read before a panic.
+func toolInto(rs *rules, ev event.Event, ind *indicators, raw bool, shell *[]Finding) []Finding {
 	if ind == nil {
 		ind = builtinIndicators
 	}
@@ -135,35 +144,36 @@ func toolInto(rs *rules, ev event.Event, ind *indicators, raw bool) []Finding {
 	for _, s := range ev.Strings {
 		rs.hookSwitch(s, settings)
 	}
-	out := rs.out
 	if ev.Command != "" && (ev.ToolKind == event.KindMCP || ev.ToolKind == event.KindOther) {
-		out = mergeFindings(out, shellFindings(ev.Command, ind, raw))
+		shellFindings(ev.Command, ind, raw, shell)
 	}
-	return out
+	return mergeFindings(rs.out, *shell)
 }
 
 // shellFindings runs the full shell analysis on cmd, as the engine does
-// for a Bash command. raw leaves out the recovers.
-func shellFindings(cmd string, ind *indicators, raw bool) []Finding {
+// for a Bash command, adding each layer's findings to out as it goes. raw
+// leaves out the recovers.
+func shellFindings(cmd string, ind *indicators, raw bool, out *[]Finding) {
 	var layers []Layer
 	if raw {
 		layers, _ = unwrap(cmd, newRun(DefaultLimits()))
 	} else {
 		layers, _ = Unwrap(cmd, DefaultLimits())
 	}
-	var out []Finding
 	for _, l := range layers {
+		if layerHook != nil {
+			layerHook(l)
+		}
 		s := ParseShell(l.Text)
-		out = append(out, structural(l, s)...)
+		*out = append(*out, structural(l, s)...)
 		if raw {
 			rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
 			categoryInto(rs, l, s, ind)
-			out = append(out, rs.out...)
+			*out = append(*out, rs.out...)
 		} else {
-			out = append(out, categoryWith(l, s, ind)...)
+			*out = append(*out, categoryWith(l, s, ind)...)
 		}
 	}
-	return out
 }
 
 // mergeFindings adds more to fs, keeping one finding per rule and layer,
