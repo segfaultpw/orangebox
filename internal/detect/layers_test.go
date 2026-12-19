@@ -23,7 +23,17 @@ var testLimits = Limits{MaxDepth: 5, MaxBytes: 4 << 20, Budget: 10 * time.Second
 
 func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 
-func orig(cmd string) Layer { return Layer{Depth: 0, Via: ViaOriginal, Text: cmd} }
+func orig(cmd string) Layer { return origLayer(cmd) }
+
+// textOnly keeps the depth, via and text of each layer, which most tests
+// compare; TestLayerProvenance checks the rest.
+func textOnly(ls []Layer) []Layer {
+	out := make([]Layer, len(ls))
+	for i, l := range ls {
+		out[i] = Layer{Depth: l.Depth, Via: l.Via, Text: l.Text}
+	}
+	return out
+}
 
 type unwrapCase struct {
 	name string
@@ -45,7 +55,7 @@ func runCases(t *testing.T, cases []unwrapCase) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, exhausted := Unwrap(tc.cmd, testLimits)
 			want := append([]Layer{orig(tc.cmd)}, tc.want...)
-			if !reflect.DeepEqual(got, want) {
+			if !reflect.DeepEqual(textOnly(got), textOnly(want)) {
 				t.Fatalf("Unwrap(%q)\n got %s\nwant %s", tc.cmd, show(got), show(want))
 			}
 			if exhausted {
@@ -80,6 +90,12 @@ func checkInvariants(t *testing.T, cmd string, layers []Layer, lim Limits) {
 		if seen[l.Text] {
 			t.Fatalf("layer %d repeats an earlier text: %q", i+1, l.Text)
 		}
+		if l.Parent < 0 || l.Parent > i || layers[l.Parent].Depth >= l.Depth {
+			t.Fatalf("layer %d at depth %d has parent %d", i+1, l.Depth, l.Parent)
+		}
+		if !knownLang[l.Lang] {
+			t.Fatalf("layer %d lang %q", i+1, l.Lang)
+		}
 		seen[l.Text] = true
 		total += len(l.Text)
 	}
@@ -87,6 +103,8 @@ func checkInvariants(t *testing.T, cmd string, layers []Layer, lim Limits) {
 		t.Fatalf("%d decoded bytes, limit %d", total, lim.MaxBytes)
 	}
 }
+
+var knownLang = map[string]bool{LangShell: true, LangPython: true, LangPerl: true, LangNode: true}
 
 var knownVia = map[string]bool{
 	ViaShC: true, ViaEval: true, ViaBase64: true, ViaHex: true, ViaPrintf: true, ViaANSIC: true,
@@ -533,7 +551,7 @@ func TestDepthLimit(t *testing.T) {
 		for d := 1; d <= 5; d++ {
 			want = append(want, layer(d, ViaBase64, n[levels-d]))
 		}
-		if !reflect.DeepEqual(got, want) {
+		if !reflect.DeepEqual(textOnly(got), textOnly(want)) {
 			t.Fatalf("%d levels: got %d layers with depths %v, want 6 down to depth 5", levels, len(got), depths(got))
 		}
 		if !exhausted {
@@ -548,7 +566,7 @@ func TestDepthLimit(t *testing.T) {
 		for d := 1; d <= 5; d++ {
 			want = append(want, layer(d, ViaHeredoc, n[100-d]+"\n"))
 		}
-		if !reflect.DeepEqual(got, want) || !exhausted {
+		if !reflect.DeepEqual(textOnly(got), textOnly(want)) || !exhausted {
 			t.Fatalf("got %d layers with depths %v, exhausted %v; want 6 down to depth 5 and exhausted", len(got), depths(got), exhausted)
 		}
 	})
@@ -665,7 +683,7 @@ func TestScansAreLinear(t *testing.T) {
 			got, exhausted := Unwrap(cmd, lim)
 			took := time.Since(start)
 			t.Logf("%d bytes, %d layers, exhausted %v, took %v", len(cmd), len(got), exhausted, took)
-			if !slices.Contains(got, layer(2, ViaRev, payload)) && !slices.Contains(got, layer(1, ViaRev, payload)) {
+			if bare := textOnly(got); !slices.Contains(bare, layer(2, ViaRev, payload)) && !slices.Contains(bare, layer(1, ViaRev, payload)) {
 				t.Fatalf("payload not found after a %d byte prefix; exhausted %v, took %v", len(prefix), exhausted, took)
 			}
 			// A quadratic scan takes the whole 50 ms budget on these inputs;
@@ -771,6 +789,55 @@ func TestLayerOrderAndDedup(t *testing.T) {
 		": " + b64(reverse(payload)) + "; echo " + b64(reverse(payload)) + " | base64 -d | rev | sh",
 		[]Layer{layer(1, ViaBase64, reverse(payload)), layer(2, ViaRev, payload)},
 	}})
+}
+
+func TestLayerProvenance(t *testing.T) {
+	type L = Layer
+	sh, py, pl, nd := LangShell, LangPython, LangPerl, LangNode
+	revB64 := b64(reverse("print(1)"))
+	for _, tc := range []struct {
+		cmd  string
+		want []Layer
+	}{
+		{`useradd -s /bin/bash -c "Full Name" bob`, []L{{1, ViaShC, "Full Name", 0, true, sh}}},
+		{"grep -rn perl -e foo .", []L{{1, ViaPerl, "foo", 0, true, pl}}},
+		{"sudo -u root sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
+		{"env FOO=1 timeout 5 bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
+		{`find . -name sh -exec sh -c 'id' \;`, []L{{1, ViaShC, "sh", 0, true, sh}, {1, ViaShC, "id", 0, false, sh}}},
+		{"find . -okdir sudo bash -c 'id' ';'", []L{{1, ViaShC, "id", 0, false, sh}}},
+		{"echo x | xargs -I{} -n 1 bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
+		{"watch -n 1 sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
+		{"docker exec -it c sh -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
+		{"useradd -s /bin/bash -c 'id' bob; bash -c 'id'", []L{{1, ViaShC, "id", 0, false, sh}}},
+		{`useradd -s /bin/bash -c "bash -c 'id'" bob`, []L{
+			{1, ViaShC, "bash -c 'id'", 0, true, sh}, {2, ViaShC, "id", 1, true, sh},
+		}},
+		{`bash -c "useradd -s /bin/sh -c 'id' bob"`, []L{
+			{1, ViaShC, "useradd -s /bin/sh -c 'id' bob", 0, false, sh}, {2, ViaShC, "id", 1, true, sh},
+		}},
+		{"python3 -c 'print(1)'", []L{{1, ViaPython, "print(1)", 0, false, py}}},
+		{"node -e 1", []L{{1, ViaNode, "1", 0, false, nd}}},
+		{"python3 - <<EOF\nimport os\nEOF", []L{{1, ViaHeredoc, "import os\n", 0, false, py}}},
+		{"echo 'print(1)' | python3", []L{{1, ViaPipe, "print(1)", 0, false, py}}},
+		{"echo " + b64("print(1)") + " | base64 -d | python3", []L{{1, ViaBase64, "print(1)", 0, false, py}}},
+		{"echo " + revB64 + " | base64 -d | rev | perl", []L{
+			{1, ViaBase64, reverse("print(1)"), 0, false, pl}, {2, ViaRev, "print(1)", 1, false, pl},
+		}},
+		{": " + revB64 + "; echo " + revB64 + " | base64 -d | rev | sh", []L{
+			{1, ViaBase64, reverse("print(1)"), 0, false, sh}, {2, ViaRev, "print(1)", 1, false, sh},
+		}},
+		{`python3 -c "exec(unquote('%69%6d%70ort os'))" x`, []L{
+			{1, ViaPython, "exec(unquote('%69%6d%70ort os'))", 0, false, py},
+			{1, ViaURL, `python3 -c "exec(unquote('import os'))" x`, 0, false, sh},
+			{2, ViaURL, "exec(unquote('import os'))", 1, false, py},
+		}},
+	} {
+		got, _ := Unwrap(tc.cmd, testLimits)
+		want := append([]Layer{orig(tc.cmd)}, tc.want...)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("Unwrap(%q)\n got %+v\nwant %+v", tc.cmd, got, want)
+		}
+	}
 }
 
 func TestUnwrapIsDeterministic(t *testing.T) {
@@ -924,7 +991,7 @@ func TestScansSurviveDeadlineAtEveryStep(t *testing.T) {
 			sc := tokenize("sudo -u sh sh -o x -c id; su a -c id; python3 -W x -c 1; perl -e 1 -e 2; node -r x -e 1", newRun(testLimits))
 			for _, p := range sc.pipelines {
 				for _, c := range p {
-					r.scriptArgs(c.words, nil)
+					r.scriptArgs(c.words, commandNames(c.words), nil)
 				}
 			}
 		},

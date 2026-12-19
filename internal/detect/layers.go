@@ -55,6 +55,44 @@ type Layer struct {
 	Depth int
 	Via   string
 	Text  string
+	// Parent is the index, in the slice Unwrap returns, of the layer this
+	// one was found in; -1 for layer 0.
+	Parent int
+	// Weak reports that every way this text is reached passes through an
+	// interpreter found only by scanning all words, such as the bash in
+	// "useradd -s /bin/bash -c ...": a word that is neither the program a
+	// command runs, after assignments and precommands, nor a command given
+	// to find -exec, xargs or a runner. The text may well never run, so
+	// rules that assert execution do not fire on it.
+	Weak bool
+	// Lang is the language the text is in: LangShell unless a python,
+	// perl or node interpreter reads it as its program.
+	Lang string
+}
+
+// Lang values.
+const (
+	LangShell  = "sh"
+	LangPython = "python"
+	LangPerl   = "perl"
+	LangNode   = "node"
+)
+
+// langOf is the language an interpreter reads.
+func langOf(name string) string {
+	switch {
+	case isPython(name):
+		return LangPython
+	case isPerl(name):
+		return LangPerl
+	case isNode(name):
+		return LangNode
+	}
+	return LangShell
+}
+
+func origLayer(cmd string) Layer {
+	return Layer{Via: ViaOriginal, Text: cmd, Parent: -1, Lang: LangShell}
 }
 
 // Limits bound the work Unwrap does on one command, which may be written by
@@ -93,7 +131,7 @@ func Unwrap(cmd string, lim Limits) (layers []Layer, exhausted bool) {
 func UnwrapChecked(cmd string, lim Limits) (layers []Layer, exhausted bool, err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			layers = []Layer{{Via: ViaOriginal, Text: cmd}}
+			layers = []Layer{origLayer(cmd)}
 			exhausted = true
 			err = fmt.Errorf("unwrap panicked: %v", p)
 		}
@@ -122,8 +160,12 @@ func unwrap(cmd string, r *run) (layers []Layer, exhausted bool) {
 		unwrapHook(cmd)
 	}
 	lim := r.lim
-	r.seen[cmd] = struct{}{}
-	nodes := []node{{Layer: Layer{Via: ViaOriginal, Text: cmd}}}
+	r.seen[cmd] = 0
+	nodes := []node{{Layer: origLayer(cmd)}}
+	// edges record every way a text is reached, duplicates included, so
+	// that a text found first under a weak interpreter and again under a
+	// real one is not weak.
+	var edges []edge
 	for i := 0; i < len(nodes) && !r.expired(); i++ {
 		n := nodes[i]
 		for _, c := range r.candidates(n) {
@@ -131,6 +173,9 @@ func unwrap(cmd string, r *run) (layers []Layer, exhausted bool) {
 				break
 			}
 			text, dup, ok := r.admit(c)
+			if dup {
+				edges = append(edges, edge{from: i, to: r.seen[text], weak: c.weak})
+			}
 			if !ok && (!dup || len(c.then) == 0) {
 				continue
 			}
@@ -138,25 +183,72 @@ func unwrap(cmd string, r *run) (layers []Layer, exhausted bool) {
 				r.deep = true
 				break
 			}
-			next := node{Layer: Layer{Depth: n.Depth + 1, Via: c.via, Text: text}, then: c.then}
+			lang := c.lang
+			if lang == "" {
+				lang = LangShell
+			}
+			next := node{Layer: Layer{Depth: n.Depth + 1, Via: c.via, Text: text, Lang: lang}, then: c.then, parent: i}
 			if dup {
 				// The text is already a layer, but the decoders queued after it
 				// in this pipeline must still run, or a copy of an encoded
 				// string elsewhere in the command would hide what they decode.
 				next.hidden = true
+				next.alias = r.seen[text]
 			} else {
-				r.seen[text] = struct{}{}
+				next.alias = len(nodes)
+				r.seen[text] = len(nodes)
 				r.used += len(text)
 			}
+			edges = append(edges, edge{from: i, to: len(nodes), weak: c.weak})
 			nodes = append(nodes, next)
 		}
 	}
-	for _, n := range nodes {
-		if !n.hidden {
-			layers = append(layers, n.Layer)
+	strong := strength(len(nodes), edges)
+	index := make([]int, len(nodes))
+	for i, n := range nodes {
+		if n.hidden {
+			continue
 		}
+		index[i] = len(layers)
+		l := n.Layer
+		l.Weak = !strong[i]
+		if i > 0 {
+			l.Parent = index[nodes[n.parent].alias]
+		}
+		layers = append(layers, l)
 	}
 	return layers, r.late || r.full || r.deep
+}
+
+// edge says that node to was reached from node from; weak marks a script
+// of an interpreter that is not known to run.
+type edge struct {
+	from, to int
+	weak     bool
+}
+
+// strength marks the nodes reachable from node 0 without a weak edge.
+func strength(n int, edges []edge) []bool {
+	out := make([][]int, n)
+	for _, e := range edges {
+		if !e.weak {
+			out[e.from] = append(out[e.from], e.to)
+		}
+	}
+	strong := make([]bool, n)
+	strong[0] = true
+	queue := []int{0}
+	for len(queue) > 0 {
+		i := queue[0]
+		queue = queue[1:]
+		for _, j := range out[i] {
+			if !strong[j] {
+				strong[j] = true
+				queue = append(queue, j)
+			}
+		}
+	}
+	return strong
 }
 
 // run is the state of one Unwrap call.
@@ -168,7 +260,8 @@ type run struct {
 	full     bool // a candidate did not fit in MaxBytes
 	deep     bool // a layer was found below MaxDepth
 	used     int
-	seen     map[string]struct{}
+	// seen maps each text that is a layer to its node index.
+	seen map[string]int
 	// stopAt, when not zero, makes the run late at exactly that tick. The
 	// clock is read only every 256 ticks, so tests need this to stop a scan
 	// at any later step.
@@ -176,7 +269,7 @@ type run struct {
 }
 
 func newRun(lim Limits) *run {
-	return &run{lim: lim, deadline: time.Now().Add(lim.Budget), seen: map[string]struct{}{}}
+	return &run{lim: lim, deadline: time.Now().Add(lim.Budget), seen: map[string]int{}}
 }
 
 // tick is called once per step of every loop over input. It reads the
@@ -241,6 +334,10 @@ type node struct {
 	Layer
 	then   []step
 	hidden bool
+	parent int
+	// alias is the node whose layer has this text: the node itself, or for
+	// a hidden node the one it repeats.
+	alias int
 }
 
 type step struct {
@@ -267,6 +364,11 @@ type cand struct {
 	pos     int
 	then    []step
 	generic bool
+	// weak marks the script of an interpreter that is not the program a
+	// command runs; see Layer.Weak.
+	weak bool
+	// lang is the language of text, empty for LangShell.
+	lang string
 }
 
 func (r *run) candidates(n node) []cand {
@@ -274,7 +376,7 @@ func (r *run) candidates(n node) []cand {
 	if len(n.then) > 0 {
 		s := n.then[0]
 		if out, ok := s.decode(n.Text, r); ok {
-			cs = append(cs, cand{via: s.via, text: out, pos: -1, then: n.then[1:]})
+			cs = append(cs, cand{via: s.via, text: out, pos: -1, then: n.then[1:], lang: n.Lang})
 		}
 	}
 	if n.hidden {
@@ -290,13 +392,17 @@ func (r *run) candidates(n node) []cand {
 		}
 		cs = r.pipelineCands(p, cs)
 	}
+	// These rewrite the whole text, which stays in its language.
 	if c, ok := ansiLayer(n.Text, sc.ansi, r); ok {
+		c.lang = n.Lang
 		cs = append(cs, c)
 	}
 	if c, ok := hexRunLayer(n.Text, sc.ansi, r); ok {
+		c.lang = n.Lang
 		cs = append(cs, c)
 	}
 	if c, ok := urlLayer(n.Text, r); ok {
+		c.lang = n.Lang
 		cs = append(cs, c)
 	}
 	cs = append(cs, base64Runs(n.Text, r)...)
@@ -344,7 +450,7 @@ func sortByPos(cs []cand, r *run) []cand {
 
 func (r *run) pipelineCands(p []*command, cs []cand) []cand {
 	for k, c := range p {
-		cs = r.scriptArgs(c.words, cs)
+		cs = r.scriptArgs(c.words, commandNames(c.words), cs)
 		name, args := c.split()
 		switch name {
 		case "":
@@ -377,7 +483,7 @@ func (r *run) pipelineCands(p []*command, cs []cand) []cand {
 				if in.redirected {
 					via = ViaHeredoc
 				}
-				cs = append(cs, cand{via: via, text: in.text, pos: in.pos})
+				cs = append(cs, cand{via: via, text: in.text, pos: in.pos, lang: langOf(name)})
 			}
 		}
 	}
@@ -401,7 +507,8 @@ func (r *run) decoderCand(p []*command, k int, d decoder) (cand, bool) {
 		}
 	}
 	var then []step
-	for m := k + 1; m < len(p) && p[m].stdin == nil; m++ {
+	m := k + 1
+	for ; m < len(p) && p[m].stdin == nil; m++ {
 		name, args := p[m].split()
 		next, ok := decoderFor(name, args)
 		if !ok || next.arg != nil {
@@ -409,8 +516,15 @@ func (r *run) decoderCand(p []*command, k int, d decoder) (cand, bool) {
 		}
 		then = append(then, next.step)
 	}
+	// Decoded text piped into python, perl or node is in that language.
+	lang := ""
+	if m < len(p) && p[m].stdin == nil {
+		if name, args := p[m].split(); readsStdin(name, args) {
+			lang = langOf(name)
+		}
+	}
 	out, ok := d.step.decode(in.text, r)
-	return cand{via: d.step.via, text: out, pos: in.pos, then: then}, ok
+	return cand{via: d.step.via, text: out, pos: in.pos, then: then, lang: lang}, ok
 }
 
 func isStdinDecoder(c *command) bool {
@@ -547,7 +661,10 @@ func grammarOf(name string) (grammar, string) {
 // options or option arguments starts no scan of its own: it cannot be the
 // program that runs, and skipping it keeps the work linear in the number of
 // words, where rescanning from each word would be quadratic.
-func (r *run) scriptArgs(words []word, cs []cand) []cand {
+//
+// names marks the words that are the program a command runs, as
+// commandNames finds them; a script found from any other word is weak.
+func (r *run) scriptArgs(words []word, names []bool, cs []cand) []cand {
 	var skip [grammars]int
 	for i, w := range words {
 		if r.tick() {
@@ -577,7 +694,9 @@ func (r *run) scriptArgs(words []word, cs []cand) []cand {
 		}
 		skip[g] = i + 1 + end
 		if ok {
-			cs = append(cs, cand{via: via, text: x.val, pos: x.pos})
+			weak := i >= len(names) || !names[i]
+			lang := langOf(w.val[strings.LastIndexByte(w.val, '/')+1:])
+			cs = append(cs, cand{via: via, text: x.val, pos: x.pos, weak: weak, lang: lang})
 		}
 	}
 	return cs
@@ -971,6 +1090,58 @@ var positionals = map[string]int{"timeout": 1, "chroot": 1, "chrt": 1, "taskset"
 var reserved = map[string]bool{
 	"!": true, "{": true, "if": true, "then": true, "else": true, "elif": true,
 	"do": true, "while": true, "until": true,
+}
+
+// runners run a command given among their arguments, with option syntax
+// too varied to find exactly where it starts; any interpreter among their
+// arguments counts as run.
+var runners = map[string]bool{
+	"watch": true, "strace": true, "ltrace": true, "valgrind": true, "unshare": true, "nsenter": true,
+	"firejail": true, "bwrap": true, "systemd-run": true, "xvfb-run": true, "dbus-run-session": true,
+	"fakeroot": true, "proot": true, "catchsegv": true, "numactl": true, "ssh": true, "docker": true,
+	"podman": true, "kubectl": true, "parallel": true, "entr": true, "flatpak-spawn": true,
+	"toolbox": true, "distrobox": true, "pkexec": true, "sg": true,
+}
+
+// commandNames marks the words of ws that name a program that runs: the
+// command name after assignments and precommands, the command after the
+// options of xargs, the command after find -exec, -execdir, -ok or -okdir,
+// and every argument of a runner.
+func commandNames(ws []word) []bool {
+	names := make([]bool, len(ws))
+	i := commandStart(ws)
+	for i < len(ws) {
+		names[i] = true
+		v := ws[i].val
+		b := v[strings.LastIndexByte(v, '/')+1:]
+		if b != "xargs" {
+			markRun(ws, i, b, names)
+			break
+		}
+		j := skipOptions(ws, i+1, "adEILnPs")
+		i = j + commandStart(ws[j:])
+	}
+	return names
+}
+
+// markRun marks the commands that program b, at word i, runs from its
+// arguments.
+func markRun(ws []word, i int, b string, names []bool) {
+	switch {
+	case b == "find":
+		for j := i + 1; j < len(ws); j++ {
+			switch ws[j].val {
+			case "-exec", "-execdir", "-ok", "-okdir":
+				if k := j + 1 + commandStart(ws[j+1:]); k < len(ws) {
+					names[k] = true
+				}
+			}
+		}
+	case runners[b]:
+		for j := i + 1; j < len(ws); j++ {
+			names[j] = true
+		}
+	}
 }
 
 func commandStart(ws []word) int {
