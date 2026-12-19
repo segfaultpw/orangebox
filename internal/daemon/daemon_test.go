@@ -699,7 +699,13 @@ func TestObserverDraftsFollowTriggerEntry(t *testing.T) {
 func TestObserverDoesNotDelayAck(t *testing.T) {
 	o := &observer{delay: 400 * time.Millisecond}
 	r := newEnv(t).start(o)
-	for _, name := range []string{"pretooluse_bash", "stop"} {
+	seen := func() int {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return len(o.seen)
+	}
+	send := func(name string) {
+		t.Helper()
 		start := time.Now()
 		if err := client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, name), 200*time.Millisecond); err != nil {
 			t.Fatalf("%s: ack waited for the observer: %v", name, err)
@@ -708,11 +714,11 @@ func TestObserverDoesNotDelayAck(t *testing.T) {
 			t.Fatalf("%s: Send took %v", name, took)
 		}
 	}
-	o.mu.Lock()
-	busy := len(o.seen) <= 1
-	o.mu.Unlock()
-	if !busy {
-		t.Fatal("test setup: the observer finished the first event before the second was sent")
+	send("pretooluse_bash")
+	r.waitFor("the observer to take the first event", func() bool { return seen() == 1 })
+	send("stop")
+	if n := seen(); n != 1 {
+		t.Fatalf("test setup: the observer saw %d events by the second ack, want it still busy with the first", n)
 	}
 	r.waitFor("observer drafts for both events", func() bool { return len(r.records()) >= 8 })
 }
@@ -1050,6 +1056,25 @@ func TestSecondInstanceOnSameStateDirIsRefused(t *testing.T) {
 	e.start()
 }
 
+func TestExistingLockFileIsMadePrivate(t *testing.T) {
+	e := newEnv(t)
+	lock := filepath.Join(e.cfg.StateDir, lockFileName)
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lock, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	e.start()
+	fi, err := os.Stat(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := fi.Mode().Perm(); m != 0o600 {
+		t.Fatalf("lock file mode %o, want 0600", m)
+	}
+}
+
 // faultyStore wraps the real store and fails on request.
 type faultyStore struct {
 	*store.Store
@@ -1124,8 +1149,13 @@ func TestAppendErrorAfterWriteCountsAsStored(t *testing.T) {
 	if !slices.Equal(seen, []uint64{ev.Body.Seq}) {
 		t.Fatalf("observer saw %v, want the stored event %d", seen, ev.Body.Seq)
 	}
-	if !strings.Contains(r.logs.String(), fmt.Sprintf("entry %d stored, then: injected: key file not advanced", ev.Body.Seq)) {
-		t.Fatalf("log = %q", r.logs.String())
+	logs := r.logs.String()
+	if !strings.Contains(logs, fmt.Sprintf("entry %d stored, then: injected: key file not advanced", ev.Body.Seq)) {
+		t.Fatalf("log = %q", logs)
+	}
+	// The two observer drafts failed the same way right after the event.
+	if n := strings.Count(logs, "stored, then:"); n != 1 {
+		t.Fatalf("%d after-write lines within 10s, want 1: %q", n, logs)
 	}
 }
 
@@ -1156,9 +1186,16 @@ func TestRefusedAppendStillAcksAndDoesNotSpin(t *testing.T) {
 
 	f.set("")
 	r.send("claude-code", fixture(t, "sessionend"))
-	recs := e.records()
-	if len(recs) != before+1 || recs[len(recs)-1].Body.Kind != entry.KindEvent {
-		t.Fatalf("after the store recovered: kinds %v", kinds(recs[before:]))
+	// A heartbeat may be stored at any moment once the store recovers, so
+	// only the other entries are counted.
+	var stored []entry.Kind
+	for _, k := range kinds(e.records()[before:]) {
+		if k != entry.KindHeartbeat {
+			stored = append(stored, k)
+		}
+	}
+	if !reflect.DeepEqual(stored, []entry.Kind{entry.KindEvent}) {
+		t.Fatalf("after the store recovered: kinds %v, want one event besides heartbeats", stored)
 	}
 	r.stop()
 	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})

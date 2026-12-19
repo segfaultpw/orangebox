@@ -192,6 +192,12 @@ func lockState(dir string) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lock file: %w", err)
 	}
+	// O_CREATE's mode applies only to a new file; one left by an older
+	// install or a careless admin keeps whatever mode it had.
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("chmod lock file: %w", err)
+	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil { //nolint:gosec // descriptors fit in an int
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
@@ -349,7 +355,9 @@ func (d *Daemon) append(dr store.Draft) (entry.Body, bool) {
 	d.lastAppend = time.Now()
 	d.unsynced = true
 	if err != nil {
-		d.log.Printf("entry %d stored, then: %v", b.Seq, err)
+		if ok, held := d.refusals.allow(time.Now()); ok {
+			d.log.Printf("entry %d stored, then: %v%s", b.Seq, err, heldNote(held))
+		}
 	}
 	return b, true
 }

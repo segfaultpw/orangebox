@@ -10,9 +10,9 @@ import (
 )
 
 // hookBudget covers reading stdin, connecting and waiting for the ack. It is
-// below the 500 ms the harness sees because starting and exiting the
-// process must fit inside that limit too.
-const hookBudget = 450 * time.Millisecond
+// well below the 500 ms the harness sees because starting and exiting the
+// process must fit inside that limit too, even on a loaded machine.
+const hookBudget = 400 * time.Millisecond
 
 const readChunk = 64 << 10
 
