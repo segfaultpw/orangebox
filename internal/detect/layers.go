@@ -974,21 +974,34 @@ var reserved = map[string]bool{
 }
 
 func commandStart(ws []word) int {
-	i := 0
+	i, _, _ := skipPrecommands(ws, false)
+	return i
+}
+
+// skipPrecommands returns the index of the word naming the program that
+// runs. With collect it also returns the precommands it skipped, by base
+// name, and the assignments, such as those given to env.
+func skipPrecommands(ws []word, collect bool) (i int, wrappers, assigns []string) {
 	for i < len(ws) {
 		v := ws[i].val
 		if reserved[v] || isAssignment(v) {
+			if collect && !reserved[v] {
+				assigns = append(assigns, v)
+			}
 			i++
 			continue
 		}
 		b := v[strings.LastIndexByte(v, '/')+1:]
 		opts, ok := precommands[b]
 		if !ok {
-			return i
+			return i, wrappers, assigns
+		}
+		if collect {
+			wrappers = append(wrappers, b)
 		}
 		i = skipOptions(ws, i+1, opts) + positionals[b]
 	}
-	return i
+	return min(i, len(ws)), wrappers, assigns
 }
 
 func skipOptions(ws []word, i int, withArg string) int {

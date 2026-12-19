@@ -16,8 +16,17 @@ type input struct {
 }
 
 type command struct {
-	words []word
-	stdin *input
+	words  []word
+	stdin  *input
+	redirs []redirWord
+}
+
+// redirWord is a redirection: its operator, with the file descriptor
+// number when one was given, and its target word. For a here-document the
+// target is the delimiter.
+type redirWord struct {
+	op     string
+	target word
 }
 
 // span is an ANSI-C quoted string, $'...', in the text.
@@ -60,6 +69,7 @@ type frame struct {
 	inWord  bool
 	wordPos int
 	redir   redir
+	redirOp string
 	cmd     *command
 	pipe    []*command
 }
@@ -108,9 +118,9 @@ func tokenize(text string, r *run) script {
 		lx.step()
 	}
 	if r.late {
-		// Nothing found from here on is used; closing the open frames would
-		// only copy their text.
-		return script{}
+		// Only the pipelines already complete are returned: closing the open
+		// frames would copy their text after the time ran out.
+		return lx.out
 	}
 	for len(lx.frames) > 1 {
 		lx.pop(len(text))
@@ -389,8 +399,10 @@ func (lx *lexer) amp(f *frame) {
 	case '>':
 		lx.endWord(f)
 		f.redir = redirFile
+		f.redirOp = "&>"
 		lx.i += 2
 		if lx.peek(0) == '>' {
+			f.redirOp = "&>>"
 			lx.i++
 		}
 	default:
@@ -414,33 +426,38 @@ func (lx *lexer) bar(f *frame) {
 }
 
 func (lx *lexer) redirect(f *frame) {
+	fd := ""
 	if f.inWord && len(f.word) > 0 && strings.Trim(string(f.word), "0123456789") == "" {
 		// A file descriptor number such as the 2 in 2>&1.
+		fd = string(f.word)
 		f.word = f.word[:0]
 		f.inWord = false
 	}
 	lx.endWord(f)
 	rest := lx.text[lx.i:]
+	n := 1
 	switch {
-	case strings.HasPrefix(rest, "<<<"):
-		f.redir = redirString
-		lx.i += 3
-	case strings.HasPrefix(rest, "<<-"):
-		f.redir = redirHeredocTabs
-		lx.i += 3
-	case strings.HasPrefix(rest, "<<"):
-		f.redir = redirHeredoc
-		lx.i += 2
 	case strings.HasPrefix(rest, "<("), strings.HasPrefix(rest, ">("):
 		lx.push(f, ')', 2)
+		return
+	case strings.HasPrefix(rest, "<<<"):
+		f.redir = redirString
+		n = 3
+	case strings.HasPrefix(rest, "<<-"):
+		f.redir = redirHeredocTabs
+		n = 3
+	case strings.HasPrefix(rest, "<<"):
+		f.redir = redirHeredoc
+		n = 2
 	case strings.HasPrefix(rest, ">>"), strings.HasPrefix(rest, ">|"), strings.HasPrefix(rest, ">&"),
 		strings.HasPrefix(rest, "<&"), strings.HasPrefix(rest, "<>"):
 		f.redir = redirFile
-		lx.i += 2
+		n = 2
 	default:
 		f.redir = redirFile
-		lx.i++
 	}
+	f.redirOp = fd + rest[:n]
+	lx.i += n
 }
 
 func (lx *lexer) endWord(f *frame) {
@@ -452,6 +469,10 @@ func (lx *lexer) endWord(f *frame) {
 	f.inWord = false
 	r := f.redir
 	f.redir = redirNone
+	if r != redirNone {
+		c := f.command()
+		c.redirs = append(c.redirs, redirWord{op: f.redirOp, target: w})
+	}
 	switch r {
 	case redirFile:
 	case redirHeredoc, redirHeredocTabs:

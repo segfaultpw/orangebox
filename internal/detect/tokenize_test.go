@@ -56,6 +56,29 @@ func TestTokenize(t *testing.T) {
 		}
 	}
 
+	t.Run("redirections", func(t *testing.T) {
+		in := "a >o 2>&1 <i 10>>log &>all &>>more >|c <>rw <<E <<<s <(p) >(q) x\nbody\nE\n"
+		sc := tokenize(in, newRun(testLimits))
+		var got []string
+		for _, r := range sc.pipelines[len(sc.pipelines)-1][0].redirs {
+			got = append(got, r.op+" "+r.target.val)
+		}
+		want := []string{"> o", "2>& 1", "< i", "10>> log", "&> all", "&>> more", ">| c", "<> rw", "<< E", "<<< s"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("redirections %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("pipelines completed before the deadline", func(t *testing.T) {
+		in := "a | b; c " + strings.Repeat("x ", 300)
+		r := newRun(testLimits)
+		r.stopAt = 20
+		got := renderScript(tokenize(in, r))
+		if !reflect.DeepEqual(got, []string{"a | b"}) || !r.late {
+			t.Fatalf("got %q, late %v", got, r.late)
+		}
+	})
+
 	t.Run("ansi spans", func(t *testing.T) {
 		in := `a $'\x41' "$'b'" $'c'`
 		got := tokenize(in, newRun(testLimits)).ansi
