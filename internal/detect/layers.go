@@ -4,6 +4,7 @@
 package detect
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -78,8 +79,25 @@ func DefaultLimits() Limits {
 // in which they appear in the parent. A text becomes a layer only once and
 // only if it passes the checks admit describes. exhausted reports that a
 // limit stopped the work, so layers may be missing. Fields of lim that are
-// not positive take their DefaultLimits value.
+// not positive take their DefaultLimits value. A panic inside is recovered
+// and reported as exhausted with layer 0 only; UnwrapChecked also says so.
 func Unwrap(cmd string, lim Limits) (layers []Layer, exhausted bool) {
+	layers, exhausted, _ = UnwrapChecked(cmd, lim)
+	return layers, exhausted
+}
+
+// UnwrapChecked is Unwrap that also returns err when unwrapping panicked.
+// The input is attacker-controlled and the daemon must keep recording, so
+// a panic is recovered: the result is layer 0 only, exhausted is true, and
+// err carries the panic value (without a stack) for the engine to report.
+func UnwrapChecked(cmd string, lim Limits) (layers []Layer, exhausted bool, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			layers = []Layer{{Via: ViaOriginal, Text: cmd}}
+			exhausted = true
+			err = fmt.Errorf("unwrap panicked: %v", p)
+		}
+	}()
 	def := DefaultLimits()
 	if lim.MaxDepth <= 0 {
 		lim.MaxDepth = def.MaxDepth
@@ -90,7 +108,20 @@ func Unwrap(cmd string, lim Limits) (layers []Layer, exhausted bool) {
 	if lim.Budget <= 0 {
 		lim.Budget = def.Budget
 	}
-	r := newRun(lim)
+	layers, exhausted = unwrap(cmd, newRun(lim))
+	return layers, exhausted, nil
+}
+
+// unwrapHook is nil except in tests, which set it to inject a panic.
+var unwrapHook func(cmd string)
+
+// unwrap does the work of Unwrap with r's limits and deadline as they are,
+// and lets panics through so the fuzz targets find them.
+func unwrap(cmd string, r *run) (layers []Layer, exhausted bool) {
+	if unwrapHook != nil {
+		unwrapHook(cmd)
+	}
+	lim := r.lim
 	r.seen[cmd] = struct{}{}
 	nodes := []node{{Layer: Layer{Via: ViaOriginal, Text: cmd}}}
 	for i := 0; i < len(nodes) && !r.expired(); i++ {

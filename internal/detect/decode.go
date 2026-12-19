@@ -153,16 +153,23 @@ scan:
 // In plain mode (-p) whitespace is skipped; otherwise each line is an
 // offset, then at most cols bytes of hex, and bytes land at their offsets
 // as they do in a file xxd writes, so reordered lines cannot scramble the
-// script. An offset beyond the room left in MaxBytes appends instead.
+// script. Lines whose offset lies beyond the room left in MaxBytes are
+// kept apart, in line order, and follow the image: no later line may
+// overwrite them, or a decoy at offset 0 would hide a far payload.
 // Leading garbage on a line is ignored, a non-hex byte breaks a pending
 // digit pair, and three non-hex bytes in a row end the line.
 func xxdReverse(s string, plain bool, cols int, r *run) (string, bool) {
-	var out []byte
+	var out, far []byte
 	n1, n2, n3 := -1, 0, 0
 	p := cols
 	ignore := true
 	off, at := 0, 0
+	beyond := false
 	put := func(b byte) {
+		if beyond {
+			far = append(far, b)
+			return
+		}
 		if len(out) < at {
 			out = append(out, make([]byte, at-len(out))...)
 		}
@@ -194,10 +201,7 @@ func xxdReverse(s string, plain bool, cols int, r *run) (string, bool) {
 				continue
 			}
 			p = 0
-			at = off
-			if off > r.room() {
-				at = len(out)
-			}
+			at, beyond = off, off > r.room()
 			continue
 		}
 		switch {
@@ -218,6 +222,7 @@ func xxdReverse(s string, plain bool, cols int, r *run) (string, bool) {
 			off = 0
 		}
 	}
+	out = append(out, far...)
 	return string(out), len(out) > 0
 }
 
@@ -721,6 +726,10 @@ func urlLayer(text string, r *run) (cand, bool) {
 		for j < len(text) && strings.IndexByte(urlStop, text[j]) < 0 && !r.tick() {
 			j++
 		}
+		if r.late {
+			// The token may be cut short, even empty.
+			return cand{}, false
+		}
 		tok := text[i:j]
 		urlish := strings.Contains(tok, "://") || tok[0] == '/' || strings.HasPrefix(tok, "./")
 		escapes := 0
@@ -788,6 +797,9 @@ func base64Runs(text string, r *run) []cand {
 		j := i
 		for j < len(text) && isBase64Char(text[j]) && !r.tick() {
 			j++
+		}
+		if r.late {
+			break
 		}
 		end := j
 		for end < len(text) && end-j < 2 && text[end] == '=' {
@@ -876,6 +888,9 @@ func hexRuns(text string, r *run) []cand {
 		j := i
 		for j < len(text) && isHexDigit(text[j]) && !r.tick() {
 			j++
+		}
+		if r.late {
+			break
 		}
 		alone := (i == 0 || !isWordByte(text[i-1]) || i >= 2 && text[i-2] == '0' && (text[i-1] == 'x' || text[i-1] == 'X')) &&
 			(j == len(text) || !isWordByte(text[j]))
