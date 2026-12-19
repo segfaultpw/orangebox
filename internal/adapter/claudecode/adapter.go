@@ -73,16 +73,16 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 		e.Paths = appendNonEmpty(e.Paths, str(top, "file_path"))
 	}
 
+	input := top["tool_input"]
+	e.Strings, _ = event.StringLeaves(input)
 	if e.ToolName == "" {
 		return e, nil
 	}
 	e.ToolKind = toolKind(e.ToolName)
-	input := top["tool_input"]
-	e.Strings, _ = event.StringLeaves(input)
 
 	in := object(input)
 	switch e.ToolName {
-	case "Bash":
+	case "Bash", "PowerShell":
 		e.Command = str(in, "command")
 	case "Write":
 		e.Paths = appendNonEmpty(e.Paths, str(in, "file_path"))
@@ -107,7 +107,7 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 
 func toolKind(name string) string {
 	switch name {
-	case "Bash":
+	case "Bash", "PowerShell":
 		return event.KindShell
 	case "Write", "NotebookEdit":
 		return event.KindFileWrite

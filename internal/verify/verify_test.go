@@ -269,8 +269,8 @@ func TestBackwardsClockIsNotAGapOrBreak(t *testing.T) {
 	if len(r.Gaps) != 0 {
 		t.Fatalf("gaps = %+v, want none", r.Gaps)
 	}
-	if len(r.ClockSteps) != 1 {
-		t.Fatalf("clock steps = %+v, want the one-hour step back", r.ClockSteps)
+	if len(r.ClockSteps) != 1 || r.ClockStepCount != 1 {
+		t.Fatalf("clock steps = %+v (%d), want the one-hour step back", r.ClockSteps, r.ClockStepCount)
 	}
 	if !r.LastTS.Equal(ts(t, later[2])) || !r.LastTS.Before(r.FirstTS) {
 		t.Fatalf("LastTS = %v, want the last entry's time %s, before FirstTS %v", r.LastTS, later[2].TS, r.FirstTS)
@@ -644,7 +644,37 @@ func TestOnlySteppingBackMoreThanThreeHeartbeatsIsAClockStep(t *testing.T) {
 	}
 
 	r := l.verify(l.root)
-	if len(r.ClockSteps) != 1 || r.ClockSteps[0].AfterSeq != exact.Seq || !r.ClockSteps[0].To.Equal(ts(t, over)) {
+	if len(r.ClockSteps) != 1 || r.ClockStepCount != 1 || r.ClockSteps[0].AfterSeq != exact.Seq || !r.ClockSteps[0].To.Equal(ts(t, over)) {
 		t.Fatalf("clock steps = %+v, want only the step to seq %d", r.ClockSteps, over.Seq)
+	}
+	step := r.ClockSteps[0]
+	if !step.From.Equal(ts(t, exact)) || step.From.Sub(step.To) != 3*DefaultHeartbeat+time.Nanosecond {
+		t.Fatalf("step %+v: want From at seq %d and a size of three heartbeats plus 1ns", step, exact.Seq)
+	}
+}
+
+func TestClockStepsAreListedUpToALimit(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(1)
+	// Each step back is followed by a return to the latest time, so the
+	// clock never crosses midnight and no segment header shifts the seqs.
+	for range maxListed + 5 {
+		l.clk.Advance(-3*DefaultHeartbeat - 2*time.Second)
+		l.add(entry.KindEvent)
+		l.clk.Advance(3*DefaultHeartbeat + time.Second)
+		l.add(entry.KindEvent)
+	}
+	l.close()
+
+	r := l.verify(l.root)
+	if !r.OK() {
+		t.Fatalf("clock steps must not fail verification: %+v", r)
+	}
+	if r.ClockStepCount != maxListed+5 || len(r.ClockSteps) != maxListed {
+		t.Fatalf("clock step count %d listed %d, want %d and %d", r.ClockStepCount, len(r.ClockSteps), maxListed+5, maxListed)
+	}
+	if r.ClockSteps[0].AfterSeq != 1 || r.ClockSteps[maxListed-1].AfterSeq != 2*maxListed-1 || len(r.Gaps) != 0 {
+		t.Fatalf("listed steps run from seq %d to %d with gaps %+v, want the first %d steps and no gaps",
+			r.ClockSteps[0].AfterSeq, r.ClockSteps[maxListed-1].AfterSeq, r.Gaps, maxListed)
 	}
 }

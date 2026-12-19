@@ -43,14 +43,17 @@ const (
 // Event is what the daemon stores in an entry's norm field and what the
 // detection engine reads.
 type Event struct {
-	Harness        string   `json:"harness"`
-	SessionID      string   `json:"session_id,omitempty"`
-	AgentID        string   `json:"agent_id,omitempty"`
-	Event          string   `json:"event"`
-	ToolName       string   `json:"tool_name,omitempty"`
-	ToolKind       string   `json:"tool_kind,omitempty"`
-	ToolUseID      string   `json:"tool_use_id,omitempty"`
-	Command        string   `json:"command,omitempty"`
+	Harness   string `json:"harness"`
+	SessionID string `json:"session_id,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
+	Event     string `json:"event"`
+	ToolName  string `json:"tool_name,omitempty"`
+	ToolKind  string `json:"tool_kind,omitempty"`
+	ToolUseID string `json:"tool_use_id,omitempty"`
+	Command   string `json:"command,omitempty"`
+	// Paths are the file paths a tool names. They are not always literal
+	// files: Glob contributes its pattern, and config_change the settings
+	// file that changed.
 	Paths          []string `json:"paths,omitempty"`
 	URLs           []string `json:"urls,omitempty"`
 	CWD            string   `json:"cwd,omitempty"`
@@ -64,7 +67,10 @@ type Event struct {
 	Strings []string `json:"-"`
 }
 
-// Caps are the size limits Adapter.Trim applies, in bytes of JSON text.
+// Caps are the size limits Adapter.Trim applies, in bytes of JSON text. A
+// value over its cap is replaced by a summary whose head is the first cap
+// bytes of the value's JSON text, re-encoded as a JSON string; escaping can
+// make the encoded head, and so the stored value, larger than the cap.
 type Caps struct {
 	InputMax, ResponseMax int
 }

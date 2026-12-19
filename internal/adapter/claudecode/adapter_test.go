@@ -192,6 +192,7 @@ func TestMCPToolKind(t *testing.T) {
 		"mcp_github":      event.KindOther,
 		"xmcp__a__b":      event.KindOther,
 		"Bash":            event.KindShell,
+		"PowerShell":      event.KindShell,
 		"Write":           event.KindFileWrite,
 		"NotebookEdit":    event.KindFileWrite,
 		"Edit":            event.KindFileEdit,
@@ -269,6 +270,36 @@ func TestWrongFieldTypesDoNotLoseTheEvent(t *testing.T) {
 	e, err = Adapter{}.Normalize(json.RawMessage(`{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":"ls -la"}`))
 	if err != nil || e.Command != "" || !slices.Equal(e.Strings, []string{"ls -la"}) {
 		t.Fatalf("string tool_input: %+v, %v", e, err)
+	}
+	for _, raw := range []string{
+		`{"hook_event_name":"PreToolUse","tool_name":42,"tool_input":{"command":"rm -rf ~","note":["x"]}}`,
+		`{"hook_event_name":"PreToolUse","tool_name":"","tool_input":{"command":"rm -rf ~","note":["x"]}}`,
+		`{"hook_event_name":"PreToolUse","tool_input":{"command":"rm -rf ~","note":["x"]}}`,
+	} {
+		e, err := Adapter{}.Normalize(json.RawMessage(raw))
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if e.Event != event.ToolPre || e.ToolName != "" || e.ToolKind != "" || e.Command != "" {
+			t.Fatalf("%s: event = %+v", raw, e)
+		}
+		if !slices.Equal(e.Strings, []string{"rm -rf ~", "x"}) {
+			t.Fatalf("%s: strings = %q, want the tool_input leaves even without a usable tool_name", raw, e.Strings)
+		}
+	}
+}
+
+func TestPowerShellIsAShellCommand(t *testing.T) {
+	raw := `{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"PowerShell","tool_input":{"command":"Remove-Item -Recurse -Force C:\\build","description":"Clean"}}`
+	e, err := Adapter{}.Normalize(json.RawMessage(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.ToolKind != event.KindShell || e.Command != `Remove-Item -Recurse -Force C:\build` {
+		t.Fatalf("event = %+v", e)
+	}
+	if !slices.Equal(e.Strings, []string{`Remove-Item -Recurse -Force C:\build`, "Clean"}) {
+		t.Fatalf("strings = %q", e.Strings)
 	}
 }
 

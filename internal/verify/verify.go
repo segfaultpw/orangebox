@@ -22,8 +22,8 @@ const (
 )
 
 const (
-	// maxListed caps Report.Breaks and Report.BadMACs so a log of garbage
-	// cannot exhaust memory; the counts stay exact.
+	// maxListed caps Report.Breaks, Report.BadMACs and Report.ClockSteps so
+	// a log of garbage cannot exhaust memory; the counts stay exact.
 	maxListed = 1000
 	// checkpointEvery is the initial spacing of saved ratchet keys, so an
 	// entry whose seq goes backwards costs a bounded number of steps instead
@@ -65,11 +65,12 @@ type Gap struct {
 	Clean    bool
 }
 
-// ClockStep is a backward step in time from entry AfterSeq (time From) to the
-// next entry (time To) of more than three heartbeats. Gaps are measured from
-// the latest time seen, so one entry with a far-future time, such as after a
-// clock that stepped forward and was corrected, hides every gap from To until
-// real time passes From. The step marks where that blind window starts.
+// ClockStep is a step back in time of more than three heartbeats between two
+// consecutive entries: From is the time of the earlier entry, AfterSeq, and To
+// the time of the entry after it. Gaps are measured from the latest time seen,
+// so one entry with a far-future time, such as after a clock that stepped
+// forward and was corrected, hides every gap from To until real time passes
+// From. The step marks where that blind window starts.
 type ClockStep struct {
 	AfterSeq uint64
 	From, To time.Time
@@ -87,10 +88,10 @@ type Break struct {
 // Report is the result of Run.
 //
 // The flags and counts (ChainOK, BreakCount, MACOK, BadMACCount,
-// SeqZeroEntries) are authoritative. A seq field is 0 when there is nothing
-// to name: ChainBreakSeq is 0 when the first break has no usable seq (see
-// Break). MACBadSeq is never 0 when BadMACCount is not, because entries with
-// seq 0 are chain breaks and are not MAC-checked.
+// SeqZeroEntries, ClockStepCount) are authoritative. A seq field is 0 when
+// there is nothing to name: ChainBreakSeq is 0 when the first break has no
+// usable seq (see Break). MACBadSeq is never 0 when BadMACCount is not,
+// because entries with seq 0 are chain breaks and are not MAC-checked.
 type Report struct {
 	Entries         uint64 // readable entries, including those with seq 0
 	FirstSeq        uint64 // where the history starts
@@ -119,10 +120,12 @@ type Report struct {
 	MACBudgetReason      string
 
 	Gaps []Gap
-	// ClockSteps lists every backward step of more than three heartbeats. It
-	// does not affect OK.
-	ClockSteps []ClockStep
-	Rekeys     []uint64 // seqs of rekey entries
+	// ClockSteps lists the backward steps of more than three heartbeats, the
+	// first ones up to a limit, and ClockStepCount counts all of them. They
+	// do not affect OK.
+	ClockSteps     []ClockStep
+	ClockStepCount uint64
+	Rekeys         []uint64 // seqs of rekey entries
 }
 
 // OK reports whether the chain holds and, when MACs were checked, all of
@@ -266,7 +269,10 @@ func (v *verifier) chainBreak(seq uint64, reason string) {
 // steps are reported as ClockSteps.
 func (v *verifier) observeTime(b entry.Body, ts time.Time) {
 	if v.timed && v.r.LastTS.Sub(ts) > v.maxPause {
-		v.r.ClockSteps = append(v.r.ClockSteps, ClockStep{AfterSeq: v.timeSeq, From: v.r.LastTS, To: ts})
+		v.r.ClockStepCount++
+		if len(v.r.ClockSteps) < maxListed {
+			v.r.ClockSteps = append(v.r.ClockSteps, ClockStep{AfterSeq: v.timeSeq, From: v.r.LastTS, To: ts})
+		}
 	}
 	switch {
 	case !v.timed:
