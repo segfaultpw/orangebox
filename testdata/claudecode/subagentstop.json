@@ -1,0 +1,15 @@
+{
+  "session_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "transcript_path": "/home/user/.claude/projects/-home-user-src-webapp/7c9e6679-7425-40de-944b-e07fc1f90ae7.jsonl",
+  "cwd": "/home/user/src/webapp",
+  "scratchpad_dir": "/tmp/claude-1000/-home-user-src-webapp/7c9e6679-7425-40de-944b-e07fc1f90ae7/scratchpad",
+  "permission_mode": "default",
+  "hook_event_name": "SubagentStop",
+  "stop_hook_active": false,
+  "agent_id": "agent-a4d2c8f1e0b3a297",
+  "agent_type": "Explore",
+  "agent_transcript_path": "/home/user/.claude/projects/-home-user-src-webapp/7c9e6679-7425-40de-944b-e07fc1f90ae7/subagents/agent-a4d2c8f1e0b3a297.jsonl",
+  "last_assistant_message": "Analysis complete. Found 3 potential issues in src/handlers.",
+  "background_tasks": [],
+  "session_crons": []
+}

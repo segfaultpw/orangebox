@@ -1,0 +1,23 @@
+{
+  "session_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "prompt_id": "550e8400-e29b-41d4-a716-446655440000",
+  "transcript_path": "/home/user/.claude/projects/-home-user-src-webapp/7c9e6679-7425-40de-944b-e07fc1f90ae7.jsonl",
+  "cwd": "/home/user/src/webapp",
+  "scratchpad_dir": "/tmp/claude-1000/-home-user-src-webapp/7c9e6679-7425-40de-944b-e07fc1f90ae7/scratchpad",
+  "permission_mode": "default",
+  "effort": {
+    "level": "high"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "mcp__github__get_issue",
+  "tool_input": {
+    "owner": "segfaultpw",
+    "repo": "orangebox",
+    "issue_number": 42
+  },
+  "tool_use_id": "toolu_01Dz9cRq3LsHy5WnXe1TbMkV",
+  "mcp_server": {
+    "name": "github",
+    "source": "user"
+  }
+}

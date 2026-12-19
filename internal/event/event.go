@@ -1,0 +1,81 @@
+// Package event defines the harness-neutral event the daemon works with and
+// the adapter interface that produces it from a harness's own JSON.
+package event
+
+import "encoding/json"
+
+// Values of Event.Event.
+const (
+	SessionStart      = "session_start"
+	SessionEnd        = "session_end"
+	Prompt            = "prompt"
+	ToolPre           = "tool_pre"
+	ToolPost          = "tool_post"
+	ToolError         = "tool_error"
+	PermissionRequest = "permission_request"
+	PermissionDenied  = "permission_denied"
+	SubagentStart     = "subagent_start"
+	SubagentStop      = "subagent_stop"
+	ConfigChange      = "config_change"
+	Stop              = "stop"
+	Compact           = "compact"
+	Other             = "other"
+)
+
+// Values of Event.ToolKind.
+const (
+	KindShell     = "shell"
+	KindFileWrite = "file_write"
+	KindFileEdit  = "file_edit"
+	KindFileRead  = "file_read"
+	KindWeb       = "web"
+	KindMCP       = "mcp"
+	KindOther     = "other"
+)
+
+// Default size caps for Adapter.Trim, used for a Caps field that is not
+// positive.
+const (
+	DefaultInputMax    = 1 << 20
+	DefaultResponseMax = 8 << 10
+)
+
+// Event is what the daemon stores in an entry's norm field and what the
+// detection engine reads.
+type Event struct {
+	Harness        string   `json:"harness"`
+	SessionID      string   `json:"session_id,omitempty"`
+	AgentID        string   `json:"agent_id,omitempty"`
+	Event          string   `json:"event"`
+	ToolName       string   `json:"tool_name,omitempty"`
+	ToolKind       string   `json:"tool_kind,omitempty"`
+	ToolUseID      string   `json:"tool_use_id,omitempty"`
+	Command        string   `json:"command,omitempty"`
+	Paths          []string `json:"paths,omitempty"`
+	URLs           []string `json:"urls,omitempty"`
+	CWD            string   `json:"cwd,omitempty"`
+	PermissionMode string   `json:"permission_mode,omitempty"`
+
+	// Content is written file content or prompt text. It stays out of norm
+	// because raw already holds it.
+	Content string `json:"-"`
+	// Strings holds every string leaf of the tool input, in document order,
+	// for generic scanning.
+	Strings []string `json:"-"`
+}
+
+// Caps are the size limits Adapter.Trim applies, in bytes of JSON text.
+type Caps struct {
+	InputMax, ResponseMax int
+}
+
+// Adapter turns one harness's hook payloads into Events.
+type Adapter interface {
+	Name() string
+	// Normalize returns an error when raw is not a JSON object; the caller
+	// then stores the payload with Fallback.
+	Normalize(raw json.RawMessage) (Event, error)
+	// Trim shrinks oversized tool_input and tool_response values before the
+	// payload is stored. It returns raw itself when nothing exceeds a cap.
+	Trim(raw json.RawMessage, c Caps) json.RawMessage
+}

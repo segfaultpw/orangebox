@@ -1,0 +1,23 @@
+{
+  "session_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "prompt_id": "550e8400-e29b-41d4-a716-446655440000",
+  "transcript_path": "/home/user/.claude/projects/-home-user-src-webapp/7c9e6679-7425-40de-944b-e07fc1f90ae7.jsonl",
+  "cwd": "/home/user/src/webapp",
+  "scratchpad_dir": "/tmp/claude-1000/-home-user-src-webapp/7c9e6679-7425-40de-944b-e07fc1f90ae7/scratchpad",
+  "permission_mode": "default",
+  "effort": {
+    "level": "high"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "/home/user/src/webapp/src/handlers/user.ts",
+    "content": "export const handler = () => 'ok'\n"
+  },
+  "tool_use_id": "toolu_01Kp3sTn8vQe5WdHg2ZxMc4B",
+  "tool_response": {
+    "filePath": "/home/user/src/webapp/src/handlers/user.ts",
+    "type": "create"
+  },
+  "duration_ms": 12
+}

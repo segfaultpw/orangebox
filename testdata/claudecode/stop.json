@@ -1,0 +1,13 @@
+{
+  "session_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "prompt_id": "550e8400-e29b-41d4-a716-446655440000",
+  "transcript_path": "/home/user/.claude/projects/-home-user-src-webapp/7c9e6679-7425-40de-944b-e07fc1f90ae7.jsonl",
+  "cwd": "/home/user/src/webapp",
+  "scratchpad_dir": "/tmp/claude-1000/-home-user-src-webapp/7c9e6679-7425-40de-944b-e07fc1f90ae7/scratchpad",
+  "permission_mode": "default",
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "The handler test passes now. I changed the import in src/handlers/user.ts.",
+  "background_tasks": [],
+  "session_crons": []
+}
