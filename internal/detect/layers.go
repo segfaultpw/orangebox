@@ -66,7 +66,7 @@ type Layer struct {
 	// "useradd -s /bin/bash -c ...": a word that is neither the program a
 	// command runs, after assignments and precommands, nor a command given
 	// to find -exec, xargs or a runner. The text may well never run, so
-	// rules that assert execution do not fire on it.
+	// findings of rules that assert execution are capped on it.
 	Weak bool
 	// Lang is the language the text is in: LangShell unless a python,
 	// perl or node interpreter reads it as its program.
@@ -1130,24 +1130,26 @@ var positionals = map[string]int{"timeout": 1, "chroot": 1, "chrt": 1, "taskset"
 
 var reserved = map[string]bool{
 	"!": true, "{": true, "if": true, "then": true, "else": true, "elif": true,
-	"do": true, "while": true, "until": true,
+	"do": true, "while": true, "until": true, "coproc": true,
 }
 
 // runners run a command given among their arguments, with option syntax
-// too varied to find exactly where it starts; any interpreter among their
-// arguments counts as run.
+// too varied to read exactly; runnerCommand finds the command.
 var runners = map[string]bool{
 	"watch": true, "strace": true, "ltrace": true, "valgrind": true, "unshare": true, "nsenter": true,
 	"firejail": true, "bwrap": true, "systemd-run": true, "xvfb-run": true, "dbus-run-session": true,
 	"fakeroot": true, "proot": true, "catchsegv": true, "numactl": true, "ssh": true, "docker": true,
 	"podman": true, "kubectl": true, "parallel": true, "entr": true, "flatpak-spawn": true,
-	"toolbox": true, "distrobox": true, "pkexec": true, "sg": true,
+	"toolbox": true, "distrobox": true, "pkexec": true, "sg": true, "chronic": true, "torsocks": true,
+	"proxychains": true, "proxychains4": true, "setpriv": true, "cgexec": true, "gosu": true,
+	"su-exec": true, "sshpass": true, "faketime": true, "systemd-inhibit": true, "toybox": true,
+	"busybox": true, "xterm": true, "screen": true,
 }
 
 // commandNames marks the words of ws that name a program that runs: the
 // command name after assignments and precommands, the command after the
 // options of xargs, the command after find -exec, -execdir, -ok or -okdir,
-// and every argument of a runner.
+// and the command a runner runs.
 func commandNames(ws []word) []bool {
 	names := make([]bool, len(ws))
 	i := commandStart(ws)
@@ -1155,34 +1157,66 @@ func commandNames(ws []word) []bool {
 		names[i] = true
 		v := ws[i].val
 		b := v[strings.LastIndexByte(v, '/')+1:]
-		if b != "xargs" {
-			markRun(ws, i, b, names)
-			break
+		switch {
+		case b == "xargs":
+			j := skipOptions(ws, i+1, "adEILnPs")
+			i = j + commandStart(ws[j:])
+			continue
+		case b == "find":
+			for j := i + 1; j < len(ws); j++ {
+				switch ws[j].val {
+				case "-exec", "-execdir", "-ok", "-okdir":
+					if k := j + 1 + commandStart(ws[j+1:]); k < len(ws) {
+						names[k] = true
+					}
+				}
+			}
+		case isRunner(ws, i, b):
+			if k, ok := runnerCommand(ws, i); ok {
+				i = k
+				continue
+			}
 		}
-		j := skipOptions(ws, i+1, "adEILnPs")
-		i = j + commandStart(ws[j:])
+		break
 	}
 	return names
 }
 
-// markRun marks the commands that program b, at word i, runs from its
-// arguments.
-func markRun(ws []word, i int, b string, names []bool) {
-	switch {
-	case b == "find":
-		for j := i + 1; j < len(ws); j++ {
-			switch ws[j].val {
-			case "-exec", "-execdir", "-ok", "-okdir":
-				if k := j + 1 + commandStart(ws[j+1:]); k < len(ws) {
-					names[k] = true
-				}
+// isRunner reports a runner at word i, including the forms ip netns exec
+// and tmux new or new-session.
+func isRunner(ws []word, i int, b string) bool {
+	switch b {
+	case "ip":
+		return i+2 < len(ws) && ws[i+1].val == "netns" && ws[i+2].val == "exec"
+	case "tmux":
+		for _, w := range ws[i+1:] {
+			if w.val == "new" || w.val == "new-session" {
+				return true
 			}
 		}
-	case runners[b]:
-		for j := i + 1; j < len(ws); j++ {
-			names[j] = true
+		return false
+	}
+	return runners[b]
+}
+
+// runnerCommand finds the command a runner at word i runs: the word after
+// a "--", skipping precommands, or else the first shell or interpreter
+// among its arguments. In "kubectl exec p -- grep -rn perl -e x" the
+// command is grep, and perl is only an argument of it.
+func runnerCommand(ws []word, i int) (int, bool) {
+	for j := i + 1; j < len(ws); j++ {
+		if ws[j].val == "--" {
+			k := j + 1 + commandStart(ws[j+1:])
+			return k, k < len(ws)
 		}
 	}
+	for j := i + 1; j < len(ws); j++ {
+		v := ws[j].val
+		if g, _ := grammarOf(v[strings.LastIndexByte(v, '/')+1:]); g != noGrammar {
+			return j, true
+		}
+	}
+	return 0, false
 }
 
 func commandStart(ws []word) int {
@@ -1196,6 +1230,11 @@ func commandStart(ws []word) int {
 func skipPrecommands(ws []word, collect bool) (i int, wrappers, assigns []string) {
 	for i < len(ws) {
 		v := ws[i].val
+		if v == "function" {
+			// function NAME { ...; }: the body's first command runs.
+			i += 2
+			continue
+		}
 		if reserved[v] || isAssignment(v) {
 			if collect && !reserved[v] {
 				assigns = append(assigns, v)

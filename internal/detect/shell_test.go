@@ -205,7 +205,7 @@ func TestParseRecordsWordStructure(t *testing.T) {
 	if !reflect.DeepEqual(eval.args, wantEval) {
 		t.Fatalf("eval word info %+v, want %+v", eval.args, wantEval)
 	}
-	if !reflect.DeepEqual(bash.args, []wordInfo{{subst: true}}) || bash.doc != (wordInfo{subst: true, decoded: true}) {
+	if !reflect.DeepEqual(bash.args, []wordInfo{{subst: true, fetched: true}}) || bash.doc != (wordInfo{subst: true, decoded: true}) {
 		t.Fatalf("bash word info %+v, doc %+v", bash.args, bash.doc)
 	}
 	if n := ParseShell(`$(echo aWQ= | base64 -d) x`).Pipelines[1][0].name; n != (wordInfo{subst: true, decoded: true}) {

@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -68,6 +69,14 @@ type wordInfo struct {
 	// decoded: it has a substitution that runs a decoder, or expands a
 	// variable assigned such a substitution earlier in the script.
 	decoded bool
+	// fetched is decoded for network fetchers such as curl.
+	fetched bool
+}
+
+// merge adds what src says about where the data came from.
+func (w *wordInfo) merge(src wordInfo) {
+	w.decoded = w.decoded || src.decoded
+	w.fetched = w.fetched || src.fetched
 }
 
 // maxExpansionText bounds the text of one expansion copied into a word.
@@ -117,7 +126,7 @@ func parseTree(src string, r *run) (Script, bool) {
 	if err != nil {
 		return Script{}, false
 	}
-	b := &builder{src: src, r: r, vars: map[string]bool{}}
+	b := &builder{src: src, r: r, vars: map[string]wordInfo{}}
 	b.stmts(f.Stmts)
 	return Script{Pipelines: b.out, Parsed: true}, true
 }
@@ -127,11 +136,12 @@ type builder struct {
 	src string
 	r   *run
 	out [][]Cmd
-	// decoders counts the pipelines in out that run a decoder.
-	decoders int
+	// decoders and fetchers count the pipelines in out that run a decoder
+	// or a network fetcher.
+	decoders, fetchers int
 	// vars holds, for each variable assigned so far, whether its value
-	// came from a decoding substitution.
-	vars map[string]bool
+	// came from a decoding or fetching substitution.
+	vars map[string]wordInfo
 }
 
 func (b *builder) stmts(ss []*syntax.Stmt) {
@@ -146,12 +156,32 @@ func (b *builder) stmt(s *syntax.Stmt) {
 		return
 	}
 	b.out = append(b.out, p)
-	for _, c := range p {
-		if isDecoder(c) {
-			b.decoders++
-			break
-		}
+	dec, fetch := flows(p)
+	if dec {
+		b.decoders++
 	}
+	if fetch {
+		b.fetchers++
+	}
+}
+
+// flows reports whether a pipeline's output may be decoded or fetched
+// data: a stage decodes or fetches, or passes on data that was, such as
+// echo "$x" after x=$(curl ...).
+func flows(p []Cmd) (decoded, fetched bool) {
+	decoded = slices.ContainsFunc(p, isDecoder)
+	fetched = slices.ContainsFunc(p, isFetcher)
+	for i := range p {
+		c := &p[i]
+		in := c.name
+		in.merge(c.doc)
+		for _, a := range c.args {
+			in.merge(a)
+		}
+		decoded = decoded || in.decoded
+		fetched = fetched || in.fetched
+	}
+	return decoded, fetched
 }
 
 // stage appends the commands of s to the pipeline p. piped reports that s
@@ -265,9 +295,9 @@ func (b *builder) call(c *syntax.CallExpr, redirs []*syntax.Redirect) Cmd {
 		}
 	}
 	b.redirects(&cmd, redirs)
-	if baseName(cmd.Name) == "read" && cmd.doc.decoded {
+	if baseName(cmd.Name) == "read" && (cmd.doc.decoded || cmd.doc.fetched) {
 		for _, o := range operands(argWords(&cmd), "adinNptu") {
-			b.vars[o.val] = true
+			b.vars[o.val] = wordInfo{decoded: cmd.doc.decoded, fetched: cmd.doc.fetched}
 		}
 	}
 	return cmd
@@ -276,7 +306,7 @@ func (b *builder) call(c *syntax.CallExpr, redirs []*syntax.Redirect) Cmd {
 // setVar records whether a variable assignment stores decoded data.
 func (b *builder) setVar(a *syntax.Assign, info wordInfo) {
 	if a.Name != nil && a.Index == nil && a.Array == nil {
-		b.vars[a.Name.Value] = info.decoded
+		b.vars[a.Name.Value] = wordInfo{decoded: info.decoded, fetched: info.fetched}
 	}
 }
 
@@ -484,15 +514,15 @@ func (b *builder) substs(n syntax.Node) wordInfo {
 	syntax.Walk(n, func(x syntax.Node) bool {
 		switch y := x.(type) {
 		case *syntax.CmdSubst:
-			info.decoded = b.substitution(y.Stmts) || info.decoded
+			info.merge(b.substitution(y.Stmts))
 			return false
 		case *syntax.ProcSubst:
-			info.decoded = b.substitution(y.Stmts) || info.decoded
+			info.merge(b.substitution(y.Stmts))
 			return false
 		case *syntax.ParamExp:
 			info.param = true
-			if y.Param != nil && b.vars[y.Param.Value] {
-				info.decoded = true
+			if y.Param != nil {
+				info.merge(b.vars[y.Param.Value])
 			}
 		}
 		return true
@@ -501,11 +531,11 @@ func (b *builder) substs(n syntax.Node) wordInfo {
 }
 
 // substitution adds the pipelines of a substitution's statements and
-// reports whether one of them runs a decoder.
-func (b *builder) substitution(ss []*syntax.Stmt) bool {
-	before := b.decoders
+// reports whether one of them runs a decoder or a network fetcher.
+func (b *builder) substitution(ss []*syntax.Stmt) wordInfo {
+	dec, fetch := b.decoders, b.fetchers
 	b.stmts(ss)
-	return b.decoders > before
+	return wordInfo{decoded: b.decoders > dec, fetched: b.fetchers > fetch}
 }
 
 // slice is the source text of n.
@@ -612,52 +642,98 @@ func dynamicName(w *syntax.Word) bool {
 func tokenScript(src string, r *run) Script {
 	sc := tokenize(src, r)
 	s := Script{Pipelines: make([][]Cmd, 0, len(sc.pipelines))}
-	// decoding counts, for each prefix of the pipelines, those that run a
-	// decoder; a word's substitutions are a range of pipelines.
-	decoding := make([]int, 1, len(sc.pipelines)+1)
-	decoded := func(w word) bool {
-		return w.subTo > w.subFrom && w.subTo < len(decoding) && decoding[w.subTo] > decoding[w.subFrom]
-	}
+	ts := &tokenState{decoding: []int{0}, fetching: []int{0}, vars: map[string]wordInfo{}}
 	for _, p := range sc.pipelines {
 		cmds := make([]Cmd, 0, len(p))
-		n := decoding[len(decoding)-1]
-		dec := false
 		for _, c := range p {
-			cmd := tokenCmd(c, decoded)
-			dec = dec || isDecoder(cmd)
-			cmds = append(cmds, cmd)
+			cmds = append(cmds, ts.cmd(c))
 		}
+		ts.decoding = append(ts.decoding, ts.decoding[len(ts.decoding)-1])
+		ts.fetching = append(ts.fetching, ts.fetching[len(ts.fetching)-1])
+		dec, fetch := flows(cmds)
 		if dec {
-			n++
+			ts.decoding[len(ts.decoding)-1]++
 		}
-		decoding = append(decoding, n)
+		if fetch {
+			ts.fetching[len(ts.fetching)-1]++
+		}
 		s.Pipelines = append(s.Pipelines, cmds)
 	}
 	return s
 }
 
-func tokenCmd(c *command, decoded func(word) bool) Cmd {
+// tokenState is what the token fallback knows while it reads pipelines in
+// order: for each prefix of them, how many run a decoder or a fetcher (a
+// word's substitutions are a range of pipelines), and the variables
+// assigned so far.
+type tokenState struct {
+	decoding, fetching []int
+	vars               map[string]wordInfo
+}
+
+func (ts *tokenState) info(w word) wordInfo {
+	i := tokenInfo(w.val)
+	if w.subTo > w.subFrom && w.subTo < len(ts.decoding) {
+		i.decoded = ts.decoding[w.subTo] > ts.decoding[w.subFrom]
+		i.fetched = ts.fetching[w.subTo] > ts.fetching[w.subFrom]
+	}
+	v := w.val
+	for k := 0; k < len(v); k++ {
+		if v[k] != '$' {
+			continue
+		}
+		j := k + 1
+		if j < len(v) && v[j] == '{' {
+			j++
+		}
+		e := j
+		for e < len(v) && (v[e] == '_' || isAlnum(v[e])) {
+			e++
+		}
+		if e > j {
+			i.merge(ts.vars[v[j:e]])
+		}
+		k = e - 1
+	}
+	return i
+}
+
+// assign records the assignment word w.
+func (ts *tokenState) assign(w word) {
+	name, _, _ := strings.Cut(w.val, "=")
+	if !strings.HasSuffix(name, "+") {
+		info := ts.info(w)
+		ts.vars[name] = wordInfo{decoded: info.decoded, fetched: info.fetched}
+	}
+}
+
+func (ts *tokenState) cmd(c *command) Cmd {
 	var cmd Cmd
 	start, wrappers, assigns := skipPrecommands(c.words, true)
 	cmd.Wrappers, cmd.Assigns = wrappers, assigns
-	info := func(w word) wordInfo {
-		i := tokenInfo(w.val)
-		i.decoded = decoded(w)
-		return i
-	}
-	if start < len(c.words) {
+	if start >= len(c.words) {
+		for _, w := range c.words {
+			if isAssignment(w.val) {
+				ts.assign(w)
+			}
+		}
+	} else {
 		cmd.Name = c.words[start].val
-		cmd.name = info(c.words[start])
+		cmd.name = ts.info(c.words[start])
 		cmd.Dynamic = !cmd.name.subst && dynamicText(cmd.Name)
+		decl := declarations[baseName(cmd.Name)]
 		for _, w := range c.words[start+1:] {
 			cmd.Args = append(cmd.Args, w.val)
-			cmd.args = append(cmd.args, info(w))
+			cmd.args = append(cmd.args, ts.info(w))
+			if decl && isAssignment(w.val) {
+				ts.assign(w)
+			}
 		}
 	}
 	for _, r := range c.redirs {
 		cmd.Redirects = append(cmd.Redirects, Redirect{Op: r.op, Target: r.target.val})
 		if (r.op == "<" || r.op == "0<") && strings.HasPrefix(r.target.val, "<(") {
-			cmd.doc = info(r.target)
+			cmd.doc = ts.info(r.target)
 		}
 	}
 	if c.stdin != nil {
@@ -666,6 +742,9 @@ func tokenCmd(c *command, decoded func(word) bool) Cmd {
 	}
 	return cmd
 }
+
+// declarations are the builtins whose arguments may assign variables.
+var declarations = map[string]bool{"export": true, "declare": true, "local": true, "readonly": true, "typeset": true}
 
 // tokenInfo guesses wordInfo from a token's text, whose quoting the
 // tokenizer has removed.

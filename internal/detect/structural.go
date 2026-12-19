@@ -3,6 +3,7 @@ package detect
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -26,29 +27,29 @@ const (
 // for a layer in another language. Each rule fires at most once per layer.
 //
 // The rules that read shell structure apply only to shell text, an empty
-// Lang counting as shell, that is not Weak: they say what running the
-// text would do, and a weak layer may never run. The rules on characters
-// and tokens apply to every layer.
+// Lang counting as shell. They say what running the text would do, so on
+// a Weak layer, which may never run, their findings are capped at medium
+// and say so. The rules on characters and tokens apply to every layer at
+// full severity.
 func structural(l Layer, s Script) []Finding {
-	rs := &rules{layer: l.Depth}
+	rs := &rules{layer: l.Depth, weak: l.Weak}
+	rs.invisible(l.Text)
 	shell := l.Lang == "" || l.Lang == LangShell
 	if !shell {
-		rs.hiddenInText(l.Text)
+		rs.mixedScriptInText(l.Text)
 		rs.highEntropy(l.Text)
 		return rs.out
 	}
 	if l.Depth == 0 && !s.Parsed {
 		rs.add(ruleUnparseable, Low, "the shell parser could not read the command; it was analysed as plain words", l.Text)
 	}
-	if !l.Weak {
-		for _, p := range s.Pipelines {
-			rs.pipeline(p)
-			for i := range p {
-				rs.command(&p[i])
-			}
+	for _, p := range s.Pipelines {
+		rs.pipeline(p)
+		for i := range p {
+			rs.command(&p[i])
 		}
 	}
-	rs.hiddenUnicode(s)
+	rs.mixedScript(s)
 	rs.highEntropy(l.Text)
 	return rs.out
 }
@@ -56,8 +57,19 @@ func structural(l Layer, s Script) []Finding {
 // rules collects the findings of one layer.
 type rules struct {
 	layer int
+	weak  bool
 	out   []Finding
 	fired map[string]bool
+}
+
+// weakSuffix ends the message of a finding capped because its layer may
+// never run.
+const weakSuffix = " (found in an argument that may not be executed)"
+
+// assertsExecution lists the rules whose findings say the text runs.
+var assertsExecution = map[string]bool{
+	rulePipeToShell: true, ruleDecodeThenExecute: true, ruleEvalVariable: true,
+	ruleDynamicCommandName: true, ruleHistoryEvasion: true,
 }
 
 func (rs *rules) done(rule string) bool { return rs.fired[rule] }
@@ -70,6 +82,10 @@ func (rs *rules) add(rule string, sev Severity, msg, ev string) {
 		rs.fired = map[string]bool{}
 	}
 	rs.fired[rule] = true
+	if rs.weak && assertsExecution[rule] {
+		sev = min(sev, Medium)
+		msg += weakSuffix
+	}
 	rs.out = append(rs.out, Finding{Rule: rule, Severity: sev, Message: msg, Layer: rs.layer, Evidence: evidence(ev)})
 }
 
@@ -82,7 +98,10 @@ func (rs *rules) pipeline(p []Cmd) {
 		return
 	}
 	base := baseName(last.Name)
-	if !rs.done(rulePipeToShell) {
+	// source loading what a local tool prints is routine; only a fetched
+	// script counts.
+	sourced := base == "source" || base == "."
+	if !rs.done(rulePipeToShell) && (!sourced || slices.ContainsFunc(p[:len(p)-1], isFetcher)) {
 		rs.add(rulePipeToShell, High, "pipeline output is run by "+base, renderPipeline(p))
 	}
 	if rs.done(ruleDecodeThenExecute) {
@@ -230,24 +249,81 @@ func runsDecoded(c *Cmd, base string) (string, bool) {
 		return base + " runs decoded data", true
 	}
 	if c.doc.decoded && runsStdin(c) {
-		return base + " runs decoded data from a here-document", true
+		return base + " runs decoded data from its standard input", true
+	}
+	if i, joined, ok := remoteCommand(c, base); ok {
+		if !joined {
+			return base + " runs decoded data elsewhere", c.argInfo(i).decoded
+		}
+		for ; i < len(c.args); i++ {
+			if c.args[i].decoded {
+				return base + " runs decoded data elsewhere", true
+			}
+		}
 	}
 	return "", false
 }
 
+// remoteCommand finds the command that ssh, or docker, podman or kubectl
+// exec, runs elsewhere: the index of its first word, and whether the
+// words are joined into a string a shell reads, as ssh does, rather than
+// run as a program and its arguments.
+func remoteCommand(c *Cmd, base string) (int, bool, bool) {
+	ws := argWords(c)
+	switch base {
+	case "ssh":
+		if ops := operands(ws, "bcDEeFIiJLlmOopQRSWw"); len(ops) > 1 {
+			return ops[1].pos, true, true
+		}
+	case "docker", "podman":
+		if len(ws) > 0 && ws[0].val == "exec" {
+			if ops := operands(ws[1:], "euw"); len(ops) > 1 {
+				return ops[1].pos, false, true
+			}
+		}
+	case "kubectl":
+		if len(ws) > 0 && ws[0].val == "exec" {
+			for j, w := range ws {
+				if w.val == "--" && j+1 < len(ws) {
+					return j + 1, false, true
+				}
+			}
+			if ops := operands(ws[1:], "cn"); len(ops) > 1 {
+				return ops[1].pos, false, true
+			}
+		}
+	}
+	return 0, false, false
+}
+
 // runsSubstitution reports an interpreter whose whole program is the
 // output of a command or process substitution, as in bash <(curl ...) or
-// sh -c "$(curl ...)". source and eval are left out: loading what a tool
-// prints, as in source <(kubectl completion bash), is routine.
+// sh -c "$(curl ...)", and a remote command that is. eval is left out,
+// and source counts only when the output was fetched from the network:
+// loading what a local tool prints, as in eval "$(ssh-agent -s)" or
+// source <(kubectl completion bash), is routine.
 func runsSubstitution(c *Cmd, base string) bool {
 	if base == "source" || base == "." {
-		return false
+		i, ok := program(c, base)
+		return ok && c.argInfo(i).fetched || c.doc.fetched && runsStdin(c)
 	}
 	if i, ok := program(c, base); ok && c.argInfo(i).subst {
 		return true
 	}
+	if i, _, ok := remoteCommand(c, base); ok && c.argInfo(i).subst {
+		return true
+	}
 	return c.doc.subst && runsStdin(c)
 }
+
+// fetchers download data or talk to a remote host.
+var fetchers = map[string]bool{
+	"curl": true, "wget": true, "fetch": true, "aria2c": true, "http": true, "https": true,
+	"nc": true, "ncat": true, "socat": true, "ssh": true, "scp": true, "ftp": true, "tftp": true,
+	"lwp-download": true,
+}
+
+func isFetcher(c Cmd) bool { return fetchers[baseName(c.Name)] }
 
 // isDecoder reports a command that decodes or decompresses its input:
 // base64, base32 or basenc with -d, xxd -r, openssl with -d, gunzip, zcat
@@ -281,9 +357,9 @@ func isDecoder(c Cmd) bool {
 func evadesHistory(c *Cmd, base string) bool {
 	for _, a := range c.Assigns {
 		name, val, _ := strings.Cut(a, "=")
-		switch strings.TrimSuffix(name, "+") {
+		switch name {
 		case "HISTSIZE", "HISTFILESIZE":
-			if val != "" && strings.Trim(val, "0") == "" {
+			if isZero(val) {
 				return true
 			}
 		case "HISTFILE":
@@ -311,29 +387,83 @@ func evadesHistory(c *Cmd, base string) bool {
 	return false
 }
 
-// hiddenUnicode looks for characters that hide what a command name, path
-// or assignment says: format characters, which are invisible and include
-// the bidirectional controls, and runs of letters that mix Latin with
-// Cyrillic or Greek, which look like plain ASCII.
-func (rs *rules) hiddenUnicode(s Script) {
+// isZero reports a value bash reads as the integer zero: blanks around an
+// optional sign and one or more zeros.
+func isZero(v string) bool {
+	v = strings.Trim(v, " \t")
+	if v != "" && (v[0] == '+' || v[0] == '-') {
+		v = v[1:]
+	}
+	return v != "" && strings.Trim(v, "0") == ""
+}
+
+// invisible looks for format characters in the text: they are invisible,
+// and include the bidirectional controls that make text read differently
+// from how it runs. Zero-width joiners between non-ASCII characters, as in
+// emoji sequences, and tag characters after a flag are how those are
+// written and are left alone.
+func (rs *rules) invisible(text string) {
+	prev := rune(0)
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r >= utf8.RuneSelf && unicode.Is(unicode.Cf, r) && !joins(text, i, size, prev, r) {
+			what := fmt.Sprintf("invisible character U+%04X", r)
+			if isBidiControl(r) {
+				what = fmt.Sprintf("bidirectional control character U+%04X", r)
+			}
+			rs.add(ruleHiddenUnicode, High, what+" in the command", strconv.Quote(around(text, i, size)))
+			return
+		}
+		prev = r
+		i += size
+	}
+}
+
+func joins(text string, i, size int, prev, r rune) bool {
+	switch {
+	case r == 0x200C || r == 0x200D:
+		next, _ := utf8.DecodeRuneInString(text[i+size:])
+		return prev >= utf8.RuneSelf && next >= utf8.RuneSelf && next != utf8.RuneError
+	case r >= 0xE0020 && r <= 0xE007F:
+		return prev == 0x1F3F4 || prev >= 0xE0020 && prev <= 0xE007F
+	}
+	return false
+}
+
+// around is the text near the character at i, for evidence.
+func around(text string, i, size int) string {
+	start, end := max(0, i-40), min(len(text), i+size+40)
+	for start < i && !utf8.RuneStart(text[start]) {
+		start++
+	}
+	for end < len(text) && !utf8.RuneStart(text[end]) {
+		end++
+	}
+	return text[start:end]
+}
+
+// mixedScript looks for words that mix Latin with Cyrillic or Greek
+// letters, which look like plain ASCII, in command names, paths,
+// redirection targets and assignments.
+func (rs *rules) mixedScript(s Script) {
 	for _, p := range s.Pipelines {
 		for i := range p {
 			c := &p[i]
-			if rs.hidden(c.Name, "a command name") {
+			if rs.mixed(c.Name, "a command name") {
 				return
 			}
 			for _, a := range c.Args {
-				if isPathLike(a) && rs.hidden(a, "a path") {
+				if isPathLike(a) && rs.mixed(a, "a path") {
 					return
 				}
 			}
 			for _, r := range c.Redirects {
-				if rs.hidden(r.Target, "a redirection target") {
+				if rs.mixed(r.Target, "a redirection target") {
 					return
 				}
 			}
 			for _, a := range c.Assigns {
-				if rs.hidden(a, "an assignment") {
+				if rs.mixed(a, "an assignment") {
 					return
 				}
 			}
@@ -341,27 +471,27 @@ func (rs *rules) hiddenUnicode(s Script) {
 	}
 }
 
-// hiddenInText is hiddenUnicode for program text in another language: it
-// checks the path-like tokens, split at whitespace and quotes.
-func (rs *rules) hiddenInText(text string) {
+// mixedScriptInText is mixedScript for program text in another language:
+// it checks the path-like tokens, split at whitespace and quotes.
+func (rs *rules) mixedScriptInText(text string) {
 	start := 0
 	for i := 0; i <= len(text); i++ {
 		if i < len(text) && !isSpace(text[i]) && strings.IndexByte("'\"`", text[i]) < 0 {
 			continue
 		}
-		if tok := text[start:i]; isPathLike(tok) && rs.hidden(tok, "a path") {
+		if tok := text[start:i]; isPathLike(tok) && rs.mixed(tok, "a path") {
 			return
 		}
 		start = i + 1
 	}
 }
 
-func (rs *rules) hidden(v, where string) bool {
-	what, ok := hiddenChars(v)
-	if ok {
-		rs.add(ruleHiddenUnicode, High, what+" in "+where, strconv.Quote(evidence(v)))
+func (rs *rules) mixed(v, where string) bool {
+	if rs.done(ruleHiddenUnicode) || !mixesScripts(v) {
+		return rs.done(ruleHiddenUnicode)
 	}
-	return ok
+	rs.add(ruleHiddenUnicode, High, "a word mixing Latin, Cyrillic or Greek letters in "+where, strconv.Quote(evidence(v)))
+	return true
 }
 
 func isPathLike(s string) bool {
@@ -374,11 +504,11 @@ const (
 	scriptGreek
 )
 
-// hiddenChars describes the first hiding character or mixed-script run
-// of letters in s. Any other character ends a run, so "Отчет_final.docx"
-// is three runs in one script each, while "сurl" with a Cyrillic с is one
-// mixed run.
-func hiddenChars(s string) (string, bool) {
+// mixesScripts reports a run of letters in s that mixes Latin with
+// Cyrillic or Greek. Any other character ends a run, so
+// "Отчет_final.docx" is three runs in one script each, while "сurl" with a
+// Cyrillic с is one mixed run.
+func mixesScripts(s string) bool {
 	scripts := 0
 	for _, r := range s {
 		switch {
@@ -386,11 +516,6 @@ func hiddenChars(s string) (string, bool) {
 			scripts |= scriptLatin
 		case r < utf8.RuneSelf:
 			scripts = 0
-		case unicode.Is(unicode.Cf, r):
-			if isBidiControl(r) {
-				return fmt.Sprintf("bidirectional control character U+%04X", r), true
-			}
-			return fmt.Sprintf("invisible character U+%04X", r), true
 		case unicode.Is(unicode.Latin, r):
 			scripts |= scriptLatin
 		case unicode.Is(unicode.Cyrillic, r):
@@ -401,10 +526,10 @@ func hiddenChars(s string) (string, bool) {
 			scripts = 0
 		}
 		if scripts&(scripts-1) != 0 {
-			return "a word mixing Latin, Cyrillic or Greek letters", true
+			return true
 		}
 	}
-	return "", false
+	return false
 }
 
 func isBidiControl(r rune) bool {
