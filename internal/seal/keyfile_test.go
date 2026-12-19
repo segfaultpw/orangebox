@@ -1,0 +1,173 @@
+package seal
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+)
+
+func TestSaveLoadRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "seal.key")
+	want := State{Seq: 0x0102030405060708, Key: fixedKey(0xAB)}
+	if err := SaveState(path, want); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != 44 {
+		t.Fatalf("size = %d, want 44", fi.Size())
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o, want 600", fi.Mode().Perm())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(raw, []byte("OBX1")) {
+		t.Fatalf("missing magic, got %q", raw[:4])
+	}
+	if !bytes.Equal(raw[4:12], []byte{1, 2, 3, 4, 5, 6, 7, 8}) {
+		t.Fatalf("seq is not big-endian: %x", raw[4:12])
+	}
+	got, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("round trip = %+v, want %+v", got, want)
+	}
+}
+
+func TestLoadMissingReturnsErrNoKey(t *testing.T) {
+	_, err := LoadState(filepath.Join(t.TempDir(), "absent.key"))
+	if !errors.Is(err, ErrNoKey) {
+		t.Fatalf("err = %v, want ErrNoKey", err)
+	}
+}
+
+func TestLoadRejectsBadMagicOrLength(t *testing.T) {
+	good := make([]byte, 44)
+	copy(good, "OBX1")
+	badMagic := append([]byte(nil), good...)
+	badMagic[0] = 'X'
+	cases := map[string][]byte{
+		"bad magic": badMagic,
+		"short":     good[:43],
+		"long":      append(append([]byte(nil), good...), 0),
+		"empty":     {},
+	}
+	for name, data := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "seal.key")
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadState(path)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if errors.Is(err, ErrNoKey) {
+				t.Fatal("a corrupt file must not be reported as a missing key")
+			}
+		})
+	}
+}
+
+func TestSaveOverwritesInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "seal.key")
+	if err := SaveState(path, State{Seq: 1, Key: fixedKey(1)}); err != nil {
+		t.Fatal(err)
+	}
+	before := inode(t, path)
+	if err := SaveState(path, State{Seq: 2, Key: fixedKey(2)}); err != nil {
+		t.Fatal(err)
+	}
+	if after := inode(t, path); after != before {
+		t.Fatalf("inode changed from %d to %d", before, after)
+	}
+	got, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (State{Seq: 2, Key: fixedKey(2)}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := fixedKey(1)
+	if bytes.Contains(raw, oldKey[:]) {
+		t.Fatal("old key bytes are still present in the file")
+	}
+	if len(raw) != 44 {
+		t.Fatalf("size = %d, want 44", len(raw))
+	}
+}
+
+func TestSaveRepairsShortExistingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "seal.key")
+	if err := os.WriteFile(path, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveState(path, State{Seq: 3, Key: fixedKey(3)}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (State{Seq: 3, Key: fixedKey(3)}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestSaveTrimsOversizedExistingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "seal.key")
+	if err := os.WriteFile(path, bytes.Repeat([]byte{'z'}, 100), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveState(path, State{Seq: 4, Key: fixedKey(4)}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (State{Seq: 4, Key: fixedKey(4)}); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestSaveFailsWhenDirectoryMissing(t *testing.T) {
+	err := SaveState(filepath.Join(t.TempDir(), "nope", "seal.key"), State{})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+}
+
+func TestLoadFailsOnUnreadablePath(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := LoadState(dir); err == nil || errors.Is(err, ErrNoKey) {
+		t.Fatalf("err = %v, want a read error", err)
+	}
+}
+
+func inode(t *testing.T, path string) uint64 {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("no stat_t available")
+	}
+	return st.Ino
+}
