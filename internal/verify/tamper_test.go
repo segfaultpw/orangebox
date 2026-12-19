@@ -421,7 +421,6 @@ func TestCheckpointsStayBounded(t *testing.T) {
 	}
 }
 
-// runQuickly fails the test instead of hanging when Run does not return.
 func runQuickly(t *testing.T, o Options) Report {
 	t.Helper()
 	type result struct {

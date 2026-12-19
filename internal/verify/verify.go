@@ -48,9 +48,10 @@ type Options struct {
 	Now       func() time.Time // time.Now when nil
 	// MaxRatchet caps the ratchet steps spent on seqs the log does not hold
 	// in order: the start of a pruned history, later jumps ahead, and seqs
-	// that go backwards. Consecutive entries cost nothing from it, so an
-	// honest log whose history starts at or below MaxRatchet + 1 always
-	// verifies. A log that needs more fails, because anyone who can write
+	// that go backwards. Consecutive entries cost nothing from it. An honest
+	// log verifies when its history starts at or below MaxRatchet + 1 and the
+	// seqs it skips (key-ahead recovery after a crash, garbled lines) fit in
+	// what remains. A log that needs more fails, because anyone who can write
 	// the log could otherwise make verification run for years.
 	// DefaultMaxRatchet when zero.
 	MaxRatchet uint64
@@ -62,6 +63,16 @@ type Gap struct {
 	AfterSeq uint64
 	From, To time.Time
 	Clean    bool
+}
+
+// ClockStep is a backward step in time from entry AfterSeq (time From) to the
+// next entry (time To) of more than three heartbeats. Gaps are measured from
+// the latest time seen, so one entry with a far-future time, such as after a
+// clock that stepped forward and was corrected, hides every gap from To until
+// real time passes From. The step marks where that blind window starts.
+type ClockStep struct {
+	AfterSeq uint64
+	From, To time.Time
 }
 
 // Break is one place where the hash chain does not hold. Seq is the entry
@@ -107,8 +118,11 @@ type Report struct {
 	MACBudgetExhaustedAt uint64
 	MACBudgetReason      string
 
-	Gaps   []Gap
-	Rekeys []uint64 // seqs of rekey entries
+	Gaps []Gap
+	// ClockSteps lists every backward step of more than three heartbeats. It
+	// does not affect OK.
+	ClockSteps []ClockStep
+	Rekeys     []uint64 // seqs of rekey entries
 }
 
 // OK reports whether the chain holds and, when MACs were checked, all of
@@ -247,8 +261,13 @@ func (v *verifier) chainBreak(seq uint64, reason string) {
 }
 
 // Gaps are measured from the latest time seen, so a clock that steps back
-// and is then corrected does not look like lost time.
+// and is then corrected does not look like lost time. The price is that a
+// far-future entry hides gaps until real time passes it, which is why backward
+// steps are reported as ClockSteps.
 func (v *verifier) observeTime(b entry.Body, ts time.Time) {
+	if v.timed && v.r.LastTS.Sub(ts) > v.maxPause {
+		v.r.ClockSteps = append(v.r.ClockSteps, ClockStep{AfterSeq: v.timeSeq, From: v.r.LastTS, To: ts})
+	}
 	switch {
 	case !v.timed:
 		v.r.FirstTS, v.maxTS = ts, ts

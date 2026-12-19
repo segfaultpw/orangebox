@@ -269,6 +269,9 @@ func TestBackwardsClockIsNotAGapOrBreak(t *testing.T) {
 	if len(r.Gaps) != 0 {
 		t.Fatalf("gaps = %+v, want none", r.Gaps)
 	}
+	if len(r.ClockSteps) != 1 {
+		t.Fatalf("clock steps = %+v, want the one-hour step back", r.ClockSteps)
+	}
 	if !r.LastTS.Equal(ts(t, later[2])) || !r.LastTS.Before(r.FirstTS) {
 		t.Fatalf("LastTS = %v, want the last entry's time %s, before FirstTS %v", r.LastTS, later[2].TS, r.FirstTS)
 	}
@@ -598,5 +601,50 @@ func TestClockStepBackThenForwardIsNotAGap(t *testing.T) {
 	}
 	if !r.Gaps[0].From.After(ts(t, before[2])) {
 		t.Fatalf("first gap %+v is measured from before the correction", r.Gaps[0])
+	}
+}
+
+func TestFarFutureEntryIsReportedAsClockStep(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(2)
+	before := l.add(entry.KindHeartbeat)
+	l.clk.Advance(30 * 24 * time.Hour)
+	future := l.add(entry.KindEvent)
+	l.clk.Advance(-30 * 24 * time.Hour)
+	back := l.add(entry.KindEvent)
+	l.clk.Advance(2 * time.Hour)
+	l.events(1)
+	l.close()
+
+	r := l.verify(l.root)
+	if !r.OK() {
+		t.Fatalf("a clock step must not fail verification: %+v", r)
+	}
+	want := []ClockStep{{AfterSeq: future.Seq, From: ts(t, future), To: ts(t, back)}}
+	if !slices.EqualFunc(r.ClockSteps, want, func(x, y ClockStep) bool {
+		return x.AfterSeq == y.AfterSeq && x.From.Equal(y.From) && x.To.Equal(y.To)
+	}) {
+		t.Fatalf("clock steps = %+v, want %+v", r.ClockSteps, want)
+	}
+	if len(r.Gaps) != 1 || r.Gaps[0].AfterSeq != before.Seq || !r.Gaps[0].To.Equal(ts(t, future)) {
+		t.Fatalf("gaps = %+v, want only the forward jump to the far-future entry; the 2h pause after the step is hidden", r.Gaps)
+	}
+}
+
+func TestOnlySteppingBackMoreThanThreeHeartbeatsIsAClockStep(t *testing.T) {
+	l := newLog(t, 0)
+	l.events(2)
+	l.clk.Advance(-3*DefaultHeartbeat - time.Second)
+	exact := l.add(entry.KindEvent)
+	l.clk.Advance(-3*DefaultHeartbeat - time.Second - time.Nanosecond)
+	over := l.add(entry.KindEvent)
+	l.close()
+	if ts(t, exact).Sub(ts(t, over)) <= 3*DefaultHeartbeat {
+		t.Fatal("test setup: second step must exceed three heartbeats")
+	}
+
+	r := l.verify(l.root)
+	if len(r.ClockSteps) != 1 || r.ClockSteps[0].AfterSeq != exact.Seq || !r.ClockSteps[0].To.Equal(ts(t, over)) {
+		t.Fatalf("clock steps = %+v, want only the step to seq %d", r.ClockSteps, over.Seq)
 	}
 }
