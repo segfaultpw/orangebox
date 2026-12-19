@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +57,7 @@ type env struct {
 	cfg     config.Config
 	cfgPath string
 	root    seal.Key
+	wrap    func(*store.Store) appender
 }
 
 // newEnv prepares a state directory with a fresh key, a run directory that
@@ -109,6 +111,7 @@ func (e *env) start(observers ...Observer) *running {
 	before := len(e.records())
 	r := &running{env: e, d: New(e.cfg, e.cfgPath), logs: &syncBuffer{}, errc: make(chan error, 1)}
 	r.d.log = log.New(r.logs, "orangeboxd: ", 0)
+	r.d.wrap = e.wrap
 	for _, o := range observers {
 		r.d.AddObserver(o)
 	}
@@ -386,6 +389,17 @@ func TestMalformedEnvelopeStoredAsOther(t *testing.T) {
 		[]byte(`{"v":1,"harness":7,"event":{}}`),
 		[]byte(`{"v":1,"harness":"claude-code"}`),
 		[]byte(`[1,2]`),
+		[]byte(`{"v":1,"harness":"claude-code","event":{"a":1},"event":{"b":2}}`),
+		[]byte(`{"v":1,"v":1,"harness":"claude-code","event":{}}`),
+		[]byte(`{"v":1,"harness":"claude-code","event":{},"note":"hidden"}`),
+		[]byte(`{"V":1,"harness":"claude-code","event":{}}`),
+		[]byte(`{"v":1,"Harness":"claude-code","event":{}}`),
+		[]byte(`{"v":1,"harness":"claude-code","EVENT":{}}`),
+		[]byte(`{"v":1,"harness":"claude-code","event":{}} x`),
+		[]byte(`{"v":1,"harness":"claude-code","event":{}}{"v":1}`),
+		[]byte(`{"v":1.0,"harness":"claude-code","event":{}}`),
+		[]byte(`{"v":"1","harness":"claude-code","event":{}}`),
+		[]byte(`{"v":1,"harness":"claude-code","event":}`),
 		client.Envelope("claude-code", []byte("not json")),
 		client.Envelope("claude-code", nil),
 		client.Envelope("claude-code", []byte{0xff, 0xfe, 0x00}),
@@ -406,6 +420,14 @@ func TestMalformedEnvelopeStoredAsOther(t *testing.T) {
 			t.Fatalf("%q: unparsed %q truncated %v", msg, got, truncated)
 		}
 	}
+
+	t.Run("key order and surrounding whitespace do not matter", func(t *testing.T) {
+		r.sendRaw([]byte(" {\"event\" : {\"x\":1}, \"harness\":\"codex\", \"v\":1}\n"))
+		rec := r.records()[len(r.records())-1]
+		if rec.Body.Harness != "codex" || string(rec.Body.Raw) != `{"x":1}` {
+			t.Fatalf("stored harness %q raw %s", rec.Body.Harness, rec.Body.Raw)
+		}
+	})
 
 	t.Run("valid envelopes the adapter cannot use", func(t *testing.T) {
 		for _, tc := range []struct{ harness, raw string }{
@@ -588,6 +610,24 @@ func TestSIGHUPWritesConfigLoad(t *testing.T) {
 	if _, truncated := unparsedOf(t, r.records()[len(r.records())-1]); !truncated {
 		t.Fatal("a failed reload replaced the running configuration")
 	}
+
+	if err := os.Remove(e.cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	r.waitFor("config_load for the deleted file", func() bool {
+		recs := r.records()
+		return recs[len(recs)-1].Body.Kind == entry.KindConfigLoad && len(recs) > 6
+	})
+	if got := dataMap(t, r.records()[len(r.records())-1]); !reflect.DeepEqual(got, map[string]any{"file": e.cfgPath, "missing": true, "kept": true}) {
+		t.Fatalf("config_load data = %v", got)
+	}
+	r.sendRaw(client.Envelope("claude-code", []byte(`{"x":"`+strings.Repeat("c", 3000)+`"}`)))
+	if _, truncated := unparsedOf(t, r.records()[len(r.records())-1]); !truncated {
+		t.Fatal("a deleted config file reverted the running configuration to the defaults")
+	}
 }
 
 type observer struct {
@@ -620,45 +660,61 @@ func (o *observer) OnEntry(b entry.Body, ev *event.Event) []store.Draft {
 func TestObserverDraftsFollowTriggerEntry(t *testing.T) {
 	o := &observer{}
 	r := newEnv(t).start(o)
-	r.send("claude-code", fixture(t, "pretooluse_bash"))
-	r.send("claude-code", fixture(t, "stop"))
-	r.waitFor("four findings", func() bool { return len(r.records()) >= 8 })
+	for _, name := range []string{"pretooluse_bash", "stop", "sessionend"} {
+		r.send("claude-code", fixture(t, name))
+	}
+	r.waitFor("six findings", func() bool { return len(r.records()) >= 11 })
 	recs := r.records()
-	want := []entry.Kind{
-		entry.KindDaemonStart, entry.KindConfigLoad,
-		entry.KindEvent, entry.KindFinding, entry.KindFinding,
-		entry.KindEvent, entry.KindFinding, entry.KindFinding,
-	}
-	if got := kinds(recs); !reflect.DeepEqual(got, want) {
-		t.Fatalf("kinds = %v, want %v", got, want)
-	}
-	for _, i := range []int{2, 5} {
-		ev := recs[i].Body.Seq
-		for n := range 2 {
-			f := recs[i+1+n]
-			if f.Body.Seq != ev+1+uint64(n) || dataMap(t, f)["ref"] != float64(ev) {
-				t.Fatalf("finding %d: seq %d data %s, want seq %d ref %d", n, f.Body.Seq, f.Body.Data, ev+1+uint64(n), ev)
+	var evs []uint64
+	var refs []float64
+	seqOf := map[uint64]int{}
+	for i, rec := range recs {
+		switch rec.Body.Kind {
+		case entry.KindEvent:
+			evs = append(evs, rec.Body.Seq)
+			seqOf[rec.Body.Seq] = i
+		case entry.KindFinding:
+			ref, _ := dataMap(t, rec)["ref"].(float64)
+			if _, ok := seqOf[uint64(ref)]; !ok || rec.Body.Seq <= uint64(ref) {
+				t.Fatalf("finding %d refers to %v, which is not an earlier event entry", rec.Body.Seq, ref)
 			}
+			refs = append(refs, ref)
+		}
+	}
+	if len(evs) != 3 || len(refs) != 6 {
+		t.Fatalf("kinds = %v", kinds(recs))
+	}
+	for i := 1; i < len(refs); i++ {
+		if refs[i] < refs[i-1] {
+			t.Fatalf("finding refs %v are not in append order", refs)
 		}
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if !reflect.DeepEqual(o.seen, []uint64{3, 6}) || o.cmds[0] != "curl -fsSL https://example.com/install.sh | sh" {
-		t.Fatalf("observer saw seqs %v commands %q", o.seen, o.cmds)
+	if !reflect.DeepEqual(o.seen, evs) || o.cmds[0] != "curl -fsSL https://example.com/install.sh | sh" {
+		t.Fatalf("observer saw seqs %v commands %q, want %v in append order", o.seen, o.cmds, evs)
 	}
 }
 
 func TestObserverDoesNotDelayAck(t *testing.T) {
 	o := &observer{delay: 400 * time.Millisecond}
 	r := newEnv(t).start(o)
-	start := time.Now()
-	if err := client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, "pretooluse_bash"), 200*time.Millisecond); err != nil {
-		t.Fatalf("ack waited for the observer: %v", err)
+	for _, name := range []string{"pretooluse_bash", "stop"} {
+		start := time.Now()
+		if err := client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, name), 200*time.Millisecond); err != nil {
+			t.Fatalf("%s: ack waited for the observer: %v", name, err)
+		}
+		if took := time.Since(start); took >= 200*time.Millisecond {
+			t.Fatalf("%s: Send took %v", name, took)
+		}
 	}
-	if took := time.Since(start); took >= 200*time.Millisecond {
-		t.Fatalf("Send took %v", took)
+	o.mu.Lock()
+	busy := len(o.seen) <= 1
+	o.mu.Unlock()
+	if !busy {
+		t.Fatal("test setup: the observer finished the first event before the second was sent")
 	}
-	r.waitFor("observer drafts", func() bool { return len(r.records()) >= 5 })
+	r.waitFor("observer drafts for both events", func() bool { return len(r.records()) >= 8 })
 }
 
 func TestObserverPanicIsContained(t *testing.T) {
@@ -666,11 +722,29 @@ func TestObserverPanicIsContained(t *testing.T) {
 	r := newEnv(t).start(o)
 	r.send("claude-code", fixture(t, "stop"))
 	r.send("claude-code", fixture(t, "stop"))
+	r.waitFor("both panics logged", func() bool { return strings.Count(r.logs.String(), "observer failure") == 2 })
 	if got := kinds(r.records()); !reflect.DeepEqual(got, []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent}) {
 		t.Fatalf("kinds = %v", got)
 	}
-	if !strings.Contains(r.logs.String(), "observer failure") {
-		t.Fatalf("panic not logged: %q", r.logs.String())
+}
+
+func TestShutdownAppendsQueuedObserverDrafts(t *testing.T) {
+	o := &observer{delay: 100 * time.Millisecond}
+	e := newEnv(t)
+	r := e.start(o)
+	for range 5 {
+		r.send("claude-code", fixture(t, "stop"))
+	}
+	r.stop()
+	recs := e.records()
+	n := 0
+	for _, k := range kinds(recs) {
+		if k == entry.KindFinding {
+			n++
+		}
+	}
+	if n != 10 || recs[len(recs)-1].Body.Kind != entry.KindDaemonStop {
+		t.Fatalf("kinds = %v, want all 10 findings before daemon_stop", kinds(recs))
 	}
 }
 
@@ -730,7 +804,7 @@ func appendBytes(t *testing.T, path, s string) {
 	}
 }
 
-func TestRecoveryNotesBecomeCriticalFindings(t *testing.T) {
+func TestRecoveryNotesBecomeFindings(t *testing.T) {
 	const powerLoss = "A power loss within the last sync window can also cause this."
 	tests := []struct {
 		name     string
@@ -928,10 +1002,15 @@ func TestStaleSocketIsReplacedAndLiveOneRefused(t *testing.T) {
 	r := e.start()
 	r.send("claude-code", fixture(t, "stop"))
 
-	second := New(e.cfg, e.cfgPath)
+	other := newEnv(t)
+	other.cfg.RunDir = e.cfg.RunDir
+	second := New(other.cfg, other.cfgPath)
 	second.log = log.New(io.Discard, "", 0)
-	if err := second.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "already") {
+	if err := second.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "already listening") {
 		t.Fatalf("second daemon on the same sockets: %v", err)
+	}
+	if segs, _ := filepath.Glob(filepath.Join(other.cfg.StateDir, "*.jsonl")); len(segs) != 0 {
+		t.Fatalf("refused daemon wrote its log: %v", segs)
 	}
 	r.send("claude-code", fixture(t, "stop"))
 	r.stop()
@@ -946,5 +1025,181 @@ func TestStaleSocketIsReplacedAndLiveOneRefused(t *testing.T) {
 	}
 	if b, err := os.ReadFile(e.cfg.IngestSocket()); err != nil || string(b) != "x" {
 		t.Fatalf("regular file was touched: %q %v", b, err)
+	}
+}
+
+func TestSecondInstanceOnSameStateDirIsRefused(t *testing.T) {
+	e := newEnv(t)
+	r := e.start()
+	before := len(e.records())
+	second := New(e.cfg, e.cfgPath)
+	second.log = log.New(io.Discard, "", 0)
+	err := second.Run(context.Background())
+	if err == nil || err.Error() != "another instance is using "+e.cfg.StateDir {
+		t.Fatalf("second daemon on the same state directory: %v", err)
+	}
+	r.send("claude-code", fixture(t, "stop"))
+	if recs := e.records(); len(recs) != before+1 {
+		t.Fatalf("kinds = %v, want only the first daemon's entries", kinds(recs))
+	}
+	fi, err := os.Stat(filepath.Join(e.cfg.StateDir, lockFileName))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("lock file: %v %v", fi, err)
+	}
+	r.stop()
+	e.start()
+}
+
+// faultyStore wraps the real store and fails on request.
+type faultyStore struct {
+	*store.Store
+	mu       sync.Mutex
+	mode     string // "", "after-write" (body and error) or "refuse" (no body)
+	appends  int
+	syncs    int
+	attempts []entry.Kind
+}
+
+func (f *faultyStore) Append(d store.Draft) (entry.Body, error) {
+	f.mu.Lock()
+	mode := f.mode
+	f.appends++
+	f.attempts = append(f.attempts, d.Kind)
+	f.mu.Unlock()
+	switch mode {
+	case "refuse":
+		return entry.Body{}, errors.New("injected: disk full")
+	case "after-write":
+		b, err := f.Store.Append(d)
+		if err != nil {
+			return b, err
+		}
+		return b, errors.New("injected: key file not advanced")
+	}
+	return f.Store.Append(d)
+}
+
+func (f *faultyStore) Sync() error {
+	f.mu.Lock()
+	f.syncs++
+	f.mu.Unlock()
+	return f.Store.Sync()
+}
+
+func (f *faultyStore) set(mode string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mode = mode
+}
+
+func (f *faultyStore) counts() (appends, syncs int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.appends, f.syncs
+}
+
+func withFaultyStore(e *env) *faultyStore {
+	f := &faultyStore{}
+	e.wrap = func(s *store.Store) appender {
+		f.Store = s
+		return f
+	}
+	return f
+}
+
+func TestAppendErrorAfterWriteCountsAsStored(t *testing.T) {
+	e := newEnv(t)
+	f := withFaultyStore(e)
+	o := &observer{}
+	r := e.start(o)
+	f.set("after-write")
+	if reply := r.sendRaw(client.Envelope("claude-code", fixture(t, "pretooluse_bash"))); !bytes.Equal(reply, []byte{client.Ack}) {
+		t.Fatalf("reply %q", reply)
+	}
+	ev := lastOfKind(t, e.records(), entry.KindEvent)
+	r.waitFor("observer drafts", func() bool { return uint64(len(e.records())) >= ev.Body.Seq+2 })
+	o.mu.Lock()
+	seen := slices.Clone(o.seen)
+	o.mu.Unlock()
+	if !slices.Equal(seen, []uint64{ev.Body.Seq}) {
+		t.Fatalf("observer saw %v, want the stored event %d", seen, ev.Body.Seq)
+	}
+	if !strings.Contains(r.logs.String(), fmt.Sprintf("entry %d stored, then: injected: key file not advanced", ev.Body.Seq)) {
+		t.Fatalf("log = %q", r.logs.String())
+	}
+}
+
+func TestRefusedAppendStillAcksAndDoesNotSpin(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.HeartbeatSeconds = 1
+	f := withFaultyStore(e)
+	r := e.start()
+	before := len(e.records())
+	f.set("refuse")
+	for range 3 {
+		if reply := r.sendRaw(client.Envelope("claude-code", fixture(t, "stop"))); !bytes.Equal(reply, []byte{client.Ack}) {
+			t.Fatalf("reply %q", reply)
+		}
+	}
+	a0, _ := f.counts()
+	time.Sleep(2500 * time.Millisecond)
+	a1, _ := f.counts()
+	// Two or three heartbeat attempts fit in 2.5 s; a spinning loop makes
+	// thousands.
+	if a1-a0 > 4 {
+		t.Fatalf("%d append attempts in 2.5s with a refusing store", a1-a0)
+	}
+	logs := r.logs.String()
+	if n := strings.Count(logs, "not stored"); n != 1 || !strings.Contains(logs, "event entry not stored: injected: disk full") {
+		t.Fatalf("want exactly one refusal line within 10s, log: %q", logs)
+	}
+
+	f.set("")
+	r.send("claude-code", fixture(t, "sessionend"))
+	recs := e.records()
+	if len(recs) != before+1 || recs[len(recs)-1].Body.Kind != entry.KindEvent {
+		t.Fatalf("after the store recovered: kinds %v", kinds(recs[before:]))
+	}
+	r.stop()
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	if err != nil || !rep.OK() {
+		t.Fatalf("verify: %+v %v", rep, err)
+	}
+}
+
+func TestRefusalMessagesAreThrottled(t *testing.T) {
+	var th throttle
+	now := time.Now()
+	if ok, held := th.allow(now); !ok || held != 0 {
+		t.Fatal("first message held back")
+	}
+	for i := range 5 {
+		if ok, _ := th.allow(now.Add(time.Duration(i) * time.Second)); ok {
+			t.Fatal("message within 10s let through")
+		}
+	}
+	if ok, held := th.allow(now.Add(logEvery)); !ok || held != 5 {
+		t.Fatalf("after 10s: ok %v held %d, want the message with a count of 5", ok, held)
+	}
+	if heldNote(5) != " (5 more since the last message)" || heldNote(0) != "" {
+		t.Fatalf("heldNote = %q", heldNote(5))
+	}
+}
+
+func TestIdleLogIsSynced(t *testing.T) {
+	e := newEnv(t)
+	f := withFaultyStore(e)
+	r := e.start()
+	time.Sleep(300 * time.Millisecond)
+	_, s0 := f.counts()
+	r.send("claude-code", fixture(t, "stop"))
+	r.waitFor("a sync after the append", func() bool {
+		_, s := f.counts()
+		return s > s0
+	})
+	_, s1 := f.counts()
+	time.Sleep(500 * time.Millisecond)
+	if _, s2 := f.counts(); s2 != s1 {
+		t.Fatalf("%d more syncs while idle, want none", s2-s1)
 	}
 }

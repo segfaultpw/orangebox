@@ -1,8 +1,11 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
@@ -13,15 +16,57 @@ import (
 // envelope.
 const unknownHarness = "unknown"
 
-// process stores one request, acks it, then runs the observers, so
-// detection never delays the hook.
+// process stores one request, acks it, then hands the stored event to the
+// observer goroutine, so detection never delays this ack or the next one.
 func (d *Daemon) process(r *request) {
 	dr, ev := d.draft(r)
 	b, ok := d.append(dr)
 	close(r.done)
-	if ok {
-		d.observe(b, &ev)
+	if ok && len(d.observers) > 0 {
+		d.enqueue(observed{b: b, ev: ev})
 	}
+}
+
+// enqueue queues a stored event for the observers. While the queue is full
+// it keeps appending the drafts observers send back, since the observer
+// goroutine may itself be waiting to hand those over.
+func (d *Daemon) enqueue(o observed) {
+	for {
+		select {
+		case d.obsQ <- o:
+			return
+		case drafts := <-d.obsOut:
+			d.appendAll(drafts)
+		}
+	}
+}
+
+// runObservers runs every observer on each queued event, in append order,
+// and sends their drafts to the pipeline goroutine, which owns the store.
+// It closes obsOut once obsQ is closed and empty.
+func (d *Daemon) runObservers() {
+	defer close(d.obsOut)
+	for o := range d.obsQ {
+		var drafts []store.Draft
+		for _, obs := range d.observers {
+			drafts = append(drafts, d.runObserver(obs, o.b, &o.ev)...)
+		}
+		if len(drafts) > 0 {
+			d.obsOut <- drafts
+		}
+	}
+}
+
+// runObserver calls one observer. An observer that panics loses its drafts
+// for this entry, not the daemon.
+func (d *Daemon) runObserver(o Observer, b entry.Body, ev *event.Event) (drafts []store.Draft) {
+	defer func() {
+		if p := recover(); p != nil {
+			d.log.Printf("observer %T panicked on entry %d: %v", o, b.Seq, p)
+			drafts = nil
+		}
+	}()
+	return o.OnEntry(b, ev)
 }
 
 // draft builds the event entry for a request. Nothing is dropped: a message
@@ -56,20 +101,67 @@ func (d *Daemon) eventDraft(peer *entry.Peer, harness string, raw json.RawMessag
 	return store.Draft{Kind: entry.KindEvent, Peer: peer, Harness: harness, Norm: normJSON(ev), Raw: raw}, ev
 }
 
-// parseEnvelope accepts {"v":1,"harness":"<non-empty>","event":<any JSON>}.
+var errNotEnvelope = errors.New("not an envelope")
+
+// parseEnvelope accepts exactly {"v":1,"harness":"<non-empty>","event":<any
+// JSON>}: those three keys in any order, exact case, each once, v the literal
+// 1, and nothing but whitespace after the object. encoding/json alone would
+// match keys case-insensitively, skip unknown keys and let the last
+// duplicate win, so a message could carry content that is never stored.
 func parseEnvelope(msg []byte) (string, json.RawMessage, bool) {
-	var env struct {
-		V       *int            `json:"v"`
-		Harness *string         `json:"harness"`
-		Event   json.RawMessage `json:"event"`
+	harness, ev, err := decodeEnvelope(msg)
+	return harness, ev, err == nil
+}
+
+func decodeEnvelope(msg []byte) (string, json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(msg))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return "", nil, errNotEnvelope
 	}
-	if err := json.Unmarshal(msg, &env); err != nil {
-		return "", nil, false
+	var (
+		harness string
+		ev      json.RawMessage
+		seen    = map[string]bool{}
+	)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return "", nil, err
+		}
+		key, _ := tok.(string)
+		if seen[key] {
+			return "", nil, errNotEnvelope
+		}
+		seen[key] = true
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return "", nil, err
+		}
+		switch key {
+		case "v":
+			if string(val) != "1" {
+				return "", nil, errNotEnvelope
+			}
+		case "harness":
+			if len(val) == 0 || val[0] != '"' || json.Unmarshal(val, &harness) != nil || harness == "" {
+				return "", nil, errNotEnvelope
+			}
+		case "event":
+			ev = val
+		default:
+			return "", nil, errNotEnvelope
+		}
 	}
-	if env.V == nil || *env.V != 1 || env.Harness == nil || *env.Harness == "" || len(env.Event) == 0 {
-		return "", nil, false
+	if _, err := dec.Token(); err != nil {
+		return "", nil, err
 	}
-	return *env.Harness, env.Event, true
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return "", nil, errNotEnvelope
+	}
+	if len(seen) != 3 {
+		return "", nil, errNotEnvelope
+	}
+	return harness, ev, nil
 }
 
 func unparsed(msg []byte, cut bool) json.RawMessage {
@@ -83,24 +175,4 @@ func unparsed(msg []byte, cut bool) json.RawMessage {
 func normJSON(ev event.Event) json.RawMessage {
 	b, _ := json.Marshal(ev) // an Event holds only strings and string slices
 	return b
-}
-
-// observe runs every observer on a stored event and appends their drafts.
-// An observer that panics loses its drafts for this entry, not the daemon.
-func (d *Daemon) observe(b entry.Body, ev *event.Event) {
-	for _, o := range d.observers {
-		for _, dr := range d.runObserver(o, b, ev) {
-			d.append(dr)
-		}
-	}
-}
-
-func (d *Daemon) runObserver(o Observer, b entry.Body, ev *event.Event) (drafts []store.Draft) {
-	defer func() {
-		if p := recover(); p != nil {
-			d.log.Printf("observer %T panicked on entry %d: %v", o, b.Seq, p)
-			drafts = nil
-		}
-	}()
-	return o.OnEntry(b, ev)
 }

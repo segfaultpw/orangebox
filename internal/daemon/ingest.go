@@ -87,6 +87,9 @@ func (d *Daemon) handle(c *net.UnixConn) {
 	if err != nil {
 		d.log.Printf("read from pid %s: %v", pidOf(peer), err)
 	}
+	// A connection that sends nothing carries no event, only the fact that
+	// someone connected, such as a reachability probe; it is acked so the
+	// caller does not wait, and storing it would only add noise.
 	if len(msg) > 0 {
 		r := &request{peer: peer, msg: msg, done: make(chan struct{})}
 		if int64(len(msg)) > limit {

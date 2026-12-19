@@ -32,10 +32,39 @@ import (
 // file.
 var ErrNotInitialized = errors.New("not initialized, run: sudo orangebox init")
 
+const (
+	// lockFileName is the file in the state directory that one daemon holds
+	// an exclusive flock on, because two daemons appending to one log would
+	// fork the chain.
+	lockFileName = "lock"
+	// syncDelay matches the store's sync batching, so the newest entries
+	// reach the disk this soon after an append even when no more follow.
+	syncDelay = 100 * time.Millisecond
+	// observeQueue bounds the events waiting for observers; when it is full
+	// the pipeline waits, so detection is never skipped.
+	observeQueue = 4096
+	// logEvery limits repeated failure messages on stderr.
+	logEvery = 10 * time.Second
+)
+
 // Observer sees every stored event after the client has been acked.
 type Observer interface {
-	// OnEntry returns drafts to append right after the triggering entry.
+	// OnEntry returns drafts to append after the triggering entry.
 	OnEntry(b entry.Body, ev *event.Event) []store.Draft
+}
+
+// appender is the part of *store.Store the daemon uses; tests wrap it to
+// inject failures.
+type appender interface {
+	Append(store.Draft) (entry.Body, error)
+	Sync() error
+	Close() error
+}
+
+// observed is one stored event waiting for the observers.
+type observed struct {
+	b  entry.Body
+	ev event.Event
 }
 
 // Daemon is one run of orangeboxd.
@@ -44,13 +73,37 @@ type Daemon struct {
 	configPath string
 	observers  []Observer
 	log        *log.Logger
+	// wrap, when set, replaces the opened store; tests use it.
+	wrap func(*store.Store) appender
 
-	st         *store.Store
+	st         appender
 	lastAppend time.Time
+	lastBeat   time.Time
+	unsynced   bool
 	msgMax     atomic.Int64
+	refusals   throttle
+	syncErrs   throttle
 
-	reqs  chan *request
-	conns sync.WaitGroup
+	reqs   chan *request
+	conns  sync.WaitGroup
+	obsQ   chan observed
+	obsOut chan []store.Draft
+}
+
+// throttle lets a repeated message through once per logEvery and counts
+// the ones it held back.
+type throttle struct {
+	last time.Time
+	held int
+}
+
+func (t *throttle) allow(now time.Time) (ok bool, held int) {
+	if !t.last.IsZero() && now.Sub(t.last) < logEvery {
+		t.held++
+		return false, 0
+	}
+	held, t.held, t.last = t.held, 0, now
+	return true, held
 }
 
 // New prepares a daemon; Run starts it.
@@ -60,6 +113,8 @@ func New(cfg config.Config, configPath string) *Daemon {
 		configPath: configPath,
 		log:        log.New(os.Stderr, "orangeboxd: ", 0),
 		reqs:       make(chan *request),
+		obsQ:       make(chan observed, observeQueue),
+		obsOut:     make(chan []store.Draft),
 	}
 	d.msgMax.Store(int64(cfg.MessageMaxBytes))
 	return d
@@ -82,12 +137,15 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if _, err := os.Stat(filepath.Join(d.cfg.StateDir, store.KeyFileName)); errors.Is(err, fs.ErrNotExist) {
 		return ErrNotInitialized
 	}
+	unlock, err := lockState(d.cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer signal.Stop(sigs)
 
-	// Listening first makes a second daemon on the same sockets fail before
-	// it opens the log.
 	ls, err := d.listen()
 	if err != nil {
 		return err
@@ -101,6 +159,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return fmt.Errorf("open log: %w", err)
 	}
 	d.st = st
+	if d.wrap != nil {
+		d.st = d.wrap(st)
+	}
+	go d.runObservers()
 	d.startEntries(notes)
 
 	d.conns.Add(2)
@@ -111,6 +173,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	ls.close()
 	d.drain()
+	close(d.obsQ)
+	for drafts := range d.obsOut {
+		d.appendAll(drafts)
+	}
 	d.appendData(entry.KindDaemonStop, struct {
 		Reason string `json:"reason"`
 	}{reason})
@@ -120,18 +186,52 @@ func (d *Daemon) Run(ctx context.Context) error {
 	return nil
 }
 
-// loop serves requests, heartbeats and signals until it is told to stop,
-// and returns why.
+// lockState takes the state directory lock for the daemon's lifetime.
+func lockState(dir string) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(dir, lockFileName), os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // path is inside the configured state directory
+	if err != nil {
+		return nil, fmt.Errorf("open lock file: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil { //nolint:gosec // descriptors fit in an int
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another instance is using %s", dir)
+		}
+		return nil, fmt.Errorf("lock %s: %w", dir, err)
+	}
+	return func() { _ = f.Close() }, nil
+}
+
+// loop serves requests, observer drafts, heartbeats, syncs and signals
+// until it is told to stop, and returns why.
 func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
-	hb := time.NewTimer(d.heartbeat())
+	hb := time.NewTimer(d.untilHeartbeat())
 	defer hb.Stop()
+	syncT := time.NewTimer(syncDelay)
+	syncT.Stop()
+	defer syncT.Stop()
+	armed := false
 	for {
 		select {
 		case r := <-d.reqs:
 			d.process(r)
+		case drafts := <-d.obsOut:
+			d.appendAll(drafts)
 		case <-hb.C:
-			if time.Since(d.lastAppend) >= d.heartbeat() {
+			if d.untilHeartbeat() <= 0 {
+				// The attempt counts even when the store refuses it, so a
+				// broken store gets one heartbeat attempt per interval and
+				// the timer never fires in a tight loop.
+				d.lastBeat = time.Now()
 				d.append(store.Draft{Kind: entry.KindHeartbeat})
+			}
+		case <-syncT.C:
+			armed = false
+			d.unsynced = false
+			if err := d.st.Sync(); err != nil {
+				if ok, held := d.syncErrs.allow(time.Now()); ok {
+					d.log.Printf("sync log: %v%s", err, heldNote(held))
+				}
 			}
 		case s := <-sigs:
 			if s == syscall.SIGHUP {
@@ -142,8 +242,22 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 		case <-ctx.Done():
 			return ctx.Err().Error()
 		}
-		hb.Reset(time.Until(d.lastAppend.Add(d.heartbeat())))
+		hb.Reset(d.untilHeartbeat())
+		if d.unsynced && !armed {
+			syncT.Reset(syncDelay)
+			armed = true
+		}
 	}
+}
+
+// untilHeartbeat is the time left before a heartbeat is due: one interval
+// after the later of the last append and the last heartbeat attempt.
+func (d *Daemon) untilHeartbeat() time.Duration {
+	from := d.lastAppend
+	if d.lastBeat.After(from) {
+		from = d.lastBeat
+	}
+	return time.Until(from.Add(time.Duration(d.cfg.HeartbeatSeconds) * time.Second))
 }
 
 // drain keeps serving requests until every connection handler has finished,
@@ -158,14 +272,12 @@ func (d *Daemon) drain() {
 		select {
 		case r := <-d.reqs:
 			d.process(r)
+		case drafts := <-d.obsOut:
+			d.appendAll(drafts)
 		case <-done:
 			return
 		}
 	}
-}
-
-func (d *Daemon) heartbeat() time.Duration {
-	return time.Duration(d.cfg.HeartbeatSeconds) * time.Second
 }
 
 func (d *Daemon) startEntries(notes []store.RecoveryNote) {
@@ -179,36 +291,43 @@ func (d *Daemon) startEntries(notes []store.RecoveryNote) {
 	for _, n := range notes {
 		d.append(recoveryFinding(n, ref))
 	}
-	d.configLoad()
+	d.configLoad(false)
 }
 
 // configLoad hashes the config file and records the result, a load error
 // included. The returned config is only used by reload and is valid when ok.
-func (d *Daemon) configLoad() (cfg config.Config, ok bool) {
+// On reload a deleted file keeps the running config instead of reverting to
+// the defaults.
+func (d *Daemon) configLoad(reload bool) (cfg config.Config, ok bool) {
 	data := struct {
 		File    string `json:"file"`
 		SHA256  string `json:"sha256,omitempty"`
 		Missing bool   `json:"missing,omitempty"`
+		Kept    bool   `json:"kept,omitempty"`
 		Error   string `json:"error,omitempty"`
 	}{File: d.configPath}
 	cfg, sum, err := config.Load(d.configPath)
+	ok = err == nil
 	switch {
 	case err != nil:
 		data.Error = err.Error()
 		d.log.Printf("load config: %v", err)
 	case sum == [32]byte{}:
 		data.Missing = true
+		if reload {
+			data.Kept, ok = true, false
+		}
 	default:
 		data.SHA256 = hex.EncodeToString(sum[:])
 	}
 	d.appendData(entry.KindConfigLoad, data)
-	return cfg, err == nil
+	return cfg, ok
 }
 
 // reload applies a new config on SIGHUP. Directories and the segment size
 // stay as they were until a restart; on a load error nothing changes.
 func (d *Daemon) reload() {
-	next, ok := d.configLoad()
+	next, ok := d.configLoad(true)
 	if !ok {
 		return
 	}
@@ -228,10 +347,17 @@ func (d *Daemon) append(dr store.Draft) (entry.Body, bool) {
 		return b, false
 	}
 	d.lastAppend = time.Now()
+	d.unsynced = true
 	if err != nil {
 		d.log.Printf("entry %d stored, then: %v", b.Seq, err)
 	}
 	return b, true
+}
+
+func (d *Daemon) appendAll(drafts []store.Draft) {
+	for _, dr := range drafts {
+		d.append(dr)
+	}
 }
 
 func (d *Daemon) appendData(k entry.Kind, v any) (entry.Body, bool) {
@@ -245,7 +371,16 @@ func (d *Daemon) appendData(k entry.Kind, v any) (entry.Body, bool) {
 
 // refused handles a draft the store could not write.
 func (d *Daemon) refused(dr store.Draft, err error) {
-	d.log.Printf("%s entry not stored: %v", dr.Kind, err)
+	if ok, held := d.refusals.allow(time.Now()); ok {
+		d.log.Printf("%s entry not stored: %v%s", dr.Kind, err, heldNote(held))
+	}
+}
+
+func heldNote(held int) string {
+	if held == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (%d more since the last message)", held)
 }
 
 // finding is the Data of a finding entry. Detection defines the same keys.

@@ -213,9 +213,7 @@ func TestHookSilentAndZeroOnEveryFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = l.Close() }()
-		// The 500 ms budget runs from the start of the hook's main function;
-		// starting and reaping the process comes on top of it.
-		assertSilentZero(t, "daemon hung", RunHook(t, fixture, "--harness", "claude-code", "--socket", hung), hookLimit+100*time.Millisecond)
+		assertSilentZero(t, "daemon hung", RunHook(t, fixture, "--harness", "claude-code", "--socket", hung), hookLimit)
 	})
 }
 
@@ -312,6 +310,26 @@ func TestDaemonWithoutKeyExitsWithInitHint(t *testing.T) {
 	if stderr.String() != "orangeboxd: not initialized, run: sudo orangebox init\n" || stdout.Len() != 0 {
 		t.Fatalf("stdout %q stderr %q", stdout.String(), stderr.String())
 	}
+}
+
+func TestSecondDaemonOnSameStateDirExits(t *testing.T) {
+	i := Start(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, OrangeboxdBin, "--config", i.ConfigPath)
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+		t.Fatalf("exit: %v, want status 1", err)
+	}
+	if want := "orangeboxd: another instance is using " + i.StateDir + "\n"; stderr.String() != want {
+		t.Fatalf("stderr %q, want %q", stderr.String(), want)
+	}
+	assertSilentZero(t, "hook to the first daemon", i.Hook("stop"), hookLimit)
+	i.Stop()
+	assertVerified(t, i, len(i.Log()))
 }
 
 func TestSocketActivationUsesPassedSockets(t *testing.T) {
