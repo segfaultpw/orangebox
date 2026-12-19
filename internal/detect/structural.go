@@ -36,7 +36,7 @@ func structural(l Layer, s Script) []Finding {
 	rs.invisible(l.Text)
 	shell := l.Lang == "" || l.Lang == LangShell
 	if !shell {
-		rs.mixedScriptInText(l.Text)
+		rs.pathTokens(l.Text, true)
 		rs.highEntropy(l.Text)
 		return rs.out
 	}
@@ -50,6 +50,7 @@ func structural(l Layer, s Script) []Finding {
 		}
 	}
 	rs.mixedScript(s)
+	rs.pathTokens(l.Text, false)
 	rs.highEntropy(l.Text)
 	return rs.out
 }
@@ -322,10 +323,13 @@ func remoteOperands(args []word, withArg string, long map[string]bool) []word {
 
 // runsFetched reports a command that runs code fetched from the network,
 // taken from a command or process substitution or a variable assigned
-// one: as its own name, as the code of eval, as the program of an
+// one: as its own name, as an argument of eval, as the program of an
 // interpreter or of source, on its command line or its standard input, or
-// as a remote command. A substitution that runs only local programs, as
-// in eval "$(ssh-agent -s)" or bash -c "$(cat x.sh)", is not reported.
+// as the command word of a remote command. The fetched data must be the
+// whole word: one that only interpolates it, as in
+// bash -c "git checkout $V", is ordinary. A substitution that runs only
+// local programs, as in eval "$(ssh-agent -s)" or bash -c "$(cat x.sh)",
+// is not reported.
 func runsFetched(c *Cmd, base string) bool {
 	if c.name.fetched {
 		return true
@@ -336,11 +340,8 @@ func runsFetched(c *Cmd, base string) bool {
 	if i, ok := program(c, base); ok && c.argInfo(i).fetched {
 		return true
 	}
-	if i, joined, ok := remoteCommand(c, base); ok {
-		if !joined {
-			return c.argInfo(i).fetched
-		}
-		return i < len(c.args) && slices.ContainsFunc(c.args[i:], func(a wordInfo) bool { return a.fetched })
+	if i, _, ok := remoteCommand(c, base); ok {
+		return c.argInfo(i).fetched
 	}
 	return c.doc.fetched && runsStdin(c)
 }
@@ -438,9 +439,10 @@ func isZero(v string) bool {
 // and include the bidirectional controls that make text read differently
 // from how it runs. Those that ordinary text needs are left alone: marks
 // that set direction next to Hebrew or Arabic, a soft hyphen inside a
-// word, joiners in emoji sequences and in scripts that join, the tag
-// characters of a flag such as England's, and the prepended number signs,
-// which are visible.
+// word (the passes over words report it in a command name or a path),
+// joiners in emoji sequences and in scripts that join, the tag characters
+// of a flag such as England's, and the prepended number signs, which are
+// visible.
 func (rs *rules) invisible(text string) {
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
@@ -493,7 +495,13 @@ func excused(text string, i, size int, r rune) bool {
 	case r == 0x00AD:
 		return unicode.IsLetter(prev) && unicode.IsLetter(next)
 	case r == 0x200C || r == 0x200D:
-		return emojiLike(prev) || emojiLike(next) || joining(prev) || joining(next)
+		// A variation selector is invisible, so it stands for the pictograph
+		// it follows and is no context of its own.
+		if prev >= 0xFE00 && prev <= 0xFE0F {
+			before, _ := utf8.DecodeLastRuneInString(text[:i-utf8.RuneLen(prev)])
+			return pictograph(before) || pictograph(next) || joining(next)
+		}
+		return pictograph(prev) || pictograph(next) || joining(prev) || joining(next)
 	}
 	return false
 }
@@ -531,13 +539,12 @@ func nearRTL(text string, i, size int) bool {
 	return false
 }
 
-// emojiLike reports a character found in emoji sequences: pictographs,
-// dingbats, arrows and shapes, variation selectors and the keycap mark.
-func emojiLike(r rune) bool {
+// pictograph reports a visible character found in emoji sequences:
+// pictographs, dingbats, arrows and shapes, and the keycap mark.
+func pictograph(r rune) bool {
 	switch {
 	case r >= 0x1F000 && r <= 0x1FAFF, r >= 0x2600 && r <= 0x27BF, r >= 0x2300 && r <= 0x23FF,
 		r >= 0x2B00 && r <= 0x2BFF, r >= 0x2190 && r <= 0x21FF, r >= 0x25A0 && r <= 0x25FF,
-		r >= 0xFE00 && r <= 0xFE0F, r >= 0xE0100 && r <= 0xE01EF,
 		r == 0x20E3, r == 0x00A9, r == 0x00AE, r == 0x2122, r == 0x3030, r == 0x303D, r == 0x3297, r == 0x3299:
 		return true
 	}
@@ -566,21 +573,23 @@ func around(text string, i, size int) string {
 
 // mixedScript looks for words that mix Latin with Cyrillic or Greek
 // letters, which look like plain ASCII, in command names, paths,
-// redirection targets and assignments.
+// redirection targets and assignments. In the same words, except an
+// assignment whose value is no path, it reports a soft hyphen, which
+// invisible leaves alone because prose has it.
 func (rs *rules) mixedScript(s Script) {
 	for _, p := range s.Pipelines {
 		for i := range p {
 			c := &p[i]
-			if rs.mixed(c.Name, "a command name") {
+			if rs.mixed(c.Name, "a command name") || rs.softHyphen(c.Name, "a command name") {
 				return
 			}
 			for _, a := range c.Args {
-				if isPathLike(a) && rs.mixed(a, "a path") {
+				if isPathLike(a) && (rs.mixed(a, "a path") || rs.softHyphen(a, "a path")) {
 					return
 				}
 			}
 			for _, r := range c.Redirects {
-				if rs.mixed(r.Target, "a redirection target") {
+				if rs.mixed(r.Target, "a redirection target") || rs.softHyphen(r.Target, "a redirection target") {
 					return
 				}
 			}
@@ -588,24 +597,39 @@ func (rs *rules) mixedScript(s Script) {
 				if rs.mixed(a, "an assignment") {
 					return
 				}
+				if _, v, _ := strings.Cut(a, "="); isPathLike(v) && rs.softHyphen(a, "an assignment") {
+					return
+				}
 			}
 		}
 	}
 }
 
-// mixedScriptInText is mixedScript for program text in another language:
-// it checks the path-like tokens, split at whitespace and quotes.
-func (rs *rules) mixedScriptInText(text string) {
+// pathTokens checks the path-like tokens of the text, split at whitespace
+// and quotes, for a soft hyphen, and with scripts set for mixed scripts
+// too. It is mixedScript for program text in another language. On shell
+// text it finds the soft hyphens in words that are no command's, such as
+// the list of a for loop.
+func (rs *rules) pathTokens(text string, scripts bool) {
 	start := 0
 	for i := 0; i <= len(text); i++ {
 		if i < len(text) && !isSpace(text[i]) && strings.IndexByte("'\"`", text[i]) < 0 {
 			continue
 		}
-		if tok := text[start:i]; isPathLike(tok) && rs.mixed(tok, "a path") {
+		if tok := text[start:i]; isPathLike(tok) && (scripts && rs.mixed(tok, "a path") || rs.softHyphen(tok, "a path")) {
 			return
 		}
 		start = i + 1
 	}
+}
+
+// softHyphen reports a soft hyphen in v, a word where it can only hide
+// something. It returns whether hidden-unicode has fired.
+func (rs *rules) softHyphen(v, where string) bool {
+	if !rs.done(ruleHiddenUnicode) && strings.ContainsRune(v, 0x00AD) {
+		rs.add(ruleHiddenUnicode, High, "invisible character U+00AD in "+where, strconv.Quote(evidence(v)))
+	}
+	return rs.done(ruleHiddenUnicode)
 }
 
 func (rs *rules) mixed(v, where string) bool {

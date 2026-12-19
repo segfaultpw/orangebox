@@ -69,7 +69,10 @@ type wordInfo struct {
 	// decoded: it has a substitution that runs a decoder, or expands a
 	// variable assigned such a substitution earlier in the script.
 	decoded bool
-	// fetched is decoded for network fetchers such as curl.
+	// fetched: the whole word is data from a network fetcher such as curl.
+	// It is one substitution that runs a fetcher, or one expansion of a
+	// variable assigned such a word. A word that only has fetched data
+	// somewhere inside, as in "git checkout $V", is not fetched.
 	fetched bool
 }
 
@@ -167,7 +170,8 @@ func (b *builder) stmt(s *syntax.Stmt) {
 
 // flows reports whether a pipeline's output may be decoded or fetched
 // data: a stage decodes or fetches, or passes on data that was, such as
-// echo "$x" after x=$(curl ...).
+// echo "$x" after x=$(curl ...). Fetched data is passed on only as a whole
+// word.
 func flows(p []Cmd) (decoded, fetched bool) {
 	decoded = slices.ContainsFunc(p, isDecoder)
 	fetched = slices.ContainsFunc(p, isFetcher)
@@ -341,7 +345,9 @@ func (b *builder) decl(c *syntax.DeclClause, redirs []*syntax.Redirect) Cmd {
 
 func (b *builder) assign(a *syntax.Assign) (string, wordInfo) {
 	if a.Name == nil || a.Index != nil || a.Array != nil {
-		return b.abbrev(a), b.substs(a)
+		info := b.substs(a)
+		info.fetched = false
+		return b.abbrev(a), info
 	}
 	op := "="
 	if a.Append {
@@ -433,6 +439,7 @@ const (
 func (b *builder) word(w *syntax.Word, q quoting) (string, wordInfo) {
 	info := b.substs(w)
 	info.subst = wholeSubst(w)
+	info.fetched = info.fetched && soleExpansion(w.Parts, q == quoteHeredoc)
 	if len(w.Parts) == 1 {
 		if v, ok := b.renderSingle(w.Parts[0], q); ok {
 			return v, info
@@ -460,6 +467,36 @@ func wholeSubst(w *syntax.Word) bool {
 		return true
 	}
 	return false
+}
+
+// soleExpansion reports a word that is one substitution or one parameter
+// expansion and nothing else, possibly in double quotes. In the body of a
+// here-document, blank text around it does not count.
+func soleExpansion(ps []syntax.WordPart, body bool) bool {
+	if len(ps) == 1 {
+		if dq, ok := ps[0].(*syntax.DblQuoted); ok {
+			ps = dq.Parts
+		}
+	}
+	n := 0
+	for _, p := range ps {
+		switch x := p.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
+			n++
+		case *syntax.ParamExp:
+			if x.Length || x.Width {
+				return false
+			}
+			n++
+		case *syntax.Lit:
+			if !body || strings.TrimSpace(x.Value) != "" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return n == 1
 }
 
 // renderSingle renders a word of one part without copying when it can.
@@ -675,7 +712,7 @@ func (ts *tokenState) info(w word) wordInfo {
 	i := tokenInfo(w.val)
 	if w.subTo > w.subFrom && w.subTo < len(ts.decoding) {
 		i.decoded = ts.decoding[w.subTo] > ts.decoding[w.subFrom]
-		i.fetched = ts.fetching[w.subTo] > ts.fetching[w.subFrom]
+		i.fetched = i.subst && ts.fetching[w.subTo] > ts.fetching[w.subFrom]
 	}
 	v := w.val
 	for k := 0; k < len(v); k++ {
@@ -691,7 +728,12 @@ func (ts *tokenState) info(w word) wordInfo {
 			e++
 		}
 		if e > j {
-			i.merge(ts.vars[v[j:e]])
+			src := ts.vars[v[j:e]]
+			i.decoded = i.decoded || src.decoded
+			// Fetched data counts only when the reference is the whole word.
+			if k == 0 && (j == 1 && v[e:] == "" || j == 2 && v[e:] == "}") {
+				i.fetched = i.fetched || src.fetched
+			}
 		}
 		k = e - 1
 	}
@@ -700,8 +742,10 @@ func (ts *tokenState) info(w word) wordInfo {
 
 // assign records the assignment word w.
 func (ts *tokenState) assign(w word) {
-	name, _, _ := strings.Cut(w.val, "=")
+	name, value, _ := strings.Cut(w.val, "=")
 	if !strings.HasSuffix(name, "+") {
+		// Whether the value is wholly fetched is read from the value alone.
+		w.val = value
 		info := ts.info(w)
 		ts.vars[name] = wordInfo{decoded: info.decoded, fetched: info.fetched}
 	}
