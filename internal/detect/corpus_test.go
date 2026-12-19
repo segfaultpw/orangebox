@@ -74,7 +74,7 @@ func TestMaliciousCorpusFiresNamedRule(t *testing.T) {
 		}
 	}
 	for rule := range categorySeverity {
-		if per[rule] < 3 {
+		if per[rule] < 3 && rule != ruleAnalysisError {
 			t.Errorf("%s has %d lines, want at least 3", rule, per[rule])
 		}
 	}

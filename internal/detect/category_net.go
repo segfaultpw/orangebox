@@ -1,7 +1,6 @@
 package detect
 
 import (
-	"path"
 	"strings"
 )
 
@@ -285,14 +284,15 @@ func (cs *catState) wget(v *view) {
 // running it.
 func (cs *catState) downloaded(p string, sev Severity) {
 	if p != "" {
-		cs.downloads[cleanRun(p)] = max(cs.downloads[cleanRun(p)], sev)
+		k := cs.cleanRun(p)
+		cs.downloads[k] = max(cs.downloads[k], sev)
 	}
 }
 
 // cleanRun is the form in which a downloaded file and a command that runs
 // it are compared.
-func cleanRun(p string) string {
-	return strings.TrimPrefix(path.Clean(p), "./")
+func (cs *catState) cleanRun(p string) string {
+	return cleanFile(cs.resolve(p))
 }
 
 // pipedOutputs records the files a fetcher, or a decoder, writes through
@@ -322,7 +322,7 @@ func (cs *catState) pipedOutputs(p []view) {
 				cs.downloaded(o, sev)
 			}
 			if decoding {
-				cs.decoded[cleanRun(o)] = true
+				cs.decoded[cs.cleanRun(o)] = true
 			}
 		}
 	}
@@ -341,6 +341,8 @@ func (cs *catState) runsDownload(v *view) {
 	switch {
 	case strings.IndexByte(v.name, '/') >= 0:
 		file = v.name
+	case isInterpreter(v.base) && runsStdin(v.c):
+		file = stdinFile(v.c)
 	case isInterpreter(v.base):
 		if refs := interpreterRefs(v, v.base); len(refs) > 0 {
 			file = refs[0].path
@@ -349,10 +351,11 @@ func (cs *catState) runsDownload(v *view) {
 	if file == "" {
 		return
 	}
-	if sev, ok := cs.downloads[cleanRun(file)]; ok {
+	k := cs.cleanRun(cs.expandWord(file))
+	if sev, ok := cs.downloads[k]; ok {
 		cs.rs.add(ruleDownloadAndExecute, sev, "a file downloaded earlier in the command is run", v.evidence())
 	}
-	if cs.decoded[cleanRun(file)] {
+	if cs.decoded[k] {
 		cs.rs.add(ruleDecodeThenExecute, Critical, "a file written with decoded data earlier in the command is run", v.evidence())
 	}
 }
@@ -387,7 +390,7 @@ func (cs *catState) socat(v *view) {
 			continue
 		}
 		typ, rest, _ := strings.Cut(a, ":")
-		rest, _, _ = strings.Cut(rest, ",")
+		rest, opts, _ := strings.Cut(rest, ",")
 		switch t := strings.ToUpper(typ); {
 		case t == "EXEC" || t == "SYSTEM":
 			exec = true
@@ -405,8 +408,14 @@ func (cs *catState) socat(v *view) {
 		case t == "CREATE" || t == "CREAT":
 			cs.touch(v, fileRef{path: rest, role: roleWrite}, v.evidence())
 		case t == "OPEN" || t == "GOPEN" || t == "FILE":
-			cs.touch(v, fileRef{path: rest, role: roleRead | roleWrite}, v.evidence())
-			payload = true
+			// The file is read, and its content sent, unless an option opens
+			// it for writing.
+			if containsAny(strings.ToLower(opts), "creat", "trunc", "append", "wronly", "rdwr") {
+				cs.touch(v, fileRef{path: rest, role: roleWrite}, v.evidence())
+			} else {
+				cs.touch(v, fileRef{path: rest, role: roleRead}, v.evidence())
+				payload = true
+			}
 		}
 	}
 	for _, h := range peers {
@@ -508,8 +517,8 @@ func (cs *catState) dns(v *view) {
 		if a == "" || strings.IndexByte("-+@", a[0]) >= 0 {
 			continue
 		}
-		raw := v.c.Args[i]
-		if (strings.Contains(raw, "$(") || strings.IndexByte(raw, '`') >= 0) && !v.c.argInfo(i).subst {
+		raw := v.raw(i)
+		if (strings.Contains(raw, "$(") || strings.IndexByte(raw, '`') >= 0) && !v.c.argInfo(v.src[i]).subst {
 			cs.rs.add(ruleDNSTunnel, Medium, "a DNS name is built from a command's output", v.evidence())
 		}
 		cs.rs.host(cs.ind, strings.ToLower(strings.TrimSuffix(a, ".")), v.evidence(), false)
@@ -558,4 +567,16 @@ func socketRole(p string) role {
 		return roleRead
 	}
 	return roleRead | roleWrite
+}
+
+// stdinFile is the file a command reads on standard input by a
+// redirection, as in bash < a.sh.
+func stdinFile(c *Cmd) string {
+	f := ""
+	for _, r := range c.Redirects {
+		if fd, op := splitRedirOp(r.Op); op == "<" && (fd == "" || fd == "0") {
+			f = r.Target
+		}
+	}
+	return f
 }

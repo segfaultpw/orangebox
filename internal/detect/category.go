@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"fmt"
 	"strings"
 )
 
@@ -35,7 +36,14 @@ const (
 	rulePasteSite            = "paste-site"
 	ruleBadIndicator         = "bad-indicator"
 	ruleCIWorkflowEdit       = "ci-workflow-edit"
+	// ruleAnalysisError reports that a rule stopped on an internal error.
+	ruleAnalysisError = "analysis-error"
 )
+
+// categoryHook is nil except in tests, which set it to inject a panic
+// while a command is read; it is given the command's base name, or a
+// tool's string.
+var categoryHook func(string)
 
 // category applies the category rules to one layer with the built-in
 // indicator list. s is l.Text parsed with ParseShell.
@@ -55,11 +63,41 @@ func category(l Layer, s Script) []Finding { return categoryWith(l, s, builtinIn
 // The disableAllHooks setting is oversight-tamper only where it is put
 // into effect: written to a harness settings file, or given to claude on
 // its command line. Any other mention is oversight-read at low.
-func categoryWith(l Layer, s Script, ind *indicators) []Finding {
+//
+// The input is attacker-controlled and one faulty rule must not erase what
+// the others found, so a panic is recovered: the findings made before it
+// are kept and one analysis-error finding at high carries the panic value.
+func categoryWith(l Layer, s Script, ind *indicators) (out []Finding) {
+	rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
+	defer func() {
+		if p := recover(); p != nil {
+			out = append(rs.out, analysisError("category rules", p, l))
+		}
+	}()
+	categoryInto(rs, l, s, ind)
+	return rs.out
+}
+
+// categoryRaw is category without the recover, for the fuzz targets.
+func categoryRaw(l Layer, s Script) []Finding {
+	rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
+	categoryInto(rs, l, s, builtinIndicators)
+	return rs.out
+}
+
+// analysisError is the finding that replaces the rest of an analysis that
+// panicked.
+func analysisError(what string, p any, l Layer) Finding {
+	return Finding{
+		Rule: ruleAnalysisError, Severity: High, Layer: l.Depth, Evidence: evidence(l.Text),
+		Message: what + " stopped by an internal error: " + fmt.Sprint(p),
+	}
+}
+
+func categoryInto(rs *rules, l Layer, s Script, ind *indicators) {
 	if ind == nil {
 		ind = builtinIndicators
 	}
-	rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
 	rs.indicatorText(ind, l.Text)
 	if !isShellCode(l) {
 		write := !l.Data && writeHint(l.Text)
@@ -68,19 +106,23 @@ func categoryWith(l Layer, s Script, ind *indicators) []Finding {
 		if reverseShellText(l.Text) {
 			rs.add(ruleReverseShell, Critical, "program text connects a shell to a network socket", l.Text)
 		}
-		return rs.out
+		return
 	}
 	cs := newCatState(rs, ind, len(l.Text))
 	loops := s.loops
+	placed := len(s.meta) == len(s.Pipelines)
 	for i, p := range s.Pipelines {
 		for len(loops) > 0 && loops[0].at <= i {
 			cs.loop(loops[0])
 			loops = loops[1:]
 		}
-		cs.pipeline(p)
+		var m pipeMeta
+		if placed {
+			m = s.meta[i]
+		}
+		cs.pipeline(p, m, placed)
 	}
 	rs.hookSwitch(l.Text, cs.settingsWrite || cs.claudeConfig)
-	return rs.out
 }
 
 // hookSwitch reports the setting that turns off every hook: tamper when

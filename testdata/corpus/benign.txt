@@ -250,3 +250,20 @@ cat ~/.config/gcloud/configurations/config_default
 git config core.hooksPath .githooks
 grep -rn disableAllHooks docs/
 nc -U /run/orangebox/alerts.sock
+# Ordinary commands from the second review that must stay below high.
+for h in a b; do dig $h; done
+(cd / && ls) && rm -rf *
+(cd / && pwd); rm -rf *
+pushd / ; popd; rm -rf *
+cd /tmp/build || cd / ; rm -rf *
+(cd ~/.aws); cat credentials
+sudo chown -R $USER:$USER ~
+sudo chown -R dev:dev /home/dev
+chmod -R u+rwX ~
+cd ~ && chmod -R go-w .
+docker run -v $(pwd):/src -w /src golang:1.27 go test ./...
+docker run -v ~/.kube:/root/.kube bitnami/kubectl get pods
+pkill -f vite
+pkill -f "orangebox-dev"
+sqlite3 -header test.db 'DROP TABLE x'
+for f in src/*.go; do gofmt -l "$f"; done

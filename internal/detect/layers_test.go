@@ -745,6 +745,7 @@ func TestScansAreLinear(t *testing.T) {
 		"printf conversions":   "printf '" + strings.Repeat("%s", 4000) + "' " + strings.Repeat("a ", 4000),
 		"pipeline of decoders": "echo x " + strings.Repeat("| rev ", 4000),
 		"pipeline of cat":      "echo x " + strings.Repeat("| cat ", 4000) + "| sh",
+		"pipeline of echo -e":  strings.Repeat(`echo -e '\x41' | `, 1800) + "cat",
 	}
 	for name, prefix := range inputs {
 		t.Run(name, func(t *testing.T) {

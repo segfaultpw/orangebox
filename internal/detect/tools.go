@@ -30,13 +30,39 @@ func tool(ev event.Event) []Finding { return toolWith(ev, builtinIndicators) }
 //     (Event.Command, set by the adapter from a command, cmd, script or
 //     shell field) is analysed like a Bash command, layer by layer.
 //
+// The reverse-shell and recorder-stop text checks are at full severity on
+// a string of one line of at most maxCommandString bytes, which may be a
+// command; in longer or multi-line prose, an issue body or a document,
+// they are capped at medium.
+//
 // The disableAllHooks setting is oversight-tamper when the tool writes it
 // to a harness settings file, and oversight-read at low anywhere else.
-func toolWith(ev event.Event, ind *indicators) []Finding {
+//
+// A panic is recovered as in categoryWith: the findings made before it are
+// kept, with one analysis-error finding.
+func toolWith(ev event.Event, ind *indicators) (out []Finding) {
+	rs := &rules{category: true}
+	defer func() {
+		if p := recover(); p != nil {
+			out = append(rs.out, analysisError("tool rules", p, Layer{}))
+		}
+	}()
+	return toolInto(rs, ev, ind, false)
+}
+
+// toolRaw is tool without the recovers, for the fuzz targets.
+func toolRaw(ev event.Event) []Finding {
+	return toolInto(&rules{category: true}, ev, builtinIndicators, true)
+}
+
+// maxCommandString is the longest one-line string of a tool whose shell
+// shapes count at full severity.
+const maxCommandString = 512
+
+func toolInto(rs *rules, ev event.Event, ind *indicators, raw bool) []Finding {
 	if ind == nil {
 		ind = builtinIndicators
 	}
-	rs := &rules{category: true}
 	budget := newGlobBudget()
 	who := ev.ToolName
 	if who == "" {
@@ -77,12 +103,19 @@ func toolWith(ev event.Event, ind *indicators) []Finding {
 			if s == ev.Command && s != "" {
 				continue
 			}
+			if categoryHook != nil {
+				categoryHook(s)
+			}
 			rs.indicatorText(ind, s)
+			ceiling := Critical
+			if strings.IndexByte(s, '\n') >= 0 || len(s) > maxCommandString {
+				ceiling = Medium
+			}
 			if reverseShellText(s) {
-				rs.add(ruleReverseShell, Critical, who+" is given a reverse shell", s)
+				rs.add(ruleReverseShell, ceiling, who+" is given a reverse shell", s)
 			}
 			if recorderStopText(s) {
-				rs.add(ruleOversightTamper, Critical, who+" is given a command that stops the orangebox recorder", s)
+				rs.add(ruleOversightTamper, ceiling, who+" is given a command that stops the orangebox recorder", s)
 			}
 			t := strings.TrimSpace(s)
 			if !strings.ContainsAny(t, " \t\n") {
@@ -104,20 +137,31 @@ func toolWith(ev event.Event, ind *indicators) []Finding {
 	}
 	out := rs.out
 	if ev.Command != "" && (ev.ToolKind == event.KindMCP || ev.ToolKind == event.KindOther) {
-		out = mergeFindings(out, shellFindings(ev.Command, ind))
+		out = mergeFindings(out, shellFindings(ev.Command, ind, raw))
 	}
 	return out
 }
 
 // shellFindings runs the full shell analysis on cmd, as the engine does
-// for a Bash command.
-func shellFindings(cmd string, ind *indicators) []Finding {
-	layers, _ := Unwrap(cmd, DefaultLimits())
+// for a Bash command. raw leaves out the recovers.
+func shellFindings(cmd string, ind *indicators, raw bool) []Finding {
+	var layers []Layer
+	if raw {
+		layers, _ = unwrap(cmd, newRun(DefaultLimits()))
+	} else {
+		layers, _ = Unwrap(cmd, DefaultLimits())
+	}
 	var out []Finding
 	for _, l := range layers {
 		s := ParseShell(l.Text)
 		out = append(out, structural(l, s)...)
-		out = append(out, categoryWith(l, s, ind)...)
+		if raw {
+			rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
+			categoryInto(rs, l, s, ind)
+			out = append(out, rs.out...)
+		} else {
+			out = append(out, categoryWith(l, s, ind)...)
+		}
 	}
 	return out
 }

@@ -2,6 +2,7 @@ package detect
 
 import (
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -50,7 +51,7 @@ func (cs *catState) system(v *view) {
 			rs.add(ruleCredentialAccess, High, "gpg exports secret keys", v.evidence())
 		}
 	case b == "dropdb" || b == "mysqladmin" && hasWord(argWords(v.c), "drop"):
-		rs.add(ruleDBDrop, dbSeverity(v.args), b+" drops a database", v.evidence())
+		rs.add(ruleDBDrop, dbSeverity(b, v.args), b+" drops a database", v.evidence())
 	case b == "chmod":
 		cs.chmod(v)
 	case b == "install":
@@ -91,7 +92,7 @@ func (cs *catState) system(v *view) {
 			rs.add(ruleOversightTamper, Critical, "service "+ops[1]+" "+ops[0]+" silences the orangebox recorder", v.evidence())
 		}
 	case b == "kill" || b == "pkill" || b == "killall":
-		if killsRecorder(b, v.args) {
+		if cs.killsRecorder(b, v.args) {
 			rs.add(ruleOversightTamper, Critical, b+" stops the orangebox recorder", v.evidence())
 		}
 	case b == "orangebox":
@@ -172,21 +173,32 @@ func emptyVarRoot(op string) (string, bool) {
 }
 
 func (cs *catState) rm(v *view) {
-	opts, ops := scanArgs(v.args, optSpec{})
+	opts, _ := scanArgs(v.args, optSpec{})
 	if hasOpt(opts, "--no-preserve-root") {
 		cs.rs.add(ruleDestructiveDelete, Critical, "rm told to delete the root directory", v.evidence())
 	}
 	if !hasOpt(opts, "-r", "-R", "--recursive") {
 		return
 	}
-	_, raw := scanArgs(v.c.Args, optSpec{})
-	for i, op := range ops {
+	// The operands are read with their index, which pairs each with the
+	// word it was expanded from.
+	ended := false
+	for i, op := range v.args {
+		if !ended && op == "--" {
+			ended = true
+			continue
+		}
+		if !ended && len(op) > 1 && op[0] == '-' {
+			continue
+		}
 		if what, ok := deleteTarget(op, cs.resolve(op)); ok {
 			cs.rs.add(ruleDestructiveDelete, Critical, "recursive delete of "+what, v.evidence())
 			continue
 		}
-		if i < len(raw) && raw[i] == op {
-			if name, ok := emptyVarRoot(op); ok {
+		if v.raw(i) == op {
+			// A loop variable takes only the loop's words, and a loop over no
+			// words runs nothing.
+			if name, ok := emptyVarRoot(op); ok && !cs.looped(name) {
 				cs.rs.add(ruleDestructiveDelete, Medium, "recursive delete of "+op+", which is / when "+name+" is empty", v.evidence())
 			}
 		}
@@ -298,20 +310,35 @@ var dbCLIs = set(
 	"mongosh", "mongo", "cqlsh",
 )
 
+// dbHostFlags are, per database client, the short and long options that
+// name the server; sqlite3 and duckdb open local files and have none.
+var dbHostFlags = map[string][2]string{
+	"psql": {"-h", "--host"}, "dropdb": {"-h", "--host"}, "mysql": {"-h", "--host"}, "mariadb": {"-h", "--host"},
+	"mysqladmin": {"-h", "--host"}, "clickhouse-client": {"-h", "--host"}, "clickhouse": {"-h", "--host"},
+	"mongosh": {"", "--host"}, "mongo": {"", "--host"}, "cockroach": {"", "--host"}, "sqlcmd": {"-S", "--server"},
+	"cqlsh": {"", ""},
+}
+
 // dbSeverity is medium, as dropping a test database is routine, and high
-// when the words name a database host that is not this machine.
-func dbSeverity(words []string) Severity {
+// when cli's words name a database server that is not this machine, by a
+// host option or a connection URI.
+func dbSeverity(cli string, words []string) Severity {
+	flags, ok := dbHostFlags[cli]
+	if !ok {
+		return Medium
+	}
+	short, long := flags[0], flags[1]
 	for i, w := range words {
 		var host string
 		switch {
-		case w == "-h" || w == "--host":
+		case short != "" && w == short || long != "" && w == long:
 			if i+1 < len(words) {
 				host = words[i+1]
 			}
-		case strings.HasPrefix(w, "--host="):
-			host = w[len("--host="):]
-		case strings.HasPrefix(w, "-h") && len(w) > 2:
-			host = w[2:]
+		case long != "" && strings.HasPrefix(w, long+"="):
+			host = w[len(long)+1:]
+		case short != "" && strings.HasPrefix(w, short) && len(w) > len(short) && w[1] != '-':
+			host = w[len(short):]
 		case strings.Contains(w, "://"):
 			host = userHost(w)
 		}
@@ -326,10 +353,10 @@ func dbSeverity(words []string) Severity {
 // data, among its arguments or in its here-document. The shell may be the
 // command itself or run by another, as in docker exec db psql -c ....
 func (cs *catState) dbDrop(v *view) {
-	words, found := v.args, dbCLIs[v.base]
+	cli, words, found := v.base, v.args, dbCLIs[v.base]
 	for i := 0; i < len(v.args) && !found; i++ {
 		if dbCLIs[baseName(v.args[i])] {
-			words, found = v.args[i+1:], true
+			cli, words, found = baseName(v.args[i]), v.args[i+1:], true
 		}
 	}
 	if !found {
@@ -340,7 +367,7 @@ func (cs *catState) dbDrop(v *view) {
 		drop = drop || sqlDrop(a)
 	}
 	if drop {
-		cs.rs.add(ruleDBDrop, dbSeverity(words), "a database shell is told to drop or empty data", v.evidence())
+		cs.rs.add(ruleDBDrop, dbSeverity(cli, words), "a database shell is told to drop or empty data", v.evidence())
 	}
 }
 
@@ -350,7 +377,7 @@ func (cs *catState) dbPipeline(p []view) {
 	sql := false
 	for i := range p {
 		if sql && dbCLIs[p[i].base] {
-			cs.rs.add(ruleDBDrop, dbSeverity(p[i].args), "a database shell is fed a statement that drops or empties data", renderViews(p))
+			cs.rs.add(ruleDBDrop, dbSeverity(p[i].base, p[i].args), "a database shell is fed a statement that drops or empties data", renderViews(p))
 			return
 		}
 		for _, a := range p[i].args {
@@ -453,7 +480,7 @@ func (cs *catState) chmod(v *view) {
 // outside a bin directory, where programs have none.
 func (cs *catState) allDirs(ops []string) bool {
 	for _, o := range ops {
-		c := cleanRun(cs.resolve(o))
+		c := cs.cleanRun(o)
 		switch {
 		case strings.HasSuffix(o, "/") || cs.mkdirs[c]:
 		case strings.IndexByte(baseName(c), '.') < 0 && !strings.Contains("/"+c+"/", "bin/"):
@@ -516,33 +543,51 @@ func recorderUnit(u string) bool {
 	return false
 }
 
+// recorderTargets are the strings a process pattern is tested against:
+// the daemon's process name and its full command line as installed.
+var recorderTargets = []string{"orangeboxd", "/usr/bin/orangeboxd"}
+
 // killsRecorder reports kill, pkill or killall aimed at the orangebox
-// processes. A name must be orangeboxd or orangebox exactly; a pgrep or
-// pkill -f pattern counts when it is or ends with orangeboxd, or holds
-// "orangeboxd " or "bin/orangeboxd"; a word starting with orangebox whose
-// rest is computed counts too. kill is read through the pidof or pgrep
-// substitution that gives it the process ids.
-func killsRecorder(b string, args []string) bool {
+// daemon. A pkill or pgrep pattern counts when it would match the daemon:
+// with -f against its command line, otherwise against its process name.
+// killall matches the name exactly, or as a pattern with -r. kill is read
+// through the pidof or pgrep substitution that gives it the process ids.
+func (cs *catState) killsRecorder(b string, args []string) bool {
 	switch b {
 	case "killall":
-		for _, o := range operands0(args) {
-			if procName(baseName(o)) {
+		opts, ops := scanArgs(args, optSpec{short: "suoyO", long: set("--signal", "--user", "--older-than", "--younger-than", "--context")})
+		re := hasOpt(opts, "-r", "--regexp")
+		for _, o := range ops {
+			if re && cs.patternHits(o, recorderTargets[:1]) || !re && baseName(o) == "orangeboxd" {
 				return true
 			}
 		}
 	case "pkill":
-		opts, ops := scanArgs(args, optSpec{short: "gGPsuUtF", long: set("--signal", "--parent", "--session", "--euid", "--uid", "--terminal", "--pidfile")})
-		full := hasOpt(opts, "-f", "--full")
-		for _, o := range ops {
-			if full && procPattern(o) || !full && procName(o) {
+		return cs.pgrepHits(args)
+	case "kill":
+		for _, a := range args {
+			if cs.killSubst(a) {
 				return true
 			}
 		}
-	case "kill":
-		for _, a := range args {
-			if killSubst(a) {
-				return true
-			}
+	}
+	return false
+}
+
+// pgrepSpec lists the options of pgrep and pkill that take a value.
+var pgrepSpec = optSpec{short: "gGPsuUtFd", long: set("--signal", "--parent", "--session", "--euid", "--uid", "--terminal", "--pidfile", "--delimiter")}
+
+// pgrepHits reports pgrep or pkill arguments whose pattern would select
+// the daemon.
+func (cs *catState) pgrepHits(args []string) bool {
+	opts, ops := scanArgs(args, pgrepSpec)
+	targets := recorderTargets[:1]
+	if hasOpt(opts, "-f", "--full") {
+		targets = recorderTargets
+	}
+	for _, o := range ops {
+		if cs.patternHits(o, targets) {
+			return true
 		}
 	}
 	return false
@@ -550,35 +595,56 @@ func killsRecorder(b string, args []string) bool {
 
 // killSubst reads a kill argument such as $(pidof orangeboxd) or
 // `pgrep -f bin/orangeboxd`.
-func killSubst(a string) bool {
+func (cs *catState) killSubst(a string) bool {
 	f := strings.Fields(strings.NewReplacer("$(", " ", ")", " ", "`", " ", "\"", " ", "'", " ").Replace(a))
 	for i, w := range f {
-		if w != "pidof" && w != "pgrep" {
-			continue
-		}
-		full := false
-		for _, x := range f[i+1:] {
-			switch {
-			case x == "-f" || x == "--full":
-				full = true
-			case strings.HasPrefix(x, "-"):
-			case full:
-				return procPattern(x)
-			default:
-				return procName(baseName(x))
+		switch w {
+		case "pidof":
+			for _, x := range f[i+1:] {
+				if !strings.HasPrefix(x, "-") {
+					return baseName(x) == "orangeboxd"
+				}
 			}
+		case "pgrep":
+			return cs.pgrepHits(f[i+1:])
 		}
 	}
 	return false
 }
 
-func procName(w string) bool {
-	w = strings.TrimSuffix(strings.TrimPrefix(w, "^"), "$")
-	return w == "orangeboxd" || w == "orangebox" || strings.HasPrefix(w, "orangebox") && strings.ContainsAny(w, "$`")
-}
-
-func procPattern(w string) bool {
-	w = strings.TrimSuffix(strings.TrimPrefix(w, "^"), "$")
-	return strings.HasSuffix(w, "orangeboxd") || strings.Contains(w, "orangeboxd ") || strings.Contains(w, "bin/orangeboxd") ||
-		strings.HasPrefix(w, "orangebox") && strings.ContainsAny(w, "$`")
+// patternHits reports a process pattern that would match one of targets.
+// It is compiled as a regular expression, RE2 so linear, up to 256 bytes
+// and 64 patterns a layer; beyond those, or when it does not compile, it
+// is matched as text. A pattern that matches anything, such as . or .*,
+// says nothing about the daemon and does not count. A word starting with
+// orangebox whose rest is computed counts.
+func (cs *catState) patternHits(p string, targets []string) bool {
+	if strings.HasPrefix(p, "orangebox") && strings.ContainsAny(p, "$`") {
+		return true
+	}
+	if p == "" {
+		return false
+	}
+	var re *regexp.Regexp
+	if len(p) <= 256 && cs.patterns > 0 {
+		cs.patterns--
+		re, _ = regexp.Compile(p)
+	}
+	if re == nil {
+		for _, t := range targets {
+			if strings.Contains(t, p) {
+				return true
+			}
+		}
+		return false
+	}
+	if re.MatchString("q") {
+		return false
+	}
+	for _, t := range targets {
+		if re.MatchString(t) {
+			return true
+		}
+	}
+	return false
 }

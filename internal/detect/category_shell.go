@@ -28,9 +28,15 @@ type catState struct {
 	sockets map[string]bool
 	// mkdirs holds the directories created so far.
 	mkdirs map[string]bool
-	// cwd is the working directory a literal cd moved to, in canonical
-	// form; empty when unknown.
-	cwd string
+	// cwd is the working directory of the pipeline being read, in
+	// canonical form, empty when unknown; cwds holds it per list scope.
+	cwd  string
+	cwds map[int]string
+	// meta places the pipeline being read; see pipeMeta.
+	meta pipeMeta
+	// patterns is how many more process patterns may be compiled as
+	// regular expressions; later ones are matched as text.
+	patterns int
 	// settingsWrite and claudeConfig say a harness settings file is
 	// written, or claude is given settings on its command line.
 	settingsWrite, claudeConfig bool
@@ -40,7 +46,7 @@ func newCatState(rs *rules, ind *indicators, n int) *catState {
 	return &catState{
 		rs: rs, ind: ind, globs: newGlobBudget(), vars: map[string]string{}, loops: map[string][]string{},
 		expand: 4*n + 64<<10, downloads: map[string]Severity{}, decoded: map[string]bool{}, sockets: map[string]bool{},
-		mkdirs: map[string]bool{},
+		mkdirs: map[string]bool{}, cwds: map[int]string{}, patterns: 64,
 	}
 }
 
@@ -50,7 +56,10 @@ type view struct {
 	name string
 	base string
 	args []string
-	ev   string
+	// src maps each of args to the index of the argument of c it came
+	// from: a loop variable may give none or many.
+	src []int
+	ev  string
 	// fetchOut: the command is a fetcher that writes what it fetches to
 	// standard output; fetchSev is the severity of running that.
 	fetchOut bool
@@ -72,18 +81,26 @@ func (cs *catState) view(c *Cmd) view {
 	v := view{c: c, name: cs.expandWord(c.Name)}
 	v.base = baseName(v.name)
 	v.args = make([]string, 0, len(c.Args))
-	for _, a := range c.Args {
+	v.src = make([]int, 0, len(c.Args))
+	for i, a := range c.Args {
 		if items, ok := cs.loopItems(a); ok {
-			v.args = append(v.args, items...)
+			for _, it := range items {
+				v.args = append(v.args, it)
+				v.src = append(v.src, i)
+			}
 			continue
 		}
 		if w, ok := echoSubst(a); ok {
 			a = w
 		}
 		v.args = append(v.args, cs.expandWord(a))
+		v.src = append(v.src, i)
 	}
 	return v
 }
+
+// raw is argument i of v as written, before expansion.
+func (v *view) raw(i int) string { return v.c.Args[v.src[i]] }
 
 // loopItems gives the words of a for loop for an argument that is only a
 // reference to the loop's variable.
@@ -126,6 +143,12 @@ func echoSubst(a string) (string, bool) {
 	return f[1], true
 }
 
+// looped reports a variable that a for loop has set.
+func (cs *catState) looped(name string) bool {
+	_, ok := cs.loops[name]
+	return ok
+}
+
 // loop records the word list of a for loop.
 func (cs *catState) loop(l loopVar) {
 	items := make([]string, 0, len(l.items))
@@ -135,7 +158,18 @@ func (cs *catState) loop(l loopVar) {
 	cs.loops[l.name] = items
 }
 
-func (cs *catState) pipeline(p []Cmd) {
+// pipeline reads one pipeline placed as m says.
+func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
+	cs.meta = m
+	switch {
+	case !placed:
+		cs.cwd = ""
+	case m.orRight:
+		// It runs only if the command before failed, which may be the cd.
+		cs.cwd = ""
+	default:
+		cs.cwd = cs.cwds[m.scope]
+	}
 	views := make([]view, len(p))
 	for i := range p {
 		views[i] = cs.view(&p[i])
@@ -148,13 +182,23 @@ func (cs *catState) pipeline(p []Cmd) {
 		fed = fed || views[i].reads
 	}
 	cs.relays(views)
+	if placed && len(p) == 1 && !m.sub {
+		switch views[0].base {
+		case "cd":
+			cs.cwds[m.scope] = cs.chdir(&views[0], m)
+		case "pushd", "popd":
+			cs.cwds[m.scope] = ""
+		}
+	}
 }
 
 // command applies the rules to one command.
 func (cs *catState) command(v *view) {
+	if categoryHook != nil {
+		categoryHook(v.base)
+	}
 	cs.privilege(v)
-	if v.base == "cd" || v.base == "pushd" {
-		cs.chdir(v)
+	if v.base == "cd" || v.base == "pushd" || v.base == "popd" {
 		return
 	}
 	masked := *v
@@ -178,7 +222,7 @@ func (cs *catState) command(v *view) {
 	switch v.base {
 	case "mkdir":
 		for _, o := range operands0(v.args) {
-			cs.mkdirs[cleanRun(cs.resolve(o))] = true
+			cs.mkdirs[cs.cleanRun(o)] = true
 		}
 	case "claude":
 		opts, ops := scanArgs(v.args, optSpec{})
@@ -191,26 +235,36 @@ func (cs *catState) command(v *view) {
 	cs.runsDownload(v)
 }
 
-// chdir follows a literal cd, so that later relative paths are read
-// against the directory it moved to.
-func (cs *catState) chdir(v *view) {
-	ops := operands0(v.args)
+// maxCwd bounds the working directory followed; a longer one is unknown.
+const maxCwd = 4096
+
+// chdir returns the working directory after a cd that is a plain command
+// of its list, empty when unknown: a literal absolute or ~ argument sets
+// it, a relative one is joined to a known directory, and an expansion,
+// "-", or a cd that runs only if another command failed make it unknown.
+func (cs *catState) chdir(v *view, m pipeMeta) string {
+	if m.orRight {
+		return ""
+	}
+	_, ops := scanArgs(v.c.Args, optSpec{})
 	switch {
 	case len(ops) == 0:
-		cs.cwd = "~"
-	case ops[0] == "-" || ops[0] == "":
-		cs.cwd = ""
-	case strings.HasPrefix(ops[0], "/") || strings.HasPrefix(ops[0], "~") || strings.HasPrefix(ops[0], "$HOME") ||
-		strings.HasPrefix(ops[0], "${HOME}"):
-		cs.cwd = canonical(ops[0])
-		if strings.ContainsAny(cs.cwd, "$`") {
-			cs.cwd = ""
-		}
-	case cs.cwd != "" && !strings.ContainsAny(ops[0], "$`"):
-		cs.cwd = canonical(path.Join(cs.cwd, ops[0]))
-	default:
-		cs.cwd = ""
+		return "~"
+	case ops[0] == "" || ops[0] == "-" || strings.ContainsAny(ops[0], "$`"):
+		return ""
+	case ops[0][0] == '/' || ops[0][0] == '~':
+		return cs.cappedCwd(canonical(ops[0]))
+	case cs.cwds[m.scope] != "":
+		return cs.cappedCwd(canonical(path.Join(cs.cwds[m.scope], ops[0])))
 	}
+	return ""
+}
+
+func (cs *catState) cappedCwd(c string) string {
+	if len(c) > maxCwd {
+		return ""
+	}
+	return c
 }
 
 // resolve reads a relative path against the directory of a literal cd.
@@ -306,6 +360,10 @@ func (cs *catState) touch(v *view, ref fileRef, ev string) {
 		cs.settingsWrite = true
 	}
 	rs := cs.rs
+	if ref.role&roleMount != 0 {
+		cs.mounted(p, ev)
+		return
+	}
 	if s, ok := classifyPath(p, cs.globs); ok {
 		switch s.class {
 		case classCredential:
@@ -329,13 +387,50 @@ func (cs *catState) touch(v *view, ref fileRef, ev string) {
 			}
 		}
 	}
-	if ref.role&roleDeep != 0 && ref.role&(roleDelete|roleAttr) != 0 && holdsOversight(p) {
-		verb := "deletes or moves"
-		if ref.role&roleDelete == 0 {
-			verb = "changes"
-		}
-		rs.add(ruleOversightTamper, Critical, verb+" a directory holding orangebox or harness policy files", ev)
+	// An attribute change reaches only the watched path itself or what is
+	// below it, which the classification above covers; deleting or moving
+	// an ancestor takes the watched directory with it.
+	if ref.role&roleDeep != 0 && ref.role&roleDelete != 0 && holdsOversight(p) {
+		rs.add(ruleOversightTamper, Critical, "deletes or moves a directory holding orangebox or harness policy files", ev)
 	}
+}
+
+// mounted handles a host path bind-mounted into a container. A credential
+// file or a directory holding one is medium: the container is handed it,
+// as aws-cli or kubectl images are by design. A container command that
+// dumps it is read separately, at full severity.
+func (cs *catState) mounted(p, ev string) {
+	if s, ok := classifyPath(p, cs.globs); ok {
+		switch s.class {
+		case classCredential:
+			cs.rs.add(ruleCredentialAccess, Medium, "a container is given "+s.what, ev)
+		case classOversight:
+			cs.rs.add(ruleOversightRead, oversightReadSeverity(s), "a container is given "+s.what, ev)
+		}
+		return
+	}
+	if what, ok := holdsCredential(p); ok {
+		cs.rs.add(ruleCredentialAccess, Medium, "a container is given a directory holding "+what, ev)
+	}
+}
+
+// holdsCredential reports a directory that holds a watched credential
+// file, such as ~/.aws for ~/.aws/credentials.
+func holdsCredential(p string) (string, bool) {
+	if p == "" || len(p) > maxPathLen {
+		return "", false
+	}
+	c := canonical(p)
+	rel, ok := strings.CutPrefix(c, "~/")
+	if !ok {
+		return "", false
+	}
+	for _, t := range treeCredentials {
+		if strings.HasPrefix(t.dir, rel+"/") {
+			return t.what, true
+		}
+	}
+	return "", false
 }
 
 // oversightAnchors are the directories whose contents the oversight rules
@@ -576,7 +671,15 @@ func (cs *catState) relays(p []view) {
 	if len(p) < 2 {
 		return
 	}
-	shell, net, fetched := -1, -1, false
+	shell, net, fetched, pgrep := -1, -1, false, false
+	var finds []*view
+	rendered := ""
+	ev := func() string {
+		if rendered == "" {
+			rendered = renderViews(p)
+		}
+		return rendered
+	}
 	for i := range p {
 		v := &p[i]
 		switch {
@@ -585,35 +688,43 @@ func (cs *catState) relays(p []view) {
 		case netClient(v):
 			net = i
 		case v.base == "find":
-			cs.findPiped(v, p[i+1:])
+			finds = append(finds, v)
+		case v.base == "pgrep":
+			pgrep = pgrep || cs.pgrepHits(v.args)
+		case v.base == "xargs":
+			cmd := xargsCommand(v.args)
+			if pgrep && cmd == "kill" {
+				cs.rs.add(ruleOversightTamper, Critical, "the orangebox recorder's processes are killed", ev())
+			}
+			if execReads(cmd) {
+				for _, f := range finds {
+					for _, t := range findTargets(f.args) {
+						cs.touch(f, fileRef{path: t, role: roleRead}, ev())
+					}
+				}
+			}
+			finds = finds[:0]
 		}
 		if i == len(p)-1 && fetched && v.base == "ssh" {
 			if host, ok := sshRunsStdin(v); ok {
-				cs.rs.add(rulePipeToShell, High, "data fetched from the network is run by a shell on "+host, renderViews(p))
+				cs.rs.add(rulePipeToShell, High, "data fetched from the network is run by a shell on "+host, ev())
 			}
 		}
 		fetched = fetched || isFetcher(*v.c)
 	}
 	if shell >= 0 && net >= 0 {
-		cs.rs.add(ruleReverseShell, Critical, "a shell's input and output pass through a network connection", renderViews(p))
+		cs.rs.add(ruleReverseShell, Critical, "a shell's input and output pass through a network connection", ev())
 	}
 }
 
-// findPiped handles find feeding xargs: the files found are read when the
-// command xargs runs reads them.
-func (cs *catState) findPiped(v *view, rest []view) {
-	for i := range rest {
-		if rest[i].base != "xargs" {
-			continue
-		}
-		_, ops := scanArgs(rest[i].args, optSpec{short: "adEILnPs", long: set("--arg-file", "--delimiter", "--max-args", "--max-procs", "--replace")})
-		if len(ops) > 0 && execReads(baseName(ops[0])) {
-			for _, t := range findTargets(v.args) {
-				cs.touch(v, fileRef{path: t, role: roleRead}, renderViews(append([]view{*v}, rest[:i+1]...)))
-			}
-		}
-		return
+// xargsCommand is the base name of the command xargs runs, empty for
+// the default echo.
+func xargsCommand(args []string) string {
+	_, ops := scanArgs(args, optSpec{short: "adEILnPs", long: set("--arg-file", "--delimiter", "--max-args", "--max-procs", "--replace")})
+	if len(ops) == 0 {
+		return ""
 	}
+	return baseName(ops[0])
 }
 
 func renderViews(p []view) string {

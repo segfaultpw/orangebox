@@ -19,6 +19,21 @@ type Script struct {
 
 	// loops are the for loops over a word list, in order.
 	loops []loopVar
+	// meta says, for each pipeline, where it stands; the token fallback
+	// leaves it empty.
+	meta []pipeMeta
+}
+
+// pipeMeta places a pipeline in the command's lists. scope numbers the
+// list it is a command of: 0 is the top level, and every subshell,
+// substitution, function, loop and conditional body has its own. orRight
+// marks a pipeline that runs only when the one before it failed, on the
+// right of ||. sub marks a pipeline whose stage is a one-command subshell,
+// as in (cd /).
+type pipeMeta struct {
+	scope   int
+	orRight bool
+	sub     bool
 }
 
 // loopVar is a for loop: its variable, the words it takes, as written
@@ -143,7 +158,7 @@ func parseTree(src string, r *run) (Script, bool) {
 	}
 	b := &builder{src: src, r: r, vars: map[string]wordInfo{}}
 	b.stmts(f.Stmts)
-	return Script{Pipelines: b.out, Parsed: true, loops: b.loops}, true
+	return Script{Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta}, true
 }
 
 // builder turns a syntax tree into a Script.
@@ -158,6 +173,20 @@ type builder struct {
 	// came from a decoding or fetching substitution.
 	vars  map[string]wordInfo
 	loops []loopVar
+	meta  []pipeMeta
+	// scope is the list being read, scopes the number handed out so far;
+	// orRight and sub describe the pipeline being read, see pipeMeta.
+	scope, scopes int
+	orRight, sub  bool
+}
+
+// enter reads f in a list scope of its own.
+func (b *builder) enter(f func()) {
+	saved := b.scope
+	b.scopes++
+	b.scope = b.scopes
+	f()
+	b.scope = saved
 }
 
 func (b *builder) stmts(ss []*syntax.Stmt) {
@@ -167,11 +196,16 @@ func (b *builder) stmts(ss []*syntax.Stmt) {
 }
 
 func (b *builder) stmt(s *syntax.Stmt) {
+	sub := b.sub
+	b.sub = false
 	p := b.stage(s, nil, false)
+	m := pipeMeta{scope: b.scope, orRight: b.orRight, sub: b.sub}
+	b.sub = sub
 	if len(p) == 0 {
 		return
 	}
 	b.out = append(b.out, p)
+	b.meta = append(b.meta, m)
 	dec, fetch := flows(p)
 	if dec {
 		b.decoders++
@@ -221,11 +255,22 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 			return b.stage(c.Y, p, true)
 		}
 		b.stmt(c.X)
-		b.stmt(c.Y)
+		if c.Op == syntax.OrStmt {
+			saved := b.orRight
+			b.orRight = true
+			b.stmt(c.Y)
+			b.orRight = saved
+		} else {
+			b.stmt(c.Y)
+		}
 	case *syntax.Block:
 		p = b.group(s, c.Stmts, p, piped)
 	case *syntax.Subshell:
-		p = b.group(s, c.Stmts, p, piped)
+		// A one-command subshell takes its command's place in the pipeline,
+		// so the pipeline is marked; the lists inside get a scope of their
+		// own either way.
+		b.sub = b.sub || len(c.Stmts) == 1
+		b.enter(func() { p = b.group(s, c.Stmts, p, piped) })
 	case *syntax.TimeClause:
 		if c.Stmt != nil {
 			p = b.stage(c.Stmt, p, piped)
@@ -238,7 +283,7 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 		if f, ok := c.(*syntax.ForClause); ok {
 			b.loop(f)
 		}
-		b.nested(c)
+		b.enter(func() { b.nested(c) })
 		p = b.opaque(s, p, piped)
 	}
 	return p
@@ -607,7 +652,7 @@ func (b *builder) substs(n syntax.Node) wordInfo {
 // reports whether one of them runs a decoder or a network fetcher.
 func (b *builder) substitution(ss []*syntax.Stmt) wordInfo {
 	dec, fetch := b.decoders, b.fetchers
-	b.stmts(ss)
+	b.enter(func() { b.stmts(ss) })
 	return wordInfo{decoded: b.decoders > dec, fetched: b.fetchers > fetch}
 }
 

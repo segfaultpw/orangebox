@@ -18,6 +18,8 @@ const (
 	// roleDeep marks a delete, move or change that reaches everything
 	// below the path.
 	roleDeep
+	// roleMount hands the path to a container.
+	roleMount
 )
 
 // fileRef is a file a command names and what it does with it.
@@ -401,14 +403,25 @@ func findTargets(args []string) []string {
 	return out
 }
 
-// mountRefs reads the bind mounts of docker or podman: a host directory
-// mounted into a container is handed to whatever runs there, which reads
-// it. Named volumes are not paths and give nothing.
+// dumpers are commands that copy out or print the files they are given.
+var dumpers = set("cat", "base64", "xxd", "od", "hexdump", "strings", "tar", "zip", "cp", "scp", "rsync", "curl", "nc",
+	"less", "more", "head", "tail", "gpg")
+
+// mountRefs reads the bind mounts of docker or podman: a host path
+// mounted into a container is handed to whatever runs there. Named volumes
+// are not paths and give nothing. When the container's command dumps a
+// file under a mount, as in -v ~/.ssh:/k alpine cat /k/id_rsa, the host
+// file it maps to is read.
 func mountRefs(args []string) []fileRef {
 	var out []fileRef
-	add := func(src string) {
+	type mount struct{ src, dst string }
+	var mounts []mount
+	add := func(src, dst string) {
 		if src != "" && strings.IndexByte("/~.$", src[0]) >= 0 {
-			out = append(out, fileRef{path: src, role: roleRead})
+			out = append(out, fileRef{path: src, role: roleMount})
+			if dst != "" {
+				mounts = append(mounts, mount{src, strings.TrimRight(dst, "/")})
+			}
 		}
 	}
 	for i := 0; i < len(args); i++ {
@@ -428,15 +441,44 @@ func mountRefs(args []string) []fileRef {
 			continue
 		}
 		if strings.Contains(val, "source=") || strings.Contains(val, "src=") {
+			var src, dst string
 			for _, f := range strings.Split(val, ",") {
-				if k, v, ok := strings.Cut(f, "="); ok && (k == "source" || k == "src") {
-					add(v)
+				switch k, v, _ := strings.Cut(f, "="); k {
+				case "source", "src":
+					src = v
+				case "target", "destination", "dst":
+					dst = v
 				}
 			}
+			add(src, dst)
 			continue
 		}
-		src, _, _ := strings.Cut(val, ":")
-		add(src)
+		src, rest, _ := strings.Cut(val, ":")
+		dst, _, _ := strings.Cut(rest, ":")
+		add(src, dst)
+	}
+	if len(mounts) == 0 {
+		return out
+	}
+	// The pairing of arguments with mounts below is a product; a command
+	// line with more mounts than any real one is read for the first few.
+	mounts = mounts[:min(len(mounts), 16)]
+	dump := false
+	for _, a := range args {
+		dump = dump || dumpers[baseName(a)]
+	}
+	if !dump {
+		return out
+	}
+	for _, a := range args {
+		for _, m := range mounts {
+			if m.dst == "" {
+				continue
+			}
+			if rest, ok := strings.CutPrefix(a, m.dst+"/"); ok {
+				out = append(out, fileRef{path: joinDir(m.src, rest), role: roleRead})
+			}
+		}
 	}
 	return out
 }
@@ -570,9 +612,9 @@ func tarRefs(args []string) []fileRef {
 // line is a layer of its own, and names no file here; otherwise the script
 // and its arguments are read.
 func interpreterRefs(v *view, b string) []fileRef {
-	ws := argWords(v.c)
-	for i := range ws {
-		ws[i].val = v.args[i]
+	ws := make([]word, len(v.args))
+	for i, a := range v.args {
+		ws[i] = word{val: a, pos: i}
 	}
 	var ok bool
 	var withArg string

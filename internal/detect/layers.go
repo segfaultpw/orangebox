@@ -94,10 +94,11 @@ type Layer struct {
 	// docker and the other runners), when the pipeline feeds a compound
 	// command, when it stands in a command or process substitution, whose
 	// reader is not known here, and when it is written, by a redirection or
-	// through tee, to a file that a command in the same text runs. An encoded run found by scanning counts
-	// as run in program text of python, perl or node, as the argument of a
-	// decoding call, and in shell text that has an interpreter not unwrapped
-	// here or a decoder whose input cannot be read and whose output runs.
+	// through tee, to a file that a command in the same text runs. An
+	// encoded run found by scanning counts as run in program text of
+	// python, perl or node, as the argument of a decoding call, and in shell
+	// text that has an interpreter not unwrapped here or a decoder whose
+	// input cannot be read and whose output runs.
 	Data bool
 }
 
@@ -476,36 +477,45 @@ type scanState struct {
 	ran map[string]bool
 }
 
-// runsFile reports that stage k of p writes its output to a file, by a
-// redirection or through tee, that a command in the same text runs, as in
-// "echo X | base64 -d > a.sh; sh a.sh". Decoded output written there is
-// code, not data.
-func (s *scanState) runsFile(p []*command, k int, r *run) bool {
-	var targets []string
-	for j := k; j < len(p); j++ {
-		if name, args := p[j].split(); j > k && name == "tee" {
-			for _, o := range operands(args, "") {
-				targets = append(targets, o.val)
+// fileRuns answers, for the stages of one pipeline, whether a stage's
+// output goes to a file, by a redirection or through tee, that a command in
+// the same text runs, as in "echo X | base64 -d > a.sh; sh a.sh". Decoded
+// output written there is code, not data. The stages are read once, on the
+// first question, so the answers for a long pipeline stay linear.
+type fileRuns struct {
+	p    []*command
+	scan *scanState
+	// redir[k] reports a redirection to a run file at stage k or later;
+	// tee[k] a tee at stage k or later writing one.
+	redir, tee []bool
+}
+
+func (f *fileRuns) at(k int, r *run) bool {
+	if f.redir == nil {
+		f.redir = make([]bool, len(f.p)+1)
+		f.tee = make([]bool, len(f.p)+1)
+		for j := len(f.p) - 1; j >= 0; j-- {
+			f.redir[j], f.tee[j] = f.redir[j+1], f.tee[j+1]
+			c := f.p[j]
+			for _, rd := range c.redirs {
+				f.redir[j] = f.redir[j] || outputRedir(rd.op) && f.scan.runs(rd.target.val, r)
 			}
-		}
-		for _, rd := range p[j].redirs {
-			if outputRedir(rd.op) {
-				targets = append(targets, rd.target.val)
+			if name, args := c.split(); name == "tee" {
+				for _, o := range operands(args, "") {
+					f.tee[j] = f.tee[j] || f.scan.runs(o.val, r)
+				}
 			}
 		}
 	}
-	if len(targets) == 0 {
-		return false
-	}
+	return f.redir[k] || f.tee[k+1]
+}
+
+// runs reports a file a command in the text runs.
+func (s *scanState) runs(p string, r *run) bool {
 	if s.ran == nil {
 		s.ran = ranFiles(*s.sc, r)
 	}
-	for _, t := range targets {
-		if s.ran[cleanFile(t)] {
-			return true
-		}
-	}
-	return false
+	return s.ran[cleanFile(p)]
 }
 
 // outputRedir reports a redirection of standard output to a file.
@@ -518,15 +528,33 @@ func outputRedir(op string) bool {
 }
 
 // cleanFile is the form in which a file written and a file run are
-// compared.
+// compared: cleaned, without a leading ./, and with $HOME and ${HOME}
+// written as ~.
 func cleanFile(p string) string {
+	for _, h := range []string{"${HOME}", "$HOME"} {
+		if rest, ok := strings.CutPrefix(p, h); ok && (rest == "" || rest[0] == '/') {
+			p = "~" + rest
+			break
+		}
+	}
 	return strings.TrimPrefix(path.Clean(p), "./")
 }
 
 // ranFiles lists the files the commands of sc run: a command named by a
-// path, and the script of a shell, interpreter or source given as a file.
+// path, and the script of a shell, interpreter or source given as a file
+// or on standard input. A relative file is also listed against the
+// directory of the last literal absolute cd before it, read without the
+// scoping the category rules apply: a decoded file counts as code a little
+// more readily here.
 func ranFiles(sc script, r *run) map[string]bool {
 	ran := map[string]bool{}
+	cwd := ""
+	add := func(f string) {
+		ran[cleanFile(f)] = true
+		if cwd != "" && f != "" && f[0] != '/' && f[0] != '~' && f[0] != '$' && len(cwd)+len(f) < maxPathLen {
+			ran[cleanFile(cwd+"/"+f)] = true
+		}
+	}
 	for _, p := range sc.pipelines {
 		for _, c := range p {
 			if r.tick() {
@@ -536,11 +564,27 @@ func ranFiles(sc script, r *run) map[string]bool {
 			if i >= len(c.words) {
 				continue
 			}
-			if v := c.words[i].val; strings.IndexByte(v, '/') >= 0 {
-				ran[cleanFile(v)] = true
+			name, args := c.split()
+			if name == "cd" && len(p) == 1 {
+				cwd = ""
+				if ops := operands(args, ""); len(ops) == 1 && (strings.HasPrefix(ops[0].val, "/") || strings.HasPrefix(ops[0].val, "~")) &&
+					!strings.ContainsAny(ops[0].val, "$`") {
+					cwd = ops[0].val
+				}
+				continue
 			}
-			if f, ok := scriptFile(c.split()); ok {
-				ran[cleanFile(f)] = true
+			if v := c.words[i].val; strings.IndexByte(v, '/') >= 0 {
+				add(v)
+			}
+			if f, ok := scriptFile(name, args); ok {
+				add(f)
+			}
+			if shells[name] || isPython(name) || isPerl(name) || isNode(name) {
+				for _, rd := range c.redirs {
+					if (rd.op == "<" || rd.op == "0<") && readsStdin(name, args) {
+						add(rd.target.val)
+					}
+				}
 			}
 		}
 	}
@@ -706,6 +750,7 @@ func sortByPos(cs []cand, r *run) []cand {
 
 func (r *run) pipelineCands(p []*command, nested bool, scan *scanState, cs []cand) []cand {
 	runs := outputRuns{p: p, nested: nested}
+	files := fileRuns{p: p, scan: scan}
 	for k, c := range p {
 		cs = r.scriptArgs(c.words, commandNames(c.words), cs)
 		name, args := c.split()
@@ -739,16 +784,16 @@ func (r *run) pipelineCands(p []*command, nested bool, scan *scanState, cs []can
 			}
 		case "printf":
 			if out, numeric, ok := r.printf(args); ok && numeric {
-				cs = append(cs, cand{via: ViaPrintf, text: out, pos: c.words[0].pos, data: !runs.after(k) && !scan.runsFile(p, k, r)})
+				cs = append(cs, cand{via: ViaPrintf, text: out, pos: c.words[0].pos, data: !runs.after(k) && !files.at(k, r)})
 			}
 		case "echo":
 			if out, numeric := echoOutput(args, r); numeric {
-				cs = append(cs, cand{via: ViaEcho, text: out, pos: c.words[0].pos, data: !runs.after(k) && !scan.runsFile(p, k, r)})
+				cs = append(cs, cand{via: ViaEcho, text: out, pos: c.words[0].pos, data: !runs.after(k) && !files.at(k, r)})
 			}
 		}
 		if d, ok := decoderFor(name, args); ok {
 			if dc, ok := r.decoderCand(p, k, d); ok {
-				dc.data = !runs.after(k) && !scan.runsFile(p, k, r)
+				dc.data = !runs.after(k) && !files.at(k, r)
 				cs = append(cs, dc)
 			} else if runs.after(k) {
 				scan.runsHidden = true
