@@ -71,8 +71,9 @@ type wordInfo struct {
 	decoded bool
 	// fetched: the whole word is data from a network fetcher such as curl.
 	// It is one substitution that runs a fetcher, or one expansion of a
-	// variable assigned such a word. A word that only has fetched data
-	// somewhere inside, as in "git checkout $V", is not fetched.
+	// variable assigned such a word, with at most blanks around it and
+	// semicolons after it. A word that only has fetched data somewhere
+	// inside, as in "git checkout $V", is not fetched.
 	fetched bool
 }
 
@@ -439,7 +440,7 @@ const (
 func (b *builder) word(w *syntax.Word, q quoting) (string, wordInfo) {
 	info := b.substs(w)
 	info.subst = wholeSubst(w)
-	info.fetched = info.fetched && soleExpansion(w.Parts, q == quoteHeredoc)
+	info.fetched = info.fetched && soleExpansion(w.Parts)
 	if len(w.Parts) == 1 {
 		if v, ok := b.renderSingle(w.Parts[0], q); ok {
 			return v, info
@@ -470,9 +471,9 @@ func wholeSubst(w *syntax.Word) bool {
 }
 
 // soleExpansion reports a word that is one substitution or one parameter
-// expansion and nothing else, possibly in double quotes. In the body of a
-// here-document, blank text around it does not count.
-func soleExpansion(ps []syntax.WordPart, body bool) bool {
+// expansion, possibly in double quotes, with nothing around it but blanks
+// and, after it, semicolons: run as a script, " $x;" is $x.
+func soleExpansion(ps []syntax.WordPart) bool {
 	if len(ps) == 1 {
 		if dq, ok := ps[0].(*syntax.DblQuoted); ok {
 			ps = dq.Parts
@@ -489,7 +490,11 @@ func soleExpansion(ps []syntax.WordPart, body bool) bool {
 			}
 			n++
 		case *syntax.Lit:
-			if !body || strings.TrimSpace(x.Value) != "" {
+			cut := " \t\n"
+			if n > 0 {
+				cut = " \t\n;"
+			}
+			if strings.Trim(x.Value, cut) != "" {
 				return false
 			}
 		default:
@@ -710,9 +715,10 @@ type tokenState struct {
 
 func (ts *tokenState) info(w word) wordInfo {
 	i := tokenInfo(w.val)
+	whole := sole(w.val)
 	if w.subTo > w.subFrom && w.subTo < len(ts.decoding) {
 		i.decoded = ts.decoding[w.subTo] > ts.decoding[w.subFrom]
-		i.fetched = i.subst && ts.fetching[w.subTo] > ts.fetching[w.subFrom]
+		i.fetched = tokenInfo(whole).subst && ts.fetching[w.subTo] > ts.fetching[w.subFrom]
 	}
 	v := w.val
 	for k := 0; k < len(v); k++ {
@@ -731,13 +737,19 @@ func (ts *tokenState) info(w word) wordInfo {
 			src := ts.vars[v[j:e]]
 			i.decoded = i.decoded || src.decoded
 			// Fetched data counts only when the reference is the whole word.
-			if k == 0 && (j == 1 && v[e:] == "" || j == 2 && v[e:] == "}") {
+			if len(whole) == e-k && whole == v[k:e] || len(whole) == e-k+1 && j == k+2 && whole == v[k:e]+"}" {
 				i.fetched = i.fetched || src.fetched
 			}
 		}
 		k = e - 1
 	}
 	return i
+}
+
+// sole is v without the blanks around it and the semicolons after it,
+// which soleExpansion ignores.
+func sole(v string) string {
+	return strings.TrimRight(strings.TrimLeft(v, " \t\n"), " \t\n;")
 }
 
 // assign records the assignment word w.

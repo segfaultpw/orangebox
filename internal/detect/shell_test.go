@@ -139,6 +139,9 @@ func TestParseEnvPrefixAndSudo(t *testing.T) {
 			Name: "export", Args: []string{"HISTFILE=/dev/null", "X"}, Assigns: []string{"HISTFILE=/dev/null"},
 		}}}},
 		{"sudo -i", [][]Cmd{{{Wrappers: []string{"sudo"}}}}},
+		{"sshpass -p pw ssh -p 22 host id", [][]Cmd{{{
+			Name: "ssh", Args: []string{"-p", "22", "host", "id"}, Wrappers: []string{"sshpass"},
+		}}}},
 		{`A="x y" cmd; a[1]=z b=(1 2)`, [][]Cmd{{{Name: "cmd", Assigns: []string{"A=x y"}}}, {{Assigns: []string{"a[1]=z", "b=(1 2)"}}}}},
 	})
 }

@@ -124,7 +124,11 @@ func (rs *rules) command(c *Cmd) {
 		}
 	}
 	if !rs.done(rulePipeToShell) && runsFetched(c, base) {
-		rs.add(rulePipeToShell, High, "data fetched from the network is run by "+orName(base), renderCmd(c))
+		msg := "data fetched from the network is run by " + base
+		if c.name.fetched {
+			msg = "data fetched from the network is run directly as a command"
+		}
+		rs.add(rulePipeToShell, High, msg, renderCmd(c))
 	}
 	if !rs.done(ruleEvalVariable) && base == "eval" {
 		for _, a := range c.args {
@@ -274,7 +278,7 @@ func remoteCommand(c *Cmd, base string) (int, bool, bool) {
 	n := 2
 	switch base {
 	case "ssh":
-		ops, n = remoteOperands(argWords(c), "bcDEeFIiJLlmOopQRSWw", nil), 1
+		ops, n = remoteOperands(argWords(c), sshWithArg, nil), 1
 	case "docker", "podman":
 		ops = remoteOperands(argWords(c), "euw", containerLong)
 	case "kubectl":
@@ -327,7 +331,10 @@ func remoteOperands(args []word, withArg string, long map[string]bool) []word {
 // interpreter or of source, on its command line or its standard input, or
 // as the command word of a remote command. The fetched data must be the
 // whole word: one that only interpolates it, as in
-// bash -c "git checkout $V", is ordinary. A substitution that runs only
+// bash -c "git checkout $V", is ordinary. The remote command of ssh is
+// also a layer of its own, which covers fetched data anywhere in command
+// position; the check here adds a fetched variable, which a layer does
+// not know. A substitution that runs only
 // local programs, as in eval "$(ssh-agent -s)" or bash -c "$(cat x.sh)",
 // is not reported.
 func runsFetched(c *Cmd, base string) bool {
@@ -344,14 +351,6 @@ func runsFetched(c *Cmd, base string) bool {
 		return c.argInfo(i).fetched
 	}
 	return c.doc.fetched && runsStdin(c)
-}
-
-// orName is base, or a description when the command name is not plain.
-func orName(base string) string {
-	if base == "" || strings.ContainsAny(base, "$`") {
-		return "the shell"
-	}
-	return base
 }
 
 // fetchers download data or talk to a remote host.

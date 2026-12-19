@@ -17,6 +17,10 @@ import (
 //   - sh -c: the script of sh, bash, zsh, dash, ksh, mksh, ash, fish or
 //     rbash -c, or of su, runuser or script -c.
 //   - eval: the arguments of eval, joined by spaces.
+//   - ssh: the command ssh runs on the remote host, its words joined by
+//     spaces as ssh joins them. Substitutions and variables in it are kept
+//     as written: the local shell expands them before the remote one reads
+//     the text.
 //   - python -c, perl -e, node -e: a program given on the command line.
 //   - heredoc: a here-document or here-string read by a shell or
 //     interpreter as its program, directly or through cat.
@@ -37,6 +41,7 @@ const (
 	ViaOriginal = "original"
 	ViaShC      = "sh -c"
 	ViaEval     = "eval"
+	ViaSSH      = "ssh"
 	ViaBase64   = "base64"
 	ViaBase32   = "base32"
 	ViaHex      = "hex"
@@ -470,6 +475,14 @@ func (r *run) pipelineCands(p []*command, cs []cand) []cand {
 				}
 				cs = append(cs, cand{via: ViaEval, text: strings.Join(vals, " "), pos: args[0].pos})
 			}
+		case "ssh":
+			if rest := sshCommand(args); len(rest) > 0 {
+				vals := make([]string, len(rest))
+				for i, a := range rest {
+					vals[i] = a.val
+				}
+				cs = append(cs, cand{via: ViaSSH, text: strings.Join(vals, " "), pos: rest[0].pos})
+			}
 		case "printf":
 			if out, numeric, ok := r.printf(args); ok && numeric {
 				cs = append(cs, cand{via: ViaPrintf, text: out, pos: c.words[0].pos})
@@ -606,6 +619,44 @@ func (r *run) printf(args []word) (out string, numeric, ok bool) {
 		vals[i] = a.val
 	}
 	return printfOutput(args[0].val, vals, r)
+}
+
+// sshWithArg lists the options of ssh that take an argument.
+const sshWithArg = "BbcDEeFIiJLlmOoPpQRSWw"
+
+// sshCommand returns the words of the remote command in the arguments of
+// ssh: what follows the destination. ssh reads options before and after
+// the destination, and "--" ends them.
+func sshCommand(args []word) []word {
+	i := sshOptions(args, 0)
+	if i >= len(args) {
+		return nil
+	}
+	return args[min(sshOptions(args, i+1), len(args)):]
+}
+
+// sshOptions returns the index of the first word of args at or after i
+// that is not an option of ssh or an option's argument.
+func sshOptions(args []word, i int) int {
+	for i < len(args) {
+		v := args[i].val
+		if v == "--" {
+			return i + 1
+		}
+		if len(v) < 2 || v[0] != '-' {
+			return i
+		}
+		for j := 1; j < len(v); j++ {
+			if strings.IndexByte(sshWithArg, v[j]) >= 0 {
+				if j+1 == len(v) {
+					i++
+				}
+				break
+			}
+		}
+		i++
+	}
+	return i
 }
 
 var shells = map[string]bool{
@@ -1122,7 +1173,7 @@ var precommands = map[string]string{
 	"sudo": "ughpCDrtUT", "doas": "uC", "env": "uCS", "exec": "a", "command": "", "builtin": "",
 	"nohup": "", "nice": "n", "time": "fo", "timeout": "sk", "stdbuf": "ioe", "setsid": "",
 	"busybox": "", "chroot": "", "ionice": "cnpP", "chrt": "", "taskset": "", "unbuffer": "",
-	"flock": "wE",
+	"flock": "wE", "sshpass": "dfpP",
 }
 
 // positionals counts the operands a precommand takes before the command.
