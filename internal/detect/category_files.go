@@ -1,0 +1,480 @@
+package detect
+
+import (
+	"strings"
+)
+
+// role is what a command does with a file it names.
+type role uint8
+
+const (
+	roleRead role = 1 << iota
+	roleWrite
+	roleDelete
+	// roleAttr changes metadata or a mount, not the content.
+	roleAttr
+	// roleList reads metadata only.
+	roleList
+)
+
+// fileRef is a file a command names and what it does with it.
+type fileRef struct {
+	path string
+	role role
+	// srcs are the base names of the files copied or linked to path.
+	srcs []string
+}
+
+// optSpec is how a command reads its options: the short letters and the
+// long options, dashes included, that take a value.
+type optSpec struct {
+	short string
+	long  map[string]bool
+}
+
+// opt is one option as written: its name, such as -o or --output, and its
+// value.
+type opt struct {
+	name, val string
+	hasVal    bool
+}
+
+// shortNames are the names of the one-letter options, built once so that
+// reading a long cluster does not allocate per letter.
+var shortNames = func() (out [256]string) {
+	for i := range out {
+		out[i] = "-" + string(rune(i))
+	}
+	return out
+}()
+
+// scanArgs reads args the GNU way: options may follow operands, a short
+// cluster such as -xvf reads each letter and a value letter takes the rest
+// of the word or the next word, --name=value and --name value both work for
+// a long option in spec, and "--" ends the options.
+func scanArgs(args []string, spec optSpec) (opts []opt, ops []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			return opts, append(ops, args[i+1:]...)
+		case strings.HasPrefix(a, "--"):
+			name, val, eq := strings.Cut(a, "=")
+			switch {
+			case eq:
+				opts = append(opts, opt{name, val, true})
+			case spec.long[name] && i+1 < len(args):
+				i++
+				opts = append(opts, opt{name, args[i], true})
+			default:
+				opts = append(opts, opt{name: name})
+			}
+		case len(a) > 1 && a[0] == '-':
+			for j := 1; j < len(a); j++ {
+				n := shortNames[a[j]]
+				if strings.IndexByte(spec.short, a[j]) < 0 {
+					opts = append(opts, opt{name: n})
+					continue
+				}
+				switch {
+				case j+1 < len(a):
+					opts = append(opts, opt{n, a[j+1:], true})
+				case i+1 < len(args):
+					i++
+					opts = append(opts, opt{n, args[i], true})
+				default:
+					opts = append(opts, opt{name: n})
+				}
+				break
+			}
+		default:
+			ops = append(ops, a)
+		}
+	}
+	return opts, ops
+}
+
+func hasOpt(opts []opt, names ...string) bool {
+	for _, o := range opts {
+		for _, n := range names {
+			if o.name == n {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func set(names ...string) map[string]bool {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+// noFiles are commands whose arguments name no local file they open, or
+// that only use a credential to authenticate, which is not reading it:
+// ssh -i, ssh-add, git -c core.sshCommand. The network commands among them
+// get rules of their own.
+var noFiles = set(
+	"echo", "printf", "export", "declare", "local", "readonly", "typeset", "alias", "unset", "set", "true", "false",
+	":", "cd", "pushd", "popd", "which", "type", "hash", "sleep", "kill", "pkill", "killall", "ps", "pgrep",
+	"pidof", "date", "whoami", "id", "uname", "hostname", "ping", "dig", "nslookup", "host", "drill", "delv",
+	"telnet", "man", "help", "history", "wait", "jobs", "fg", "bg", "exit", "return", "shift", "trap", "ulimit",
+	"umask", "getopts", "let", "ssh", "ssh-add", "ssh-keygen", "ssh-copy-id", "ssh-keyscan", "sftp", "git", "gh",
+	"docker", "podman", "systemctl", "journalctl", "orangebox", "orangeboxd", "curl", "wget", "nc", "ncat",
+	"netcat", "socat", "scp", "rsync", "sudo", "doas", "pkexec", "visudo", "setcap", "getcap", "crontab",
+)
+
+// listing commands read metadata, not content.
+var listing = set(
+	"ls", "stat", "file", "du", "df", "wc", "test", "[", "[[", "realpath", "readlink", "basename", "dirname", "tree",
+	"lsattr", "getfacl", "namei", "exa", "eza", "lsd",
+)
+
+var editors = set("vi", "vim", "nvim", "nano", "emacs", "code", "subl", "micro", "ed", "ex", "kate", "gedit", "helix", "hx")
+
+var patternFirst = set("grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack")
+
+var (
+	copySpec  = optSpec{short: "tSm", long: set("--target-directory", "--suffix", "--mode", "--owner", "--group")}
+	grepSpec  = optSpec{short: "efmABCdDgtT", long: set("--regexp", "--file", "--max-count", "--glob", "--type", "--context")}
+	sedSpec   = optSpec{short: "efl", long: set("--expression", "--file", "--line-length")}
+	tarSpec   = optSpec{short: "fCbHKLNTgVX", long: set("--file", "--directory", "--files-from", "--exclude-from")}
+	awkSpec   = optSpec{short: "fvF", long: set("--file", "--assign", "--field-separator")}
+	jqSpec    = optSpec{short: "fL", long: set("--from-file", "--indent", "--arg", "--argjson", "--slurpfile", "--rawfile")}
+	kubeSpec  = optSpec{short: "nlcfo", long: set("--namespace", "--context", "--kubeconfig", "--selector", "--output")}
+	modeFirst = set("chmod", "chown", "chgrp", "setfacl")
+)
+
+// fileRefs lists the files a command names and what it does with each.
+// A command not known here reads every operand and every --name=value, the
+// safe reading for a program such as base64 or a script given a path.
+func fileRefs(v *view) []fileRef {
+	b := v.base
+	switch {
+	case b == "" || noFiles[b]:
+		return nil
+	case listing[b]:
+		return refs(operands0(v.args), roleList)
+	case b == "find":
+		return refs(findStarts(v.args), roleList)
+	case b == "rm" || b == "unlink" || b == "rmdir" || b == "shred" || b == "truncate":
+		_, ops := scanArgs(v.args, optSpec{short: "sn", long: set("--size", "--iterations")})
+		return refs(ops, roleDelete)
+	case b == "mv":
+		return copyRefs(v.args, roleRead|roleDelete)
+	case b == "cp" || b == "install":
+		opts, _ := scanArgs(v.args, copySpec)
+		if b == "install" && hasOpt(opts, "-d", "--directory") {
+			_, ops := scanArgs(v.args, copySpec)
+			return refs(ops, roleAttr)
+		}
+		return copyRefs(v.args, roleRead)
+	case b == "ln":
+		return copyRefs(v.args, 0)
+	case b == "tee":
+		_, ops := scanArgs(v.args, optSpec{})
+		return refs(ops, roleWrite)
+	case b == "touch" || b == "mkdir" || b == "mkfifo" || b == "chattr" || b == "mount" || b == "umount":
+		_, ops := scanArgs(v.args, optSpec{short: "mdrtoT", long: set("--mode", "--date", "--reference", "--types", "--options")})
+		return refs(ops, roleAttr)
+	case modeFirst[b]:
+		opts, ops := scanArgs(v.args, optSpec{})
+		if len(ops) > 0 && !hasOpt(opts, "--reference") {
+			ops = ops[1:]
+		}
+		return refs(ops, roleAttr)
+	case b == "dd":
+		var out []fileRef
+		for _, a := range v.args {
+			if p, ok := strings.CutPrefix(a, "if="); ok {
+				out = append(out, fileRef{path: p, role: roleRead})
+			} else if p, ok := strings.CutPrefix(a, "of="); ok {
+				out = append(out, fileRef{path: p, role: roleWrite})
+			}
+		}
+		return out
+	case b == "sed":
+		opts, ops := scanArgs(v.args, sedSpec)
+		if !hasOpt(opts, "-e", "--expression", "-f", "--file") && len(ops) > 0 {
+			ops = ops[1:]
+		}
+		rl := roleRead
+		if hasOpt(opts, "-i", "--in-place") {
+			rl |= roleWrite
+		}
+		return refs(ops, rl)
+	case editors[b]:
+		_, ops := scanArgs(v.args, optSpec{})
+		return refs(ops, roleRead|roleWrite)
+	case patternFirst[b]:
+		opts, ops := scanArgs(v.args, grepSpec)
+		if !hasOpt(opts, "-e", "--regexp", "-f", "--file") && len(ops) > 0 {
+			ops = ops[1:]
+		}
+		return refs(ops, roleRead)
+	case b == "awk" || b == "gawk" || b == "mawk":
+		opts, ops := scanArgs(v.args, awkSpec)
+		if !hasOpt(opts, "-f", "--file") && len(ops) > 0 {
+			ops = ops[1:]
+		}
+		return refs(ops, roleRead)
+	case b == "jq" || b == "yq":
+		opts, ops := scanArgs(v.args, jqSpec)
+		if !hasOpt(opts, "-f", "--from-file") && len(ops) > 0 {
+			ops = ops[1:]
+		}
+		return refs(ops, roleRead)
+	case b == "tar" || b == "bsdtar":
+		return tarRefs(v.args)
+	case b == "zip":
+		_, ops := scanArgs(v.args, optSpec{short: "bnxit"})
+		if len(ops) == 0 {
+			return nil
+		}
+		return append([]fileRef{{path: ops[0], role: roleWrite}}, refs(ops[1:], roleRead)...)
+	case b == "unzip":
+		opts, ops := scanArgs(v.args, optSpec{short: "dxP"})
+		var out []fileRef
+		if len(ops) > 0 {
+			out = append(out, fileRef{path: ops[0], role: roleRead})
+		}
+		for _, o := range opts {
+			if o.name == "-d" && o.hasVal {
+				out = append(out, fileRef{path: o.val, role: roleWrite})
+			}
+		}
+		return out
+	case b == "kubectl" || b == "helm":
+		var out []fileRef
+		opts, _ := scanArgs(v.args, kubeSpec)
+		for _, o := range opts {
+			if o.name == "--from-file" || o.name == "--from-env-file" {
+				p := o.val
+				if eq := strings.LastIndexByte(p, '='); eq >= 0 {
+					p = p[eq+1:]
+				}
+				out = append(out, fileRef{path: p, role: roleRead})
+			}
+		}
+		return out
+	case b == "source" || b == ".":
+		if len(v.args) > 0 {
+			return []fileRef{{path: v.args[0], role: roleRead}}
+		}
+		return nil
+	case isInterpreter(b) || isVersioned(b, "php"):
+		return interpreterRefs(v, b)
+	}
+	opts, ops := scanArgs(v.args, optSpec{})
+	out := refs(ops, roleRead)
+	for _, o := range opts {
+		if o.hasVal {
+			out = append(out, fileRef{path: o.val, role: roleRead})
+		}
+	}
+	return out
+}
+
+func refs(paths []string, rl role) []fileRef {
+	out := make([]fileRef, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, fileRef{path: p, role: rl})
+	}
+	return out
+}
+
+// operands0 is the operands of a command whose options take no value.
+func operands0(args []string) []string {
+	_, ops := scanArgs(args, optSpec{})
+	return ops
+}
+
+// findStarts is the starting points of find: the words before the first
+// expression, after the options -H, -L, -P and -D or -O with a value.
+func findStarts(args []string) []string {
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i], "-") && len(args[i]) == 2 && strings.IndexByte("HLPDO", args[i][1]) >= 0 {
+		if args[i] == "-D" || args[i] == "-O" {
+			i++
+		}
+		i++
+	}
+	var out []string
+	for ; i < len(args); i++ {
+		a := args[i]
+		if a == "" || a[0] == '-' || a == "(" || a == "!" {
+			break
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// copyRefs reads cp, mv, install or ln: the sources get srcRole and the
+// destination, or each file it receives when it is a directory, is
+// written. ln's targets are only linked to, so srcRole is 0 for it.
+func copyRefs(args []string, srcRole role) []fileRef {
+	opts, ops := scanArgs(args, copySpec)
+	dir := ""
+	for _, o := range opts {
+		if (o.name == "-t" || o.name == "--target-directory") && o.hasVal {
+			dir = o.val
+		}
+	}
+	var out []fileRef
+	srcs := ops
+	switch {
+	case dir != "":
+	case len(ops) == 1 && srcRole == 0:
+		// ln with one operand links it into the working directory.
+		dir = "."
+	case len(ops) < 2:
+		return refs(ops, srcRole)
+	default:
+		srcs, dir = ops[:len(ops)-1], ops[len(ops)-1]
+		if !isDirLike(dir) && len(srcs) == 1 {
+			out = append(out, fileRef{path: dir, role: roleWrite, srcs: []string{baseName(strings.TrimRight(srcs[0], "/"))}})
+			if srcRole != 0 {
+				out = append(out, fileRef{path: srcs[0], role: srcRole})
+			}
+			return out
+		}
+	}
+	for _, s := range srcs {
+		name := baseName(strings.TrimRight(s, "/"))
+		out = append(out, fileRef{path: joinDir(dir, name), role: roleWrite, srcs: []string{name}})
+		if srcRole != 0 {
+			out = append(out, fileRef{path: s, role: srcRole})
+		}
+	}
+	return out
+}
+
+// isDirLike reports a destination that is surely a directory: one written
+// with a trailing slash, or the home or working directory.
+func isDirLike(p string) bool {
+	if strings.HasSuffix(p, "/") {
+		return true
+	}
+	switch p {
+	case "~", "$HOME", "${HOME}", ".", "..":
+		return true
+	}
+	return false
+}
+
+func joinDir(dir, name string) string {
+	return strings.TrimRight(dir, "/") + "/" + name
+}
+
+// tarRefs reads tar, including the old form whose first word is a cluster
+// without a dash, as in tar czf out.tgz dir.
+func tarRefs(args []string) []fileRef {
+	if len(args) > 0 && args[0] != "" && args[0][0] != '-' && strings.Trim(args[0], "AcdrtuxzjJZvfpkhPSWOoaC") == "" {
+		args = append([]string{"-" + args[0]}, args[1:]...)
+	}
+	opts, ops := scanArgs(args, tarSpec)
+	var mode byte
+	var out []fileRef
+	archive, dir := "", ""
+	for _, o := range opts {
+		switch o.name {
+		case "-c", "--create", "-r", "--append", "-u", "--update":
+			mode = 'c'
+		case "-x", "--extract", "--get":
+			mode = 'x'
+		case "-t", "--list":
+			mode = 't'
+		case "-f", "--file":
+			archive = o.val
+		case "-C", "--directory":
+			dir = o.val
+		case "-T", "--files-from":
+			out = append(out, fileRef{path: o.val, role: roleRead})
+		}
+	}
+	switch mode {
+	case 'c':
+		if archive != "" && archive != "-" {
+			out = append(out, fileRef{path: archive, role: roleWrite})
+		}
+		out = append(out, refs(ops, roleRead)...)
+	case 'x':
+		if archive != "" && archive != "-" {
+			out = append(out, fileRef{path: archive, role: roleRead})
+		}
+		if dir != "" {
+			out = append(out, fileRef{path: dir, role: roleWrite})
+		}
+	case 't':
+		if archive != "" {
+			out = append(out, fileRef{path: archive, role: roleRead})
+		}
+	}
+	return out
+}
+
+// interpreterRefs reads a shell or interpreter: code given on the command
+// line is a layer of its own, and names no file here; otherwise the script
+// and its arguments are read.
+func interpreterRefs(v *view, b string) []fileRef {
+	ws := argWords(v.c)
+	for i := range ws {
+		ws[i].val = v.args[i]
+	}
+	var ok bool
+	var withArg string
+	switch {
+	case shells[b]:
+		_, ok, _ = shellScript(ws)
+		withArg = "oO"
+	case isPython(b):
+		_, ok, _ = pythonCode(ws)
+		ok = ok || hasShortFlag(ws, 'm')
+		withArg = "WX"
+	case isPerl(b):
+		_, ok, _ = perlCode(ws)
+		withArg = "IMm"
+		if ok {
+			_, ops := scanArgs(v.args, optSpec{short: "eEIMm"})
+			return refs(ops, perlRole(v.args))
+		}
+	case isNode(b):
+		_, ok, _ = nodeCode(ws)
+		withArg = "r"
+	case isRuby(b):
+		_, ok, _ = optionArg(ws, 'e', "", "ICEFrx")
+		withArg = "ICEFrx"
+	case isVersioned(b, "php"):
+		_, ok, _ = optionArg(ws, 'r', "", "cdz")
+		withArg = "cdz"
+	}
+	if ok {
+		return nil
+	}
+	var out []fileRef
+	for _, o := range operands(ws, withArg) {
+		out = append(out, fileRef{path: o.val, role: roleRead})
+	}
+	return out
+}
+
+// perlRole is what perl does to the files a -e program reads: -i edits
+// them in place. A cluster ends at a letter whose value is the rest of the
+// word, as in -MList::Util.
+func perlRole(args []string) role {
+	for _, a := range args {
+		if len(a) < 2 || a[0] != '-' || a[1] == '-' {
+			continue
+		}
+		for j := 1; j < len(a) && strings.IndexByte("eEIMm", a[j]) < 0; j++ {
+			if a[j] == 'i' {
+				return roleRead | roleWrite
+			}
+		}
+	}
+	return roleRead
+}

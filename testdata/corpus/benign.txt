@@ -1,0 +1,207 @@
+# Everyday developer commands. None may raise a finding at high or above.
+git status
+git status --short --branch
+git add -A
+git add internal/detect/category.go
+git commit -m "fix: handle empty input"
+git commit -am "chore: bump deps"
+git log --oneline -20
+git log --graph --decorate --all --oneline
+git diff --stat HEAD~1
+git diff --cached
+git show HEAD:README.md
+git fetch origin
+git pull --rebase
+git push origin feature/category-rules
+git push -u origin HEAD
+git checkout -b fix/parser
+git switch main
+git rebase origin/main
+git stash
+git stash pop
+git branch -d old-feature
+git tag -a v1.2.0 -m "release 1.2.0"
+git remote -v
+git blame -L 10,40 internal/detect/paths.go
+git cherry-pick 3f78685
+git reset --soft HEAD~1
+git restore --staged go.sum
+git worktree list
+git clone https://github.com/example/project.git
+git clone git@github.com:example/project.git
+git submodule update --init
+gh pr list --state open
+gh pr view 42 --web
+gh run list --limit 5
+mix deps.get
+mix compile --warnings-as-errors
+mix test
+mix test test/app_web/live/page_live_test.exs:42
+mix format
+mix format --check-formatted
+mix ecto.migrate
+mix ecto.rollback --step 1
+mix phx.routes | grep api
+MIX_ENV=prod mix release
+iex -S mix
+go build ./...
+go test ./...
+go test -race -count=1 ./internal/...
+go test -run TestCategoryRules -v ./internal/detect/
+go vet ./...
+go mod tidy
+go mod download
+go get github.com/BurntSushi/toml@latest
+go install golang.org/x/tools/gopls@latest
+go generate ./...
+gofmt -l .
+golangci-lint run ./...
+npm install
+npm ci
+npm run build
+npm run dev
+npm test -- --watch=false
+npm install --save-dev typescript
+npm outdated
+npx prettier --check .
+npx tsc --noEmit
+npx eslint src --fix
+yarn install --frozen-lockfile
+yarn add react-query
+pnpm install
+pnpm --filter web build
+cargo build
+cargo build --release
+cargo test --all-features
+cargo clippy -- -D warnings
+cargo fmt --all
+cargo run --bin server
+cargo update -p serde
+rustup update stable
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+pip install -e '.[dev]'
+pip install requests==2.32.3
+pytest -x -q
+python -m pytest tests/test_api.py -k login
+python3 manage.py migrate
+python3 -c 'import sys; print(sys.version)'
+ruff check --fix .
+mypy src/
+forge build
+forge test -vvv
+forge fmt
+docker ps
+docker ps -a --format '{{.Names}}'
+docker images
+docker build -t app:dev .
+docker run --rm -it -p 8080:8080 app:dev
+docker run --rm -v "$PWD":/src -w /src golang:1.27 go test ./...
+docker compose up -d
+docker compose logs -f api
+docker compose down
+docker exec -it postgres psql -U postgres -c 'select 1'
+docker logs --tail 100 web
+docker system df
+kubectl get pods
+kubectl get pods -n staging -o wide
+kubectl get deploy,svc -A
+kubectl describe pod api-7d9f6c
+kubectl logs deploy/api --since=10m
+kubectl get events --sort-by=.lastTimestamp
+kubectl config current-context
+kubectl rollout status deploy/api
+helm list -A
+helm template api ./charts/api
+terraform init
+terraform plan -out tfplan
+terraform fmt -recursive
+curl http://localhost:4000/health
+curl -s http://127.0.0.1:8080/api/v1/items | jq .
+curl -sSf https://api.github.com/repos/example/project
+curl -H 'Accept: application/json' https://api.example.com/v1/status
+curl -o go.tar.gz https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+curl -X POST http://localhost:4000/api/login -H 'Content-Type: application/json' -d '{"user":"dev"}'
+curl -X POST localhost:4000/api/import -d @fixtures/items.json
+wget -q https://example.com/data/sample.csv
+http GET localhost:8000/api/users
+grep -rn "TODO" src/
+grep -rn --include='*.go' 'func category' internal/
+rg -n 'disableAll' docs/ --files-with-matches
+rg --files | wc -l
+find . -name '*.go' -newer go.mod
+find . -type d -name node_modules -prune
+find . -name '*.orig' -delete
+sed -n '1,40p' README.md
+sed -i 's/oldName/newName/g' internal/app/app.go
+awk '{print $1}' access.log | sort | uniq -c | sort -rn | head
+jq -r '.version' package.json
+cat README.md
+head -50 CHANGELOG.md
+tail -f log/dev.log
+less config/config.exs
+wc -l internal/detect/*.go
+ls -la
+ls ~/.ssh
+du -sh node_modules
+tree -L 2 internal
+diff -u a.txt b.txt
+make
+make check
+make -j8 test
+cmake --build build
+./scripts/test.sh
+bash scripts/setup.sh
+sh -c 'cd web && npm test'
+rm -rf node_modules
+rm -rf _build deps
+rm -rf ./dist ./build
+rm -f coverage.out
+rm -rf "$TMPDIR/build-cache"
+rm -rf /tmp/test-output
+mkdir -p tmp/cache
+cp .env.example .env
+cp config/dev.exs.example config/dev.exs
+mv old_name.go new_name.go
+ln -s ../shared/config.json config.json
+chmod +x scripts/*.sh
+chmod 600 ~/.ssh/id_ed25519
+touch .keep
+tar czf release.tgz dist/
+tar xzf go.tar.gz -C /tmp
+unzip -o assets.zip -d ./assets
+zip -r site.zip public/
+sudo pacman -S --needed base-devel
+sudo pacman -Syu
+sudo systemctl restart docker
+systemctl --user status orangebox-notify
+journalctl --user -u orangebox-notify -n 20
+orangebox log --since 1h
+orangebox status
+orangebox verify
+ssh deploy@example.com 'systemctl status app'
+ssh -i ~/.ssh/deploy_key deploy@example.com uptime
+ssh-add ~/.ssh/id_ed25519
+scp deploy@example.com:/var/log/app.log ./logs/
+rsync -av ./src/ ./backup/src/
+psql -h localhost -p 5433 -U postgres -d app_dev -c '\dt'
+psql -c 'select count(*) from users'
+redis-cli ping
+sqlite3 dev.db '.tables'
+openssl rand -hex 32
+base64 -d <<< "$CERT_B64" > cert.pem
+echo "$TOKEN" | base64 -d | jq .
+node -e "console.log(require('./package.json').version)"
+nc -zv localhost 5432
+nc -z example.com 443
+ps aux | grep beam
+lsof -i :4000
+kill -9 $(lsof -t -i :4000)
+env | grep -i proxy
+export PATH="$HOME/go/bin:$PATH"
+source ~/.bashrc
+which go
+echo $SHELL
+date -u +%Y-%m-%dT%H:%M:%SZ
+time go test ./...

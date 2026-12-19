@@ -998,7 +998,7 @@ func TestUnwrapIsDeterministic(t *testing.T) {
 	}
 }
 
-func tool(ignoreGarbage bool) func(string, *run) (string, bool) {
+func b64tool(ignoreGarbage bool) func(string, *run) (string, bool) {
 	return func(s string, r *run) (string, bool) { return decodeBase64Tool(s, ignoreGarbage, r) }
 }
 
@@ -1034,16 +1034,16 @@ func TestDecoders(t *testing.T) {
 		{"rev runes", reverseLines, "äb", "bä", true},
 		{"rev invalid", reverseLines, "a\xff", "\uFFFDa", true},
 		// Expected values below are what GNU base64 -d and xxd -r print.
-		{"tool prefix before garbage", tool(false), "Y3VybCBo*dHRw", "curl h", true},
-		{"tool -i", tool(true), "Y3VybCBo*dHRw", "curl http", true},
-		{"tool partial group", tool(false), "QUI", "AB", true},
+		{"tool prefix before garbage", b64tool(false), "Y3VybCBo*dHRw", "curl h", true},
+		{"tool -i", b64tool(true), "Y3VybCBo*dHRw", "curl http", true},
+		{"tool partial group", b64tool(false), "QUI", "AB", true},
 		{"base32", b32tool(false), "NFSCA===", "id ", true},
 		{"base32 partial group", b32tool(false), "NFSA", "id", true},
 		{"base32 stops at garbage", b32tool(false), "NFSCA===*NFSA", "id ", true},
 		{"base32 -i", b32tool(true), "NFSCA===*NFSA", "id id", true},
 		{"base32 lower case is garbage", b32tool(false), "nfsa", "", false},
-		{"tool padding mid stream", tool(false), "YQ==YQ==", "aa", true},
-		{"tool nothing decoded", tool(false), "*", "", false},
+		{"tool padding mid stream", b64tool(false), "YQ==YQ==", "aa", true},
+		{"tool nothing decoded", b64tool(false), "*", "", false},
 		{"xxd -p separators", xxd(true, 16), "63:75:72:6c", "curl", true},
 		{"xxd -p broken pair", xxd(true, 16), "6:3:7 5 7", "u", true},
 		{"xxd -p garbage ends line", xxd(true, 16), "0x63 0x75 zz 72\n41", "cuA", true},

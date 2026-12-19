@@ -60,17 +60,27 @@ func isShellCode(l Layer) bool {
 	return (l.Lang == "" || l.Lang == LangShell) && !l.Data
 }
 
-// rules collects the findings of one layer.
+// rules collects the findings of one layer, or of one tool event.
 type rules struct {
 	layer int
 	weak  bool
-	out   []Finding
-	fired map[string]bool
+	// data marks a layer that is decoded text nothing is seen to run.
+	data bool
+	// category marks the collector of the category rules, every one of
+	// which is capped on a Weak or Data layer.
+	category bool
+	out      []Finding
+	// fired maps a rule to the index of its finding in out.
+	fired map[string]int
 }
 
 // weakSuffix ends the message of a finding capped because its layer may
 // never run.
 const weakSuffix = " (found in an argument that may not be executed)"
+
+// dataSuffix ends the message of a finding capped because its layer is
+// decoded text that nothing is seen to run.
+const dataSuffix = " (found in decoded data that nothing is seen to run)"
 
 // assertsExecution lists the rules whose findings say the text runs.
 var assertsExecution = map[string]bool{
@@ -78,20 +88,35 @@ var assertsExecution = map[string]bool{
 	ruleDynamicCommandName: true, ruleHistoryEvasion: true,
 }
 
-func (rs *rules) done(rule string) bool { return rs.fired[rule] }
+func (rs *rules) done(rule string) bool {
+	_, ok := rs.fired[rule]
+	return ok
+}
 
+// add records a finding. A rule fires once per layer: a later match
+// replaces the finding only when it is more severe after capping.
+// oversight-tamper is never capped: touching the recorder is the one thing
+// worth an alert wherever it is found.
 func (rs *rules) add(rule string, sev Severity, msg, ev string) {
-	if rs.fired[rule] {
+	switch {
+	case rule == ruleOversightTamper:
+	case rs.weak && (rs.category || assertsExecution[rule]):
+		sev = min(sev, Medium)
+		msg += weakSuffix
+	case rs.data && rs.category:
+		sev = min(sev, Medium)
+		msg += dataSuffix
+	}
+	if i, ok := rs.fired[rule]; ok {
+		if sev > rs.out[i].Severity {
+			rs.out[i] = Finding{Rule: rule, Severity: sev, Message: msg, Layer: rs.layer, Evidence: evidence(ev)}
+		}
 		return
 	}
 	if rs.fired == nil {
-		rs.fired = map[string]bool{}
+		rs.fired = map[string]int{}
 	}
-	rs.fired[rule] = true
-	if rs.weak && assertsExecution[rule] {
-		sev = min(sev, Medium)
-		msg += weakSuffix
-	}
+	rs.fired[rule] = len(rs.out)
 	rs.out = append(rs.out, Finding{Rule: rule, Severity: sev, Message: msg, Layer: rs.layer, Evidence: evidence(ev)})
 }
 
