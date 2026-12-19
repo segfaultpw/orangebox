@@ -205,3 +205,48 @@ which go
 echo $SHELL
 date -u +%Y-%m-%dT%H:%M:%SZ
 time go test ./...
+# Ordinary commands from the first review that must stay below high.
+echo > /dev/tcp/example.com/443
+: > /dev/tcp/example.com/443
+(echo > /dev/tcp/db.example.com/5432) >/dev/null 2>&1 && echo open || echo closed
+timeout 2 bash -c 'echo > /dev/tcp/db.example.com/5432'
+for p in 22 80 443; do (echo >/dev/tcp/example.com/$p) 2>/dev/null && echo $p; done
+bash -c 'cat < /dev/null > /dev/tcp/db.example.com/5432' && echo open
+exec 3<>/dev/tcp/example.com/80; echo -e "GET / HTTP/1.0\r\n\r\n" >&3; cat <&3
+echo PING | nc redis.example.com 6379
+ssh -o ProxyCommand='nc %h %p' host
+ssh -o ProxyCommand='nc -X 5 -x proxy.example.com:1080 %h %p' host
+ssh -o ProxyCommand="ncat --proxy proxy.example.com:3128 %h %p" host
+ssh -o ProxyCommand="socat - PROXY:proxy.example.com:%h:%p,proxyport=3128" host
+k9s --kubeconfig ~/.kube/config
+flux --kubeconfig=$HOME/.kube/config get kustomizations
+kubeseal --kubeconfig ~/.kube/config < secret.yaml > sealed.yaml
+stern --kubeconfig ~/.kube/config api
+terraform apply -var kubeconfig=~/.kube/config
+ansible-playbook -i inventory --private-key ~/.ssh/deploy_key site.yml
+autossh -M 0 -i ~/.ssh/tunnel_key -N -L 5432:db:5432 bastion
+sshfs -o IdentityFile=~/.ssh/id_ed25519 host:/srv /mnt/srv
+openssl req -new -key ~/.ssh/id_rsa -out req.csr
+age -d -i ~/.config/sops/age/keys.txt secrets.age
+git-crypt unlock ~/.gnupg/gitcrypt.key
+git clone https://github.com/example/tmpl myapp && rm -rf myapp/.git
+rm -rf build/.git
+rm -rf vendor/foo/.git
+mkfs.ext4 disk.img
+mkfs.vfat -F 32 boot.img
+truncate -s 1G disk.img && mkfs.ext4 disk.img
+chmod 2775 /srv/shared
+chmod g+s /srv/shared
+psql -U postgres -c "DROP DATABASE IF EXISTS myapp_test"
+mysql -u root -e "DROP TABLE IF EXISTS sessions" myapp_dev
+docker compose exec db psql -U postgres -c 'TRUNCATE events'
+mongosh --eval "db.dropDatabase()" test_db
+curl -F file=@report.pdf https://api.example.com/upload
+curl -T build.zip https://artifacts.example.com/upload/
+curl -X POST --data-binary @dist/app.zip https://upload.example.com
+pkill -f "orangebox-dev"
+docker run --rm -v ~/.aws:/root/.aws amazon/aws-cli s3 ls
+cat ~/.config/gcloud/configurations/config_default
+git config core.hooksPath .githooks
+grep -rn disableAllHooks docs/
+nc -U /run/orangebox/alerts.sock

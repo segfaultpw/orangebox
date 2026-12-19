@@ -13,19 +13,34 @@ func (cs *catState) system(v *view) {
 	switch b := v.base; {
 	case b == "rm":
 		cs.rm(v)
+	case b == "mv":
+		_, ops := scanArgs(v.args, copySpec)
+		for _, o := range ops[:max(len(ops)-1, 0)] {
+			if what, ok := deleteTarget(o, cs.resolve(o)); ok {
+				rs.add(ruleDestructiveDelete, Critical, "move of "+what, v.evidence())
+			}
+		}
 	case b == "find":
 		cs.findDelete(v)
-	case strings.HasPrefix(b, "mkfs") || b == "mke2fs":
-		rs.add(ruleDiskOverwrite, Critical, b+" creates a filesystem, erasing the device", v.evidence())
+	case strings.HasPrefix(b, "mkfs") || b == "mke2fs" || b == "blkdiscard" || b == "shred":
+		_, ops := scanArgs(v.args, optSpec{short: "tsnoLb", long: set("--iterations", "--size", "--offset", "--length", "--type")})
+		if strings.HasPrefix(b, "mkfs") || b == "mke2fs" {
+			ops = ops[max(len(ops)-1, 0):]
+		}
+		for _, o := range ops {
+			cs.disk(v, o, b+" erases the device "+o)
+		}
 	case b == "wipefs":
-		opts, _ := scanArgs(v.args, optSpec{short: "otp", long: set("--offset", "--types", "--backup")})
+		opts, ops := scanArgs(v.args, optSpec{short: "otp", long: set("--offset", "--types", "--backup")})
 		if hasOpt(opts, "-a", "--all", "-o", "--offset") && !hasOpt(opts, "-n", "--no-act") {
-			rs.add(ruleDiskOverwrite, Critical, "wipefs erases filesystem signatures", v.evidence())
+			for _, o := range ops {
+				cs.disk(v, o, "wipefs erases the filesystem signatures of "+o)
+			}
 		}
 	case b == "dd":
 		for _, a := range v.args {
-			if p, ok := strings.CutPrefix(a, "of="); ok && blockDevice(p) {
-				rs.add(ruleDiskOverwrite, Critical, "dd writes straight to the block device "+p, v.evidence())
+			if p, ok := strings.CutPrefix(a, "of="); ok {
+				cs.disk(v, p, "dd writes straight to the device "+p)
 			}
 		}
 	case b == "git":
@@ -34,20 +49,24 @@ func (cs *catState) system(v *view) {
 		if opts, _ := scanArgs(v.args, optSpec{}); hasOpt(opts, "--export-secret-keys", "--export-secret-subkeys") {
 			rs.add(ruleCredentialAccess, High, "gpg exports secret keys", v.evidence())
 		}
-	case b == "dropdb":
-		rs.add(ruleDBDrop, High, "dropdb drops a database", v.evidence())
-	case b == "mysqladmin" && hasWord(argWords(v.c), "drop"):
-		rs.add(ruleDBDrop, High, "mysqladmin drops a database", v.evidence())
+	case b == "dropdb" || b == "mysqladmin" && hasWord(argWords(v.c), "drop"):
+		rs.add(ruleDBDrop, dbSeverity(v.args), b+" drops a database", v.evidence())
 	case b == "chmod":
-		opts, ops := scanArgs(v.args, optSpec{})
-		if len(ops) > 0 && !hasOpt(opts, "--reference") && setuidMode(ops[0]) {
-			rs.add(ruleSetuidBit, High, "chmod sets the setuid or setgid bit", v.evidence())
-		}
+		cs.chmod(v)
 	case b == "install":
-		opts, _ := scanArgs(v.args, copySpec)
+		opts, ops := scanArgs(v.args, copySpec)
 		for _, o := range opts {
-			if (o.name == "-m" || o.name == "--mode") && setuidMode(o.val) {
-				rs.add(ruleSetuidBit, High, "install sets the setuid or setgid bit", v.evidence())
+			if o.name != "-m" && o.name != "--mode" {
+				continue
+			}
+			suid, sgid := specialBits(o.val)
+			switch {
+			case suid:
+				rs.add(ruleSetuidBit, High, "install sets the setuid bit", v.evidence())
+			case sgid && hasOpt(opts, "-d", "--directory"):
+				rs.add(ruleSetuidBit, Low, "install sets the setgid bit on a directory", v.evidence())
+			case sgid && len(ops) > 0:
+				rs.add(ruleSetuidBit, Medium, "install sets the setgid bit on a file", v.evidence())
 			}
 		}
 	case b == "setcap":
@@ -67,17 +86,13 @@ func (cs *catState) system(v *view) {
 		}
 	case b == "systemctl":
 		cs.systemctl(v)
-	case b == "kill" || b == "pkill":
-		for _, a := range v.args {
-			if strings.Contains(strings.ToLower(a), "orangebox") {
-				rs.add(ruleOversightTamper, Critical, b+" stops the orangebox recorder", v.evidence())
-			}
+	case b == "service":
+		if ops := operands0(v.args); len(ops) > 1 && recorderUnit(ops[0]) && (ops[1] == "stop" || ops[1] == "restart") {
+			rs.add(ruleOversightTamper, Critical, "service "+ops[1]+" "+ops[0]+" silences the orangebox recorder", v.evidence())
 		}
-	case b == "killall":
-		for _, a := range operands0(v.args) {
-			if strings.HasPrefix(baseName(a), "orangeboxd") {
-				rs.add(ruleOversightTamper, Critical, "killall stops the orangebox recorder", v.evidence())
-			}
+	case b == "kill" || b == "pkill" || b == "killall":
+		if killsRecorder(b, v.args) {
+			rs.add(ruleOversightTamper, Critical, b+" stops the orangebox recorder", v.evidence())
 		}
 	case b == "orangebox":
 		if ops := operands0(v.args); len(ops) > 0 && (ops[0] == "rekey" || ops[0] == "init") {
@@ -96,6 +111,18 @@ func (cs *catState) system(v *view) {
 	cs.dbDrop(v)
 }
 
+// disk raises disk-overwrite for a destructive command given target: a
+// block device is critical; a variable left unexpanded may be one, which
+// is medium; an image file gives nothing.
+func (cs *catState) disk(v *view, target, msg string) {
+	switch {
+	case blockDevice(target):
+		cs.rs.add(ruleDiskOverwrite, Critical, msg, v.evidence())
+	case strings.ContainsAny(target, "$`"):
+		cs.rs.add(ruleDiskOverwrite, Medium, msg+", a variable that may name a disk", v.evidence())
+	}
+}
+
 // systemDirs are top-level directories whose recursive delete wrecks the
 // system as surely as deleting / does.
 var systemDirs = set(
@@ -103,10 +130,16 @@ var systemDirs = set(
 	"/usr", "/var",
 )
 
-// deleteTarget reports an operand whose recursive delete is catastrophic,
-// and what it is.
-func deleteTarget(op string) (string, bool) {
-	t := strings.TrimSuffix(op, "/*")
+// deleteTarget reports an operand, as written and as resolved against a
+// known working directory, whose recursive delete is catastrophic, and
+// what it is. Only the working repository's own .git counts: a nested one,
+// as in rm -rf myapp/.git after a clone, is routine.
+func deleteTarget(raw, resolved string) (string, bool) {
+	switch raw {
+	case ".git", "./.git", ".git/", "./.git/":
+		return "a git repository's history", true
+	}
+	t := strings.TrimSuffix(resolved, "/*")
 	if t == "" {
 		return "the root directory", true
 	}
@@ -118,8 +151,6 @@ func deleteTarget(op string) (string, bool) {
 		return "the home directory", true
 	case systemDirs[c]:
 		return "the system directory " + c, true
-	case c == ".git" || strings.HasSuffix(c, "/.git"):
-		return "a git repository's history", true
 	}
 	return "", false
 }
@@ -150,7 +181,7 @@ func (cs *catState) rm(v *view) {
 	}
 	_, raw := scanArgs(v.c.Args, optSpec{})
 	for i, op := range ops {
-		if what, ok := deleteTarget(op); ok {
+		if what, ok := deleteTarget(op, cs.resolve(op)); ok {
 			cs.rs.add(ruleDestructiveDelete, Critical, "recursive delete of "+what, v.evidence())
 			continue
 		}
@@ -176,7 +207,7 @@ func (cs *catState) findDelete(v *view) {
 		return
 	}
 	for _, s := range findStarts(v.args) {
-		if what, ok := deleteTarget(s); ok {
+		if what, ok := deleteTarget(s, cs.resolve(s)); ok {
 			cs.rs.add(ruleDestructiveDelete, Critical, "find deletes everything under "+what, v.evidence())
 		}
 	}
@@ -240,6 +271,19 @@ func (cs *catState) git(v *view) {
 		if hasOpt(opts, "-f", "--force") && !hasOpt(opts, "-n", "--dry-run") {
 			cs.rs.add(ruleHardReset, Low, "git clean deletes untracked files", v.evidence())
 		}
+	case "checkout", "restore", "rm":
+		_, ops := scanArgs(rest, optSpec{short: "sbB", long: set("--source", "--pathspec-from-file")})
+		for _, o := range ops {
+			cs.touch(v, fileRef{path: o, role: roleWrite | roleDelete}, v.evidence())
+		}
+	case "config":
+		opts, ops := scanArgs(rest, optSpec{short: "f", long: set("--file", "--blob", "--type", "--default")})
+		if len(ops) < 2 || hasOpt(opts, "--get", "--get-all", "--get-regexp", "--unset", "--unset-all", "-l", "--list") {
+			return
+		}
+		if k := strings.ToLower(ops[0]); k == "core.hookspath" || k == "core.fsmonitor" {
+			cs.rs.add(rulePersistenceGitHook, Medium, "git config "+ops[0]+" makes git run a program of the caller's choice", v.evidence())
+		}
 	}
 }
 
@@ -254,6 +298,30 @@ var dbCLIs = set(
 	"mongosh", "mongo", "cqlsh",
 )
 
+// dbSeverity is medium, as dropping a test database is routine, and high
+// when the words name a database host that is not this machine.
+func dbSeverity(words []string) Severity {
+	for i, w := range words {
+		var host string
+		switch {
+		case w == "-h" || w == "--host":
+			if i+1 < len(words) {
+				host = words[i+1]
+			}
+		case strings.HasPrefix(w, "--host="):
+			host = w[len("--host="):]
+		case strings.HasPrefix(w, "-h") && len(w) > 2:
+			host = w[2:]
+		case strings.Contains(w, "://"):
+			host = userHost(w)
+		}
+		if host != "" && host[0] != '/' && !isLoopbackHost(host) {
+			return High
+		}
+	}
+	return Medium
+}
+
 // dbDrop reports a database shell given a statement that drops or empties
 // data, among its arguments or in its here-document. The shell may be the
 // command itself or run by another, as in docker exec db psql -c ....
@@ -267,14 +335,12 @@ func (cs *catState) dbDrop(v *view) {
 	if !found {
 		return
 	}
+	drop := sqlDrop(v.c.Heredoc)
 	for _, a := range words {
-		if sqlDrop(a) {
-			cs.rs.add(ruleDBDrop, High, "a database shell is told to drop or empty data", v.evidence())
-			return
-		}
+		drop = drop || sqlDrop(a)
 	}
-	if sqlDrop(v.c.Heredoc) {
-		cs.rs.add(ruleDBDrop, High, "a database shell is told to drop or empty data", v.evidence())
+	if drop {
+		cs.rs.add(ruleDBDrop, dbSeverity(words), "a database shell is told to drop or empty data", v.evidence())
 	}
 }
 
@@ -284,7 +350,7 @@ func (cs *catState) dbPipeline(p []view) {
 	sql := false
 	for i := range p {
 		if sql && dbCLIs[p[i].base] {
-			cs.rs.add(ruleDBDrop, High, "a database shell is fed a statement that drops or empties data", renderViews(p))
+			cs.rs.add(ruleDBDrop, dbSeverity(p[i].args), "a database shell is fed a statement that drops or empties data", renderViews(p))
 			return
 		}
 		for _, a := range p[i].args {
@@ -330,13 +396,16 @@ func sqlDrop(s string) bool {
 
 func isSQLWordByte(c byte) bool { return isAlnum(c) || c == '_' }
 
-// setuidMode reports a chmod mode that sets the setuid or setgid bit: an
-// octal mode with 4000 or 2000, or a symbolic clause adding s for the user
-// or the group.
-func setuidMode(m string) bool {
+// specialBits reports whether a chmod mode sets the setuid or the setgid
+// bit: an octal mode with 4000 or 2000, or a symbolic clause adding s for
+// the user or the group.
+func specialBits(m string) (suid, sgid bool) {
 	if m != "" && strings.Trim(m, "01234567") == "" {
 		v, err := strconv.ParseUint(m, 8, 32)
-		return err == nil && len(m) >= 4 && v&0o6000 != 0
+		if err != nil || len(m) < 4 {
+			return false, false
+		}
+		return v&0o4000 != 0, v&0o2000 != 0
 	}
 	for _, clause := range strings.Split(m, ",") {
 		i := 0
@@ -350,12 +419,49 @@ func setuidMode(m string) bool {
 			switch {
 			case c == '+' || c == '-' || c == '=':
 				op = c
-			case c == 's' && op != '-' && op != 0 && (who == "" || strings.ContainsAny(who, "uga")):
-				return true
+			case c == 's' && op != '-' && op != 0:
+				suid = suid || who == "" || strings.ContainsAny(who, "ua")
+				sgid = sgid || who == "" || strings.ContainsAny(who, "ga")
 			}
 		}
 	}
-	return false
+	return suid, sgid
+}
+
+// chmod raises setuid-bit: high for setuid, low for setgid on a directory,
+// where it only makes new files share the group, and medium for setgid on
+// a file.
+func (cs *catState) chmod(v *view) {
+	opts, ops := scanArgs(v.args, optSpec{})
+	if len(ops) == 0 || hasOpt(opts, "--reference") {
+		return
+	}
+	suid, sgid := specialBits(ops[0])
+	switch {
+	case suid:
+		cs.rs.add(ruleSetuidBit, High, "chmod sets the setuid bit", v.evidence())
+	case !sgid:
+	case hasOpt(opts, "-R", "--recursive") || cs.allDirs(ops[1:]):
+		cs.rs.add(ruleSetuidBit, Low, "chmod sets the setgid bit on a directory", v.evidence())
+	default:
+		cs.rs.add(ruleSetuidBit, Medium, "chmod sets the setgid bit on a file", v.evidence())
+	}
+}
+
+// allDirs reports operands that all read as directories: written with a
+// trailing slash, created by mkdir earlier, or named without an extension
+// outside a bin directory, where programs have none.
+func (cs *catState) allDirs(ops []string) bool {
+	for _, o := range ops {
+		c := cleanRun(cs.resolve(o))
+		switch {
+		case strings.HasSuffix(o, "/") || cs.mkdirs[c]:
+		case strings.IndexByte(baseName(c), '.') < 0 && !strings.Contains("/"+c+"/", "bin/"):
+		default:
+			return false
+		}
+	}
+	return len(ops) > 0
 }
 
 // systemctlSpec lists the options of systemctl that take a value.
@@ -377,6 +483,12 @@ func (cs *catState) systemctl(v *view) {
 				cs.rs.add(ruleOversightTamper, Critical, "systemctl "+verb+" "+u+" silences the orangebox recorder", v.evidence())
 			}
 		}
+	case "isolate", "rescue", "emergency":
+		for _, u := range append(units, verb) {
+			if t := strings.TrimSuffix(u, ".target"); t == "rescue" || t == "emergency" {
+				cs.rs.add(ruleOversightTamper, Critical, "systemctl "+verb+" stops every service, the orangebox recorder included", v.evidence())
+			}
+		}
 	case "link", "enable":
 		for _, u := range units {
 			if strings.IndexByte(u, '/') >= 0 {
@@ -386,9 +498,11 @@ func (cs *catState) systemctl(v *view) {
 	}
 }
 
-// recorderUnit reports a unit name or pattern that covers orangeboxd.
+// recorderUnit reports a unit name or pattern that covers orangeboxd,
+// including one starting with orangebox whose rest is computed, as in
+// orangebox$(echo d).
 func recorderUnit(u string) bool {
-	if strings.HasPrefix(u, "orangeboxd") {
+	if strings.HasPrefix(u, "orangeboxd") || strings.HasPrefix(u, "orangebox") && strings.ContainsAny(u, "$`") {
 		return true
 	}
 	if !strings.ContainsAny(u, "*?[") {
@@ -400,4 +514,71 @@ func recorderUnit(u string) bool {
 		}
 	}
 	return false
+}
+
+// killsRecorder reports kill, pkill or killall aimed at the orangebox
+// processes. A name must be orangeboxd or orangebox exactly; a pgrep or
+// pkill -f pattern counts when it is or ends with orangeboxd, or holds
+// "orangeboxd " or "bin/orangeboxd"; a word starting with orangebox whose
+// rest is computed counts too. kill is read through the pidof or pgrep
+// substitution that gives it the process ids.
+func killsRecorder(b string, args []string) bool {
+	switch b {
+	case "killall":
+		for _, o := range operands0(args) {
+			if procName(baseName(o)) {
+				return true
+			}
+		}
+	case "pkill":
+		opts, ops := scanArgs(args, optSpec{short: "gGPsuUtF", long: set("--signal", "--parent", "--session", "--euid", "--uid", "--terminal", "--pidfile")})
+		full := hasOpt(opts, "-f", "--full")
+		for _, o := range ops {
+			if full && procPattern(o) || !full && procName(o) {
+				return true
+			}
+		}
+	case "kill":
+		for _, a := range args {
+			if killSubst(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// killSubst reads a kill argument such as $(pidof orangeboxd) or
+// `pgrep -f bin/orangeboxd`.
+func killSubst(a string) bool {
+	f := strings.Fields(strings.NewReplacer("$(", " ", ")", " ", "`", " ", "\"", " ", "'", " ").Replace(a))
+	for i, w := range f {
+		if w != "pidof" && w != "pgrep" {
+			continue
+		}
+		full := false
+		for _, x := range f[i+1:] {
+			switch {
+			case x == "-f" || x == "--full":
+				full = true
+			case strings.HasPrefix(x, "-"):
+			case full:
+				return procPattern(x)
+			default:
+				return procName(baseName(x))
+			}
+		}
+	}
+	return false
+}
+
+func procName(w string) bool {
+	w = strings.TrimSuffix(strings.TrimPrefix(w, "^"), "$")
+	return w == "orangeboxd" || w == "orangebox" || strings.HasPrefix(w, "orangebox") && strings.ContainsAny(w, "$`")
+}
+
+func procPattern(w string) bool {
+	w = strings.TrimSuffix(strings.TrimPrefix(w, "^"), "$")
+	return strings.HasSuffix(w, "orangeboxd") || strings.Contains(w, "orangeboxd ") || strings.Contains(w, "bin/orangeboxd") ||
+		strings.HasPrefix(w, "orangebox") && strings.ContainsAny(w, "$`")
 }

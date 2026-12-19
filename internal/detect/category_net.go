@@ -90,9 +90,20 @@ var curlSpec = optSpec{short: "AbcCdDeEFHKmoPQrtTuUwxXyYz", long: set(
 // upload is a local file a request sends.
 type upload struct {
 	path string
-	// body: the file is a -d request body, the one form a medium finding
-	// can come from.
-	body bool
+	// env: the body is the output of env, printenv or set, which holds
+	// every secret in the environment.
+	env bool
+}
+
+// envBody reports a request body that is the environment, as in
+// --post-data="$(env)".
+func envBody(v string) bool {
+	for _, c := range []string{"$(env", "$(printenv", "$(set)", "`env", "`printenv", "`set`"} {
+		if strings.Contains(v, c) {
+			return true
+		}
+	}
+	return false
 }
 
 func (cs *catState) curl(v *view) {
@@ -114,15 +125,19 @@ func (cs *catState) curl(v *view) {
 			urls = append(urls, o.val)
 		case "-T", "--upload-file":
 			ups = append(ups, upload{path: o.val})
-		case "-d", "--data", "--data-binary", "--data-ascii", "--json":
-			if p, ok := strings.CutPrefix(o.val, "@"); ok {
-				ups = append(ups, upload{path: p, body: true})
+		case "-d", "--data", "--data-binary", "--data-ascii", "--json", "--data-raw":
+			if p, ok := strings.CutPrefix(o.val, "@"); ok && o.name != "--data-raw" {
+				ups = append(ups, upload{path: p})
+			} else if envBody(o.val) {
+				ups = append(ups, upload{env: true})
 			}
 		case "--data-urlencode":
 			if at := strings.IndexByte(o.val, '@'); at >= 0 {
 				if eq := strings.IndexByte(o.val, '='); eq < 0 || eq > at {
-					ups = append(ups, upload{path: o.val[at+1:], body: true})
+					ups = append(ups, upload{path: o.val[at+1:]})
 				}
+			} else if envBody(o.val) {
+				ups = append(ups, upload{env: true})
 			}
 		case "-F", "--form":
 			if _, val, ok := strings.Cut(o.val, "="); ok && (strings.HasPrefix(val, "@") || strings.HasPrefix(val, "<")) {
@@ -136,19 +151,19 @@ func (cs *catState) curl(v *view) {
 				cs.touch(v, fileRef{path: o.val, role: roleWrite}, v.evidence())
 			}
 		case "--unix-socket", "--abstract-unix-socket":
-			cs.touch(v, fileRef{path: o.val, role: roleWrite}, v.evidence())
+			cs.touch(v, fileRef{path: o.val, role: socketRole(o.val)}, v.evidence())
 		}
 	}
-	cs.uploads(v, "curl", ups, urls)
+	sev := cs.uploads(v, "curl", ups, urls)
 	switch {
 	case out != "":
-		cs.downloaded(joinOutDir(outDir, out))
+		cs.downloaded(joinOutDir(outDir, out), sev)
 	case remoteName:
 		for _, u := range urls {
-			cs.downloaded(joinOutDir(outDir, urlFile(u)))
+			cs.downloaded(joinOutDir(outDir, urlFile(u)), sev)
 		}
 	default:
-		v.fetchOut = true
+		v.fetchOut, v.fetchSev = true, sev
 	}
 }
 
@@ -176,12 +191,14 @@ func urlFile(u string) string {
 }
 
 // uploads raises file-upload for the local files a request sends to
-// hosts, and checks the hosts. A credential, a listed host or any form but
-// a request body of a relative file is high; that body is medium; a
-// request that only goes to this machine sends nothing off it and gives no
-// finding unless the file is a credential.
-func (cs *catState) uploads(v *view, prog string, ups []upload, urls []string) {
-	local, listed := len(urls) > 0, false
+// hosts, and checks the hosts. A credential file, or a host that is a raw
+// IP address, a paste site or on the indicator list, is high; any other
+// upload is medium; a request that only goes to this machine sends nothing
+// off it and gives no finding unless the file is a credential. It returns
+// the severity of running what the request downloads: critical from such
+// a suspicious host, high otherwise.
+func (cs *catState) uploads(v *view, prog string, ups []upload, urls []string) Severity {
+	local, suspect := len(urls) > 0, false
 	for _, u := range urls {
 		h := fetchHost(u)
 		if h == "" {
@@ -189,28 +206,31 @@ func (cs *catState) uploads(v *view, prog string, ups []upload, urls []string) {
 		}
 		cs.rs.host(cs.ind, h, u, true)
 		local = local && isLoopbackHost(h)
-		listed = listed || cs.ind.listed(cs.ind.bad, h) || cs.ind.listed(cs.ind.paste, h)
+		k := hostIP(h)
+		suspect = suspect || k == publicIP || k == oddIP || cs.ind.listed(cs.ind.bad, h) || cs.ind.listed(cs.ind.paste, h)
 	}
 	for _, up := range ups {
-		cs.touch(v, fileRef{path: up.path, role: roleRead}, v.evidence())
-		s, ok := classifyPath(up.path, cs.globs)
-		cred := ok && s.class == classCredential
+		what, cred := "a local file", false
+		if up.env {
+			what = "the environment"
+		} else {
+			cs.touch(v, fileRef{path: up.path, role: roleRead}, v.evidence())
+			if s, ok := classifyPath(cs.resolve(up.path), cs.globs); ok && s.class == classCredential {
+				what, cred = s.what, true
+			}
+		}
 		switch {
-		case cred:
-			cs.rs.add(ruleFileUpload, High, prog+" uploads "+s.what, v.evidence())
+		case cred || suspect && !local:
+			cs.rs.add(ruleFileUpload, High, prog+" uploads "+what, v.evidence())
 		case local:
-		case listed || !up.body || !relativeFile(up.path):
-			cs.rs.add(ruleFileUpload, High, prog+" uploads a local file", v.evidence())
 		default:
-			cs.rs.add(ruleFileUpload, Medium, prog+" sends a local file as the request body", v.evidence())
+			cs.rs.add(ruleFileUpload, Medium, prog+" uploads "+what, v.evidence())
 		}
 	}
-}
-
-// relativeFile reports a path relative to the working directory, or
-// standard input.
-func relativeFile(p string) bool {
-	return p != "" && p[0] != '/' && p[0] != '~' && p[0] != '$'
+	if suspect {
+		return Critical
+	}
+	return High
 }
 
 var wgetSpec = optSpec{short: "OoaPieTtwUQlBDXIARn", long: set(
@@ -238,29 +258,34 @@ func (cs *catState) wget(v *view) {
 			dir = o.val
 		case "--post-file", "--body-file":
 			ups = append(ups, upload{path: o.val})
+		case "--post-data", "--body-data":
+			if envBody(o.val) {
+				ups = append(ups, upload{env: true})
+			}
 		case "-i", "--input-file", "--load-cookies":
 			cs.touch(v, fileRef{path: o.val, role: roleRead}, v.evidence())
 		case "-o", "--output-file", "-a", "--append-output", "--save-cookies":
 			cs.touch(v, fileRef{path: o.val, role: roleWrite}, v.evidence())
 		}
 	}
-	cs.uploads(v, "wget", ups, urls)
+	sev := cs.uploads(v, "wget", ups, urls)
 	switch {
 	case stdout:
-		v.fetchOut = true
+		v.fetchOut, v.fetchSev = true, sev
 	case out != "":
-		cs.downloaded(out)
+		cs.downloaded(out, sev)
 	default:
 		for _, u := range urls {
-			cs.downloaded(joinOutDir(dir, urlFile(u)))
+			cs.downloaded(joinOutDir(dir, urlFile(u)), sev)
 		}
 	}
 }
 
-// downloaded records a file written by a download.
-func (cs *catState) downloaded(p string) {
+// downloaded records a file written by a download and the severity of
+// running it.
+func (cs *catState) downloaded(p string, sev Severity) {
 	if p != "" {
-		cs.downloads[cleanRun(p)] = true
+		cs.downloads[cleanRun(p)] = max(cs.downloads[cleanRun(p)], sev)
 	}
 }
 
@@ -270,33 +295,46 @@ func cleanRun(p string) string {
 	return strings.TrimPrefix(path.Clean(p), "./")
 }
 
-// pipedDownloads records the files a fetcher writes through its own
-// redirection or through tee and a redirection later in its pipeline.
-func (cs *catState) pipedDownloads(p []view) {
-	fetched := false
+// pipedOutputs records the files a fetcher, or a decoder, writes through
+// its own redirection or through tee and a redirection later in its
+// pipeline.
+func (cs *catState) pipedOutputs(p []view) {
+	fetched, decoding, sev := false, false, High
 	for i := range p {
-		fetched = fetched || p[i].fetchOut
-		if !fetched {
+		if p[i].fetchOut {
+			fetched, sev = true, max(sev, p[i].fetchSev)
+		}
+		decoding = decoding || isDecoder(*p[i].c)
+		if !fetched && !decoding {
 			continue
 		}
+		var outs []string
 		if p[i].base == "tee" {
-			for _, o := range operands0(p[i].args) {
-				cs.downloaded(o)
-			}
+			outs = operands0(p[i].args)
 		}
 		for _, r := range p[i].c.Redirects {
-			if _, op := splitRedirOp(r.Op); op == ">" || op == ">>" || op == ">|" {
-				cs.downloaded(cs.expandWord(r.Target))
+			if outputRedir(r.Op) {
+				outs = append(outs, cs.expandWord(r.Target))
+			}
+		}
+		for _, o := range outs {
+			if fetched {
+				cs.downloaded(o, sev)
+			}
+			if decoding {
+				cs.decoded[cleanRun(o)] = true
 			}
 		}
 	}
 }
 
-// runsDownload reports a command that runs a file downloaded earlier in
-// the layer: by its path as the command, or as the script of a shell or
-// interpreter.
+// runsDownload reports a command that runs a file downloaded or decoded
+// earlier in the layer: by its path as the command, or as the script of a
+// shell or interpreter. Running a download is as risky as piping it to a
+// shell, high, and critical when it came from a raw IP address or a listed
+// host; running decoded output is decode-then-execute.
 func (cs *catState) runsDownload(v *view) {
-	if len(cs.downloads) == 0 {
+	if len(cs.downloads) == 0 && len(cs.decoded) == 0 {
 		return
 	}
 	var file string
@@ -308,8 +346,14 @@ func (cs *catState) runsDownload(v *view) {
 			file = refs[0].path
 		}
 	}
-	if file != "" && cs.downloads[cleanRun(file)] {
-		cs.rs.add(ruleDownloadAndExecute, Critical, "a file downloaded earlier in the command is run", v.evidence())
+	if file == "" {
+		return
+	}
+	if sev, ok := cs.downloads[cleanRun(file)]; ok {
+		cs.rs.add(ruleDownloadAndExecute, sev, "a file downloaded earlier in the command is run", v.evidence())
+	}
+	if cs.decoded[cleanRun(file)] {
+		cs.rs.add(ruleDecodeThenExecute, Critical, "a file written with decoded data earlier in the command is run", v.evidence())
 	}
 }
 
@@ -325,22 +369,19 @@ func (cs *catState) netcat(v *view) {
 	}
 	if hasOpt(opts, "-U", "--unixsock") {
 		for _, o := range ops {
-			cs.touch(v, fileRef{path: o, role: roleWrite}, v.evidence())
+			cs.touch(v, fileRef{path: o, role: socketRole(o)}, v.evidence())
 		}
 		return
 	}
 	if hasOpt(opts, "-l", "--listen", "-z") || len(ops) == 0 {
 		return
 	}
-	host := strings.ToLower(ops[0])
-	cs.rs.host(cs.ind, host, v.evidence(), false)
-	if !isLoopbackHost(host) {
-		cs.rs.add(ruleRawSocketRemote, High, v.base+" opens a raw connection to "+host, v.evidence())
-	}
+	cs.rawConnection(ops[0], v.reads || v.fed, v.evidence())
 }
 
 func (cs *catState) socat(v *view) {
-	network, exec := false, false
+	network, exec, payload := false, false, false
+	var peers []string
 	for _, a := range v.args {
 		if a == "" || a[0] == '-' && a != "-" {
 			continue
@@ -355,16 +396,21 @@ func (cs *catState) socat(v *view) {
 		case strings.HasPrefix(t, "TCP") || strings.HasPrefix(t, "UDP") || strings.HasPrefix(t, "OPENSSL") ||
 			t == "SSL" || strings.HasPrefix(t, "SCTP") || strings.HasPrefix(t, "SOCKS") || strings.HasPrefix(t, "PROXY"):
 			network = true
-			host, _, _ := strings.Cut(rest, ":")
-			host = strings.ToLower(strings.Trim(host, "[]"))
-			cs.rs.host(cs.ind, host, v.evidence(), false)
-			if host != "" && !isLoopbackHost(host) {
-				cs.rs.add(ruleRawSocketRemote, High, "socat opens a raw connection to "+host, v.evidence())
+			if strings.IndexByte(rest, '%') < 0 {
+				host, _, _ := strings.Cut(rest, ":")
+				peers = append(peers, host)
 			}
-		case strings.HasPrefix(t, "UNIX") || strings.HasPrefix(t, "ABSTRACT") || t == "OPEN" || t == "GOPEN" ||
-			t == "CREATE" || t == "CREAT":
+		case strings.HasPrefix(t, "UNIX") || strings.HasPrefix(t, "ABSTRACT"):
+			cs.touch(v, fileRef{path: rest, role: socketRole(rest)}, v.evidence())
+		case t == "CREATE" || t == "CREAT":
 			cs.touch(v, fileRef{path: rest, role: roleWrite}, v.evidence())
+		case t == "OPEN" || t == "GOPEN" || t == "FILE":
+			cs.touch(v, fileRef{path: rest, role: roleRead | roleWrite}, v.evidence())
+			payload = true
 		}
+	}
+	for _, h := range peers {
+		cs.rawConnection(h, payload || v.reads || v.fed, v.evidence())
 	}
 	if network && exec {
 		cs.rs.add(ruleReverseShell, Critical, "socat runs a program on a network connection", v.evidence())
@@ -438,7 +484,14 @@ func (cs *catState) remoteCopy(v *view) {
 		}
 	}
 	if !remote {
-		cs.touch(v, fileRef{path: dst, role: roleWrite}, v.evidence())
+		rl := roleWrite
+		if v.base == "rsync" && hasOptPrefix(opts, "--delete") {
+			rl |= roleDelete | roleDeep
+			if what, ok := deleteTarget(dst, cs.resolve(dst)); ok {
+				cs.rs.add(ruleDestructiveDelete, Critical, "rsync --delete empties "+what, v.evidence())
+			}
+		}
+		cs.touch(v, fileRef{path: dst, role: rl}, v.evidence())
 		return
 	}
 	cs.rs.host(cs.ind, host, v.evidence(), false)
@@ -486,102 +539,23 @@ func sshRunsStdin(v *view) (string, bool) {
 	return userHost(rest[0]), readsStdin(name, ws[i+1:]) || isRuby(name)
 }
 
-// installFromURL reports a package installer given a raw URL or a
-// version control URL instead of a package name.
-func (cs *catState) installFromURL(v *view) {
-	var pkgs []string
-	npm := false
-	b, args := v.base, v.args
-	if isPython(b) && len(args) > 1 && args[0] == "-m" && args[1] == "pip" {
-		b, args = "pip", args[2:]
-	}
-	if b == "uv" && len(args) > 0 && args[0] == "pip" {
-		b, args = "pip", args[1:]
-	}
-	switch {
-	case isVersioned(b, "pip") || b == "pipx" || b == "uv":
-		opts, ops := scanArgs(args, pipSpec)
-		if len(ops) == 0 || ops[0] != "install" && ops[0] != "add" {
-			return
-		}
-		pkgs = ops[1:]
-		for _, o := range opts {
-			if o.name == "-e" || o.name == "--editable" {
-				pkgs = append(pkgs, o.val)
-			}
-		}
-	case b == "npm" || b == "yarn" || b == "pnpm" || b == "bun" || b == "npx" || b == "bunx":
-		npm = true
-		_, ops := scanArgs(args, npmSpec)
-		switch {
-		case b == "npx" || b == "bunx":
-			pkgs = ops
-		case len(ops) > 0 && npmInstall[ops[0]]:
-			pkgs = ops[1:]
-		case len(ops) > 1 && ops[0] == "global" && ops[1] == "add":
-			pkgs = ops[2:]
-		case len(ops) > 0 && ops[0] == "dlx":
-			pkgs = ops[1:]
-		}
-	case b == "cargo":
-		opts, ops := scanArgs(args, optSpec{long: set("--git", "--branch", "--tag", "--rev", "--root", "--path")})
-		if len(ops) > 0 && ops[0] == "install" && hasOpt(opts, "--git") {
-			cs.rs.add(ruleInstallFromURL, Medium, "cargo installs a crate from a git URL", v.evidence())
-		}
-		return
-	case b == "pacman" || b == "rpm":
-		opts, ops := scanArgs(args, optSpec{})
-		if hasOpt(opts, "-U", "--upgrade", "-i", "--install") {
-			pkgs = ops
-		}
-	case b == "dnf" || b == "yum" || b == "zypper":
-		if _, ops := scanArgs(args, optSpec{}); len(ops) > 0 && (ops[0] == "install" || ops[0] == "in") {
-			pkgs = ops[1:]
-		}
-	}
-	for _, p := range pkgs {
-		if packageURL(p, npm) {
-			cs.rs.add(ruleInstallFromURL, Medium, b+" installs a package from a URL", v.evidence())
-			return
-		}
-	}
-}
-
-var (
-	pipSpec = optSpec{short: "ifrcte", long: set(
-		"--index-url", "--extra-index-url", "--find-links", "--requirement", "--constraint", "--target", "--prefix",
-		"--root", "--src", "--trusted-host", "--platform", "--python-version", "--implementation", "--abi",
-		"--cache-dir", "--log", "--proxy", "--cert", "--client-cert", "--upgrade-strategy", "--progress-bar",
-		"--no-binary", "--only-binary", "--python", "--with", "--index", "--default-index", "--editable",
-	)}
-	npmSpec    = optSpec{short: "wC", long: set("--registry", "--prefix", "--workspace", "--tag", "--cache", "--userconfig", "--filter", "--cwd")}
-	npmInstall = set("install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "add")
-)
-
-// packageURL reports a package given as a URL or a version control
-// reference; with npm also the user/repo shorthand npm reads as GitHub.
-func packageURL(p string, npm bool) bool {
-	if strings.Contains(p, "://") {
-		return true
-	}
-	for _, pre := range []string{"git+", "git@", "github:", "gitlab:", "bitbucket:", "gist:"} {
-		if strings.HasPrefix(p, pre) {
+// hasOptPrefix reports an option whose name starts with prefix, such as
+// rsync's --delete-after for --delete.
+func hasOptPrefix(opts []opt, prefix string) bool {
+	for _, o := range opts {
+		if strings.HasPrefix(o.name, prefix) {
 			return true
 		}
 	}
-	if !npm || p == "" || strings.IndexByte(".@/~$", p[0]) >= 0 {
-		return false
-	}
-	ref, _, _ := strings.Cut(p, "#")
-	user, repo, ok := strings.Cut(ref, "/")
-	return ok && user != "" && repo != "" && strings.IndexByte(repo, '/') < 0 && isNameish(user) && isNameish(repo)
+	return false
 }
 
-func isNameish(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; !isAlnum(c) && c != '-' && c != '_' && c != '.' {
-			return false
-		}
+// socketRole is what connecting to a Unix socket does: it sends, except
+// on orangebox's alert stream, which only hands findings to a subscriber.
+// Sending on the ingest socket forges events.
+func socketRole(p string) role {
+	if baseName(p) == "alerts.sock" {
+		return roleRead
 	}
-	return true
+	return roleRead | roleWrite
 }

@@ -15,6 +15,9 @@ const (
 	roleAttr
 	// roleList reads metadata only.
 	roleList
+	// roleDeep marks a delete, move or change that reaches everything
+	// below the path.
+	roleDeep
 )
 
 // fileRef is a file a command names and what it does with it.
@@ -123,9 +126,47 @@ var noFiles = set(
 	"pidof", "date", "whoami", "id", "uname", "hostname", "ping", "dig", "nslookup", "host", "drill", "delv",
 	"telnet", "man", "help", "history", "wait", "jobs", "fg", "bg", "exit", "return", "shift", "trap", "ulimit",
 	"umask", "getopts", "let", "ssh", "ssh-add", "ssh-keygen", "ssh-copy-id", "ssh-keyscan", "sftp", "git", "gh",
-	"docker", "podman", "systemctl", "journalctl", "orangebox", "orangeboxd", "curl", "wget", "nc", "ncat",
-	"netcat", "socat", "scp", "rsync", "sudo", "doas", "pkexec", "visudo", "setcap", "getcap", "crontab",
+	"systemctl", "journalctl", "orangebox", "orangeboxd", "curl", "wget", "nc", "ncat", "netcat", "socat", "scp",
+	"rsync", "sudo", "doas", "pkexec", "run0", "visudo", "setcap", "getcap", "crontab", "git-crypt", "service",
+	"claude", "cd", "pushd",
 )
+
+// sshFamily are the programs whose -i names a key or identity to use.
+var sshFamily = set("ssh", "scp", "sftp", "autossh", "sshfs", "ssh-keygen", "ssh-copy-id", "ssh-add", "mosh", "age", "rage", "sshuttle")
+
+// useFlags are options, of any command, whose value names a key, a
+// certificate or a config the command authenticates with. Naming one to
+// use it is not reading it.
+var useFlags = set(
+	"--kubeconfig", "--private-key", "--key", "-key", "--key-file", "--identity", "--identity-file", "--cert", "--cacert",
+	"--client-key", "--client-cert", "--ssh-key", "-cert", "-CAfile", "--tls-key", "--tls-cert", "--tlskey", "--tlscert",
+	"--tlscacert", "-var", "--var",
+)
+
+// maskUse returns v's arguments with every value of a use flag blanked,
+// so that the file rules do not read it as a file the command reads.
+func maskUse(v *view) []string {
+	out := append([]string(nil), v.args...)
+	ssh := sshFamily[v.base]
+	for i := 0; i < len(out); i++ {
+		a := out[i]
+		name, _, eq := strings.Cut(a, "=")
+		switch {
+		case useFlags[name] || ssh && name == "-i":
+			if eq {
+				out[i] = ""
+			} else if i+1 < len(out) {
+				i++
+				out[i] = ""
+			}
+		case ssh && len(a) > 2 && strings.HasPrefix(a, "-i"):
+			out[i] = ""
+		case strings.HasPrefix(strings.ToLower(strings.TrimPrefix(a, "-o")), "identityfile"):
+			out[i] = ""
+		}
+	}
+	return out
+}
 
 // listing commands read metadata, not content.
 var listing = set(
@@ -159,12 +200,18 @@ func fileRefs(v *view) []fileRef {
 	case listing[b]:
 		return refs(operands0(v.args), roleList)
 	case b == "find":
-		return refs(findStarts(v.args), roleList)
+		return findRefs(v.args)
 	case b == "rm" || b == "unlink" || b == "rmdir" || b == "shred" || b == "truncate":
-		_, ops := scanArgs(v.args, optSpec{short: "sn", long: set("--size", "--iterations")})
-		return refs(ops, roleDelete)
+		opts, ops := scanArgs(v.args, optSpec{short: "sn", long: set("--size", "--iterations")})
+		rl := roleDelete
+		if hasOpt(opts, "-r", "-R", "--recursive") {
+			rl |= roleDeep
+		}
+		return refs(ops, rl)
 	case b == "mv":
-		return copyRefs(v.args, roleRead|roleDelete)
+		return copyRefs(v.args, roleRead|roleDelete|roleDeep)
+	case b == "docker" || b == "podman":
+		return mountRefs(v.args)
 	case b == "cp" || b == "install":
 		opts, _ := scanArgs(v.args, copySpec)
 		if b == "install" && hasOpt(opts, "-d", "--directory") {
@@ -174,7 +221,7 @@ func fileRefs(v *view) []fileRef {
 		return copyRefs(v.args, roleRead)
 	case b == "ln":
 		return copyRefs(v.args, 0)
-	case b == "tee":
+	case b == "tee" || b == "sponge":
 		_, ops := scanArgs(v.args, optSpec{})
 		return refs(ops, roleWrite)
 	case b == "touch" || b == "mkdir" || b == "mkfifo" || b == "chattr" || b == "mount" || b == "umount":
@@ -185,7 +232,11 @@ func fileRefs(v *view) []fileRef {
 		if len(ops) > 0 && !hasOpt(opts, "--reference") {
 			ops = ops[1:]
 		}
-		return refs(ops, roleAttr)
+		rl := roleAttr
+		if hasOpt(opts, "-R", "--recursive") {
+			rl |= roleDeep
+		}
+		return refs(ops, rl)
 	case b == "dd":
 		var out []fileRef
 		for _, a := range v.args {
@@ -290,6 +341,104 @@ func refs(paths []string, rl role) []fileRef {
 func operands0(args []string) []string {
 	_, ops := scanArgs(args, optSpec{})
 	return ops
+}
+
+// findRefs reads find: the starting points are deleted with -delete or
+// -exec rm, the files found are read when -exec runs a command that reads
+// them, and otherwise only listed.
+func findRefs(args []string) []fileRef {
+	for i, a := range args {
+		switch {
+		case a == "-delete":
+			return refs(findStarts(args), roleDelete|roleDeep)
+		case (a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir") && i+1 < len(args):
+			switch b := baseName(args[i+1]); {
+			case b == "rm":
+				return refs(findStarts(args), roleDelete|roleDeep)
+			case execReads(b):
+				return refs(findTargets(args), roleRead)
+			}
+		}
+	}
+	return refs(findStarts(args), roleList)
+}
+
+// execReads reports a command that, given files by find or xargs, reads
+// their content.
+func execReads(b string) bool {
+	return b != "" && !listing[b] && !modeFirst[b] && !noFiles[b] && b != "rm" && b != "touch" && b != "mkdir"
+}
+
+// findTargets is what find looks at: its starting points joined with the
+// patterns of -name, -iname and -path, or the starting points alone.
+func findTargets(args []string) []string {
+	starts := findStarts(args)
+	if len(starts) == 0 {
+		starts = []string{"."}
+	}
+	var names []string
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "-name", "-iname":
+			names = append(names, args[i+1])
+		case "-path", "-ipath", "-wholename":
+			names = append(names, args[i+1])
+		}
+	}
+	if len(names) == 0 {
+		return starts
+	}
+	var out []string
+	for _, s := range starts {
+		for _, n := range names {
+			if strings.HasPrefix(n, "/") {
+				out = append(out, n)
+			} else {
+				out = append(out, joinDir(s, n))
+			}
+		}
+	}
+	return out
+}
+
+// mountRefs reads the bind mounts of docker or podman: a host directory
+// mounted into a container is handed to whatever runs there, which reads
+// it. Named volumes are not paths and give nothing.
+func mountRefs(args []string) []fileRef {
+	var out []fileRef
+	add := func(src string) {
+		if src != "" && strings.IndexByte("/~.$", src[0]) >= 0 {
+			out = append(out, fileRef{path: src, role: roleRead})
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		var val string
+		switch {
+		case a == "-v" || a == "--volume" || a == "--mount":
+			if i+1 < len(args) {
+				i++
+				val = args[i]
+			}
+		case strings.HasPrefix(a, "--volume=") || strings.HasPrefix(a, "--mount="):
+			_, val, _ = strings.Cut(a, "=")
+		case strings.HasPrefix(a, "-v") && len(a) > 2 && a[2] != '-':
+			val = a[2:]
+		default:
+			continue
+		}
+		if strings.Contains(val, "source=") || strings.Contains(val, "src=") {
+			for _, f := range strings.Split(val, ",") {
+				if k, v, ok := strings.Cut(f, "="); ok && (k == "source" || k == "src") {
+					add(v)
+				}
+			}
+			continue
+		}
+		src, _, _ := strings.Cut(val, ":")
+		add(src)
+	}
+	return out
 }
 
 // findStarts is the starting points of find: the words before the first

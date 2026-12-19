@@ -102,7 +102,27 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 	case "WebFetch":
 		e.URLs = appendNonEmpty(e.URLs, str(in, "url"))
 	}
+	if e.ToolKind == event.KindMCP || e.ToolKind == event.KindOther {
+		e.Command = shellField(in)
+	}
 	return e, nil
+}
+
+// shellField finds a shell command among the inputs of an MCP or unknown
+// tool: a command, cmd, script or shell field, or code whose language is a
+// shell. Such a tool runs commands outside the Bash tool, and they must
+// not escape the shell analysis.
+func shellField(in map[string]json.RawMessage) string {
+	for _, k := range []string{"command", "cmd", "script", "shell"} {
+		if v := str(in, k); v != "" {
+			return v
+		}
+	}
+	switch strings.ToLower(str(in, "language")) {
+	case "sh", "bash", "shell", "zsh":
+		return str(in, "code")
+	}
+	return ""
 }
 
 func toolKind(name string) string {

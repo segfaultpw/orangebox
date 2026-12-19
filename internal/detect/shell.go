@@ -16,6 +16,17 @@ type Script struct {
 	// Parsed is false when the shell parser could not read the text; the
 	// pipelines then come from a tolerant tokenizer and are less exact.
 	Parsed bool
+
+	// loops are the for loops over a word list, in order.
+	loops []loopVar
+}
+
+// loopVar is a for loop: its variable, the words it takes, as written
+// after quote removal, and the index of the first pipeline the loop holds.
+type loopVar struct {
+	name  string
+	items []string
+	at    int
 }
 
 // Cmd is one simple command.
@@ -132,7 +143,7 @@ func parseTree(src string, r *run) (Script, bool) {
 	}
 	b := &builder{src: src, r: r, vars: map[string]wordInfo{}}
 	b.stmts(f.Stmts)
-	return Script{Pipelines: b.out, Parsed: true}, true
+	return Script{Pipelines: b.out, Parsed: true, loops: b.loops}, true
 }
 
 // builder turns a syntax tree into a Script.
@@ -145,7 +156,8 @@ type builder struct {
 	decoders, fetchers int
 	// vars holds, for each variable assigned so far, whether its value
 	// came from a decoding or fetching substitution.
-	vars map[string]wordInfo
+	vars  map[string]wordInfo
+	loops []loopVar
 }
 
 func (b *builder) stmts(ss []*syntax.Stmt) {
@@ -223,10 +235,29 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 			p = b.stage(c.Stmt, p, piped)
 		}
 	default:
+		if f, ok := c.(*syntax.ForClause); ok {
+			b.loop(f)
+		}
 		b.nested(c)
 		p = b.opaque(s, p, piped)
 	}
 	return p
+}
+
+// loop records a for loop over a word list. The words are rendered
+// without adding the pipelines of their substitutions, which nested adds.
+func (b *builder) loop(f *syntax.ForClause) {
+	it, ok := f.Loop.(*syntax.WordIter)
+	if !ok || it.Name == nil {
+		return
+	}
+	lv := loopVar{name: it.Name.Value, at: len(b.out)}
+	for _, w := range it.Items {
+		var sb strings.Builder
+		b.render(&sb, w.Parts, quoteNone)
+		lv.items = append(lv.items, sb.String())
+	}
+	b.loops = append(b.loops, lv)
 }
 
 // group handles { ...; } and ( ... ). A group of one statement takes that

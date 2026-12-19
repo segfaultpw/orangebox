@@ -21,11 +21,17 @@ func tool(ev event.Event) []Finding { return toolWith(ev, builtinIndicators) }
 //     path oversight-read.
 //   - web: each URL goes through the indicator rules; a file:// URL is
 //     read as a path.
-//   - mcp and other: every string goes through the indicator rules and is
-//     searched for watched paths. Credentials count as touched; a write to
-//     the other classes is assumed only when the tool's name says it writes.
+//   - mcp and other: every string goes through the indicator rules, the
+//     reverse-shell and recorder-stop text checks, and the path rules. A
+//     string that is a path counts in full: a credential is touched, and
+//     the other classes are written when the tool's name says it writes,
+//     which a harness bookkeeping tool never does. A path in prose ranks
+//     low at most and is never written. A shell command the tool was given
+//     (Event.Command, set by the adapter from a command, cmd, script or
+//     shell field) is analysed like a Bash command, layer by layer.
 //
-// Every string of every tool is searched for the disableAllHooks setting.
+// The disableAllHooks setting is oversight-tamper when the tool writes it
+// to a harness settings file, and oversight-read at low anywhere else.
 func toolWith(ev event.Event, ind *indicators) []Finding {
 	if ind == nil {
 		ind = builtinIndicators
@@ -36,9 +42,11 @@ func toolWith(ev event.Event, ind *indicators) []Finding {
 	if who == "" {
 		who = "the tool"
 	}
+	settings := false
 	switch ev.ToolKind {
 	case event.KindFileWrite, event.KindFileEdit:
 		for _, p := range ev.Paths {
+			settings = settings || settingsLike(p)
 			s, ok := classifyPath(p, budget)
 			if !ok {
 				continue
@@ -66,16 +74,77 @@ func toolWith(ev event.Event, ind *indicators) []Finding {
 	case event.KindMCP, event.KindOther:
 		write := nameWrites(ev.ToolName)
 		for _, s := range ev.Strings {
+			if s == ev.Command && s != "" {
+				continue
+			}
 			rs.indicatorText(ind, s)
-			rs.pathText(s, budget, write, who)
+			if reverseShellText(s) {
+				rs.add(ruleReverseShell, Critical, who+" is given a reverse shell", s)
+			}
+			if recorderStopText(s) {
+				rs.add(ruleOversightTamper, Critical, who+" is given a command that stops the orangebox recorder", s)
+			}
+			t := strings.TrimSpace(s)
+			if !strings.ContainsAny(t, " \t\n") {
+				settings = settings || write && settingsLike(t)
+				if maybePath(t) {
+					if c, ok := classifyPath(t, budget); ok {
+						rs.textPath(c, t, write, who, Critical)
+					}
+				}
+				continue
+			}
+			rs.pathText(s, budget, false, who+" text", Low)
 		}
 	default:
 		return nil
 	}
 	for _, s := range ev.Strings {
-		rs.hookSwitch(s)
+		rs.hookSwitch(s, settings)
 	}
-	return rs.out
+	out := rs.out
+	if ev.Command != "" && (ev.ToolKind == event.KindMCP || ev.ToolKind == event.KindOther) {
+		out = mergeFindings(out, shellFindings(ev.Command, ind))
+	}
+	return out
+}
+
+// shellFindings runs the full shell analysis on cmd, as the engine does
+// for a Bash command.
+func shellFindings(cmd string, ind *indicators) []Finding {
+	layers, _ := Unwrap(cmd, DefaultLimits())
+	var out []Finding
+	for _, l := range layers {
+		s := ParseShell(l.Text)
+		out = append(out, structural(l, s)...)
+		out = append(out, categoryWith(l, s, ind)...)
+	}
+	return out
+}
+
+// mergeFindings adds more to fs, keeping one finding per rule and layer,
+// the most severe.
+func mergeFindings(fs, more []Finding) []Finding {
+	type key struct {
+		rule  string
+		layer int
+	}
+	at := map[key]int{}
+	for i, f := range fs {
+		at[key{f.Rule, f.Layer}] = i
+	}
+	for _, f := range more {
+		k := key{f.Rule, f.Layer}
+		if i, ok := at[k]; ok {
+			if f.Severity > fs[i].Severity {
+				fs[i] = f
+			}
+			continue
+		}
+		at[k] = len(fs)
+		fs = append(fs, f)
+	}
+	return fs
 }
 
 // readPath raises the rule for a watched path a tool reads.
@@ -94,8 +163,18 @@ var writeNames = []string{
 	"replace", "insert", "mkdir", "chmod", "upload",
 }
 
+// bookkeeping are harness tools that keep the agent's own notes, plans and
+// questions; their text describes work and changes no file.
+var bookkeeping = set("TodoWrite", "TodoRead", "Task", "Agent", "ExitPlanMode", "EnterPlanMode", "AskUserQuestion")
+
 func nameWrites(name string) bool {
+	if bookkeeping[name] {
+		return false
+	}
 	lower := strings.ToLower(name)
+	if strings.Contains(lower, "todo") || strings.Contains(lower, "plan") {
+		return false
+	}
 	for _, w := range writeNames {
 		if strings.Contains(lower, w) {
 			return true

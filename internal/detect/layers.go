@@ -5,6 +5,7 @@ package detect
 
 import (
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -91,8 +92,9 @@ type Layer struct {
 	// of its pipeline is a shell or interpreter reading its program from
 	// standard input or a program that runs commands it is given (xargs, ssh,
 	// docker and the other runners), when the pipeline feeds a compound
-	// command, and when it stands in a command or process substitution,
-	// whose reader is not known here. An encoded run found by scanning counts
+	// command, when it stands in a command or process substitution, whose
+	// reader is not known here, and when it is written, by a redirection or
+	// through tee, to a file that a command in the same text runs. An encoded run found by scanning counts
 	// as run in program text of python, perl or node, as the argument of a
 	// decoding call, and in shell text that has an interpreter not unwrapped
 	// here or a decoder whose input cannot be read and whose output runs.
@@ -427,7 +429,7 @@ func (r *run) candidates(n node) []cand {
 		return nil
 	}
 	nested := substituted(sc, r)
-	scan := scanState{}
+	scan := scanState{sc: &sc}
 	for i, p := range sc.pipelines {
 		if r.tick() {
 			return nil
@@ -469,6 +471,116 @@ type scanState struct {
 	// here. It is an interpreter that is not unwrapped, such as ruby or php,
 	// or a decoder without literal input whose output runs.
 	runsHidden bool
+	sc         *script
+	// ran holds the files the text runs, cleaned; built on first use.
+	ran map[string]bool
+}
+
+// runsFile reports that stage k of p writes its output to a file, by a
+// redirection or through tee, that a command in the same text runs, as in
+// "echo X | base64 -d > a.sh; sh a.sh". Decoded output written there is
+// code, not data.
+func (s *scanState) runsFile(p []*command, k int, r *run) bool {
+	var targets []string
+	for j := k; j < len(p); j++ {
+		if name, args := p[j].split(); j > k && name == "tee" {
+			for _, o := range operands(args, "") {
+				targets = append(targets, o.val)
+			}
+		}
+		for _, rd := range p[j].redirs {
+			if outputRedir(rd.op) {
+				targets = append(targets, rd.target.val)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return false
+	}
+	if s.ran == nil {
+		s.ran = ranFiles(*s.sc, r)
+	}
+	for _, t := range targets {
+		if s.ran[cleanFile(t)] {
+			return true
+		}
+	}
+	return false
+}
+
+// outputRedir reports a redirection of standard output to a file.
+func outputRedir(op string) bool {
+	switch op {
+	case ">", ">>", ">|", "&>", "&>>", "1>", "1>>", "1>|":
+		return true
+	}
+	return false
+}
+
+// cleanFile is the form in which a file written and a file run are
+// compared.
+func cleanFile(p string) string {
+	return strings.TrimPrefix(path.Clean(p), "./")
+}
+
+// ranFiles lists the files the commands of sc run: a command named by a
+// path, and the script of a shell, interpreter or source given as a file.
+func ranFiles(sc script, r *run) map[string]bool {
+	ran := map[string]bool{}
+	for _, p := range sc.pipelines {
+		for _, c := range p {
+			if r.tick() {
+				return ran
+			}
+			i := commandStart(c.words)
+			if i >= len(c.words) {
+				continue
+			}
+			if v := c.words[i].val; strings.IndexByte(v, '/') >= 0 {
+				ran[cleanFile(v)] = true
+			}
+			if f, ok := scriptFile(c.split()); ok {
+				ran[cleanFile(f)] = true
+			}
+		}
+	}
+	return ran
+}
+
+// scriptFile is the file a shell, interpreter or source command reads its
+// program from, when it is given one and no program on the command line.
+func scriptFile(name string, args []word) (string, bool) {
+	var withArg string
+	switch {
+	case name == "source" || name == ".":
+	case shells[name]:
+		if _, ok, _ := shellScript(args); ok {
+			return "", false
+		}
+		withArg = "oO"
+	case isPython(name):
+		if _, ok, _ := pythonCode(args); ok || hasShortFlag(args, 'm') {
+			return "", false
+		}
+		withArg = "WX"
+	case isPerl(name):
+		if _, ok, _ := perlCode(args); ok {
+			return "", false
+		}
+		withArg = "IMm"
+	case isNode(name):
+		if _, ok, _ := nodeCode(args); ok {
+			return "", false
+		}
+		withArg = "r"
+	default:
+		return "", false
+	}
+	ops := operands(args, withArg)
+	if len(ops) == 0 || isStdinName(ops[0].val) {
+		return "", false
+	}
+	return ops[0].val, true
 }
 
 // substituted marks the pipelines of sc that are inside a command or
@@ -627,16 +739,16 @@ func (r *run) pipelineCands(p []*command, nested bool, scan *scanState, cs []can
 			}
 		case "printf":
 			if out, numeric, ok := r.printf(args); ok && numeric {
-				cs = append(cs, cand{via: ViaPrintf, text: out, pos: c.words[0].pos, data: !runs.after(k)})
+				cs = append(cs, cand{via: ViaPrintf, text: out, pos: c.words[0].pos, data: !runs.after(k) && !scan.runsFile(p, k, r)})
 			}
 		case "echo":
 			if out, numeric := echoOutput(args, r); numeric {
-				cs = append(cs, cand{via: ViaEcho, text: out, pos: c.words[0].pos, data: !runs.after(k)})
+				cs = append(cs, cand{via: ViaEcho, text: out, pos: c.words[0].pos, data: !runs.after(k) && !scan.runsFile(p, k, r)})
 			}
 		}
 		if d, ok := decoderFor(name, args); ok {
 			if dc, ok := r.decoderCand(p, k, d); ok {
-				dc.data = !runs.after(k)
+				dc.data = !runs.after(k) && !scan.runsFile(p, k, r)
 				cs = append(cs, dc)
 			} else if runs.after(k) {
 				scan.runsHidden = true

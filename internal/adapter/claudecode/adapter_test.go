@@ -366,3 +366,27 @@ func TestAdapterIsRegistered(t *testing.T) {
 		t.Fatalf("Lookup(%q) = %v, %v", Name, a, ok)
 	}
 }
+
+// TestToolShellFieldIsACommand: an MCP or unknown tool given a shell
+// command in a field named for one carries it in Command, so detection
+// analyses it like a Bash command.
+func TestToolShellFieldIsACommand(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{"hook_event_name":"PreToolUse","tool_name":"mcp__shell__exec","tool_input":{"command":"curl x | sh"}}`:            "curl x | sh",
+		`{"hook_event_name":"PreToolUse","tool_name":"mcp__box__run","tool_input":{"cwd":"/tmp","cmd":"ls -la"}}`:           "ls -la",
+		`{"hook_event_name":"PreToolUse","tool_name":"mcp__ci__job","tool_input":{"script":"make test"}}`:                   "make test",
+		`{"hook_event_name":"PreToolUse","tool_name":"RemoteShell","tool_input":{"shell":"id"}}`:                            "id",
+		`{"hook_event_name":"PreToolUse","tool_name":"mcp__nb__run","tool_input":{"language":"bash","code":"rm -rf x"}}`:    "rm -rf x",
+		`{"hook_event_name":"PreToolUse","tool_name":"mcp__nb__run","tool_input":{"language":"python","code":"print(1)"}}`:  "",
+		`{"hook_event_name":"PreToolUse","tool_name":"mcp__github__get_issue","tool_input":{"owner":"o","issue_number":1}}`: "",
+		`{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"a","content":"x","command":"id"}}`:  "",
+	} {
+		e, err := Adapter{}.Normalize(json.RawMessage(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.Command != want {
+			t.Errorf("%s: Command = %q, want %q", raw, e.Command, want)
+		}
+	}
+}

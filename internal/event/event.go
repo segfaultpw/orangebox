@@ -50,7 +50,9 @@ type Event struct {
 	ToolName  string `json:"tool_name,omitempty"`
 	ToolKind  string `json:"tool_kind,omitempty"`
 	ToolUseID string `json:"tool_use_id,omitempty"`
-	Command   string `json:"command,omitempty"`
+	// Command is the command of a shell tool, or the shell command an MCP
+	// or unknown tool was given in a field such as command or script.
+	Command string `json:"command,omitempty"`
 	// Paths are the file paths a tool names. They are not always literal
 	// files: Glob contributes its pattern, and config_change the settings
 	// file that changed.

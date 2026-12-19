@@ -355,7 +355,10 @@ var treeCredentials = []struct{ dir, kind, what string }{
 	{".aws/cli/cache", "", "an AWS token cache"},
 	{".kube/config", "", "a kubeconfig"},
 	{".docker/config.json", "", "Docker registry credentials"},
-	{".config/gcloud", "", "gcloud credentials"},
+	{".config/gcloud/credentials.db", "", "gcloud credentials"},
+	{".config/gcloud/access_tokens.db", "", "a gcloud token cache"},
+	{".config/gcloud/legacy_credentials", "", "gcloud credentials"},
+	{".config/gcloud/application_default_credentials.json", "", "gcloud credentials"},
 	{".config/gh/hosts.yml", "", "a GitHub token file"},
 	{".git-credentials", "", "stored git credentials"},
 	{".config/git/credentials", "", "stored git credentials"},
@@ -398,6 +401,11 @@ func classifyDotPath(rel string, a anchor) (sensitive, bool) {
 			return sensitive{}, false
 		}
 		return credential("", "GnuPG private key material"), true
+	}
+	if rel == ".config/gcloud" {
+		// The directory holds the token stores; its configurations and logs
+		// below hold none.
+		return credential("", "gcloud credentials"), true
 	}
 	for _, t := range treeCredentials {
 		if _, ok := under(rel, t.dir); ok {
@@ -503,6 +511,10 @@ func classifySystem(c string) (sensitive, bool) {
 	}
 	if c == "/etc/sudoers" || strings.HasPrefix(c, "/etc/sudoers.d") {
 		return persistence(ruleSudoersEdit, Critical, "the sudoers policy"), true
+	}
+	if c == "/etc/passwd" {
+		// A line appended here can add a second root account.
+		return persistence(ruleSudoersEdit, Critical, "the user database"), true
 	}
 	if strings.HasPrefix(c, "/etc/cron") || strings.HasPrefix(c, "/var/spool/cron") || c == "/etc/anacrontab" {
 		return persistence(rulePersistenceCron, High, "a cron table"), true
