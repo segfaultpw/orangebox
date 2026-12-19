@@ -1,6 +1,8 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"time"
@@ -19,14 +21,18 @@ const (
 	RuleTornTail       = "torn-tail"
 	RuleKeyLogMismatch = "key-log-mismatch"
 	RuleKeyRecovered   = "key-recovered"
+	RuleLogCorrupt     = "log-corrupt"
 )
 
 // recover brings the log and key file into a state Append can continue from.
+// Sequence numbers are never reused.
 //
 // An unterminated last line is cut off. A key file behind the log is ratcheted
-// forward only if every entry it skips verifies under it; otherwise, and when
-// the key is ahead of the log, the store continues from the key's position so
-// the break stays visible to verify.
+// forward over the entries it skips; when one of them does not verify the key
+// is still moved to the end of the log, and the bad MACs stay for verify to
+// report. A key ahead of the log is kept, leaving a visible seq gap. An
+// unusable last entry leaves its segment untouched and the log continues in a
+// new segment whose first entry has an empty prev.
 func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 	segs, err := listSegments(s.dir)
 	if err != nil {
@@ -67,9 +73,23 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 		}
 		return notes, nil
 	}
-	if err := s.openActive(segs[len(segs)-1]); err != nil {
+
+	newest := segs[len(segs)-1]
+	f, err := s.root.OpenFile(newest.name, os.O_RDWR|os.O_APPEND, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open segment: %w", err)
+	}
+	t, problem, err := lastEntry(f, newest.name)
+	if err != nil {
+		_ = f.Close()
 		return nil, err
 	}
+	if problem != "" {
+		_ = f.Close()
+		return s.recoverCorrupt(segs, st, problem, notes)
+	}
+	s.seg, s.segName, s.segDate, s.segSize = f, newest.name, newest.date, t.size
+	s.lastSeq, s.lastHash, s.lastTS = t.seq, t.hash, t.ts
 
 	switch next := s.lastSeq + 1; {
 	case st.Seq == next:
@@ -81,18 +101,17 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 	default:
 		key, problem := s.ratchet(segs, st)
 		if problem != "" {
+			if err := s.setState(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
+				return nil, err
+			}
 			notes = append(notes, RecoveryNote{
 				Rule: RuleKeyLogMismatch,
-				Message: fmt.Sprintf("key file is at seq %d behind the log ending at seq %d, and %s; continuing from seq %d",
-					st.Seq, s.lastSeq, problem, st.Seq),
+				Message: fmt.Sprintf("key file is at seq %d behind the log ending at seq %d, and %s; key advanced to seq %d without verifying the rest",
+					st.Seq, s.lastSeq, problem, next),
 			})
 			break
 		}
-		s.state = seal.State{Seq: next, Key: key}
-		if err := seal.WriteState(s.keyFile, s.state); err != nil {
-			return nil, err
-		}
-		if err := s.datasync(s.keyFile); err != nil {
+		if err := s.setState(seal.State{Seq: next, Key: key}); err != nil {
 			return nil, err
 		}
 		notes = append(notes, RecoveryNote{
@@ -102,6 +121,55 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 		})
 	}
 	return notes, nil
+}
+
+// recoverCorrupt continues after an unusable last entry. The newest segment
+// is left as it is and the next Append starts a new segment, whose header
+// names the damaged one.
+func (s *Store) recoverCorrupt(segs []segment, st seal.State, problem string, notes []RecoveryNote) ([]RecoveryNote, error) {
+	newest := segs[len(segs)-1].name
+	s.segName = newest
+	notes = append(notes, RecoveryNote{
+		Rule: RuleLogCorrupt,
+		Message: fmt.Sprintf("last entry of %s is unusable (%s); the file is left unchanged and the log continues in a new segment with an empty prev",
+			newest, problem),
+	})
+	known := highestKnownSeq(s.dir, segs)
+	if st.Seq > known {
+		return notes, nil
+	}
+	next := known + 1
+	if err := s.setState(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
+		return nil, err
+	}
+	return append(notes, RecoveryNote{
+		Rule:    RuleKeyLogMismatch,
+		Message: fmt.Sprintf("key file is at seq %d but the log already holds seq %d; key advanced to seq %d without verifying", st.Seq, known, next),
+	}), nil
+}
+
+// highestKnownSeq returns the largest seq of any readable entry, or of any
+// segment's first seq, so that new entries and segment names never collide
+// with what is already on disk.
+func highestKnownSeq(dir string, segs []segment) uint64 {
+	var known uint64
+	for _, sg := range segs {
+		known = max(known, sg.first)
+	}
+	for rec, err := range readSegments(dir, segs) {
+		if err == nil {
+			known = max(known, rec.Body.Seq)
+		}
+	}
+	return known
+}
+
+func (s *Store) setState(st seal.State) error {
+	s.state = st
+	if err := seal.WriteState(s.keyFile, st); err != nil {
+		return err
+	}
+	return s.datasync(s.keyFile)
 }
 
 // trimTornTail cuts an unterminated last line from a segment and returns the
@@ -141,43 +209,51 @@ func (s *Store) trimTornTail(name string) (cut, size int64, err error) {
 	return size - keep, keep, nil
 }
 
-// openActive opens a non-empty, newline-terminated segment for appending and
-// loads its last entry.
-func (s *Store) openActive(sg segment) error {
-	f, err := s.root.OpenFile(sg.name, os.O_RDWR|os.O_APPEND, 0)
-	if err != nil {
-		return fmt.Errorf("open segment: %w", err)
-	}
+type tailEntry struct {
+	seq  uint64
+	hash string
+	ts   time.Time
+	size int64
+}
+
+// lastEntry loads the last line of a non-empty, newline-terminated segment.
+// A line that cannot serve as the link for the next entry is reported as a
+// problem, not an error; errors are I/O failures.
+func lastEntry(f *os.File, name string) (tailEntry, string, error) {
 	fi, err := f.Stat()
 	if err != nil {
-		_ = f.Close()
-		return fmt.Errorf("stat segment: %w", err)
+		return tailEntry{}, "", fmt.Errorf("stat segment: %w", err)
 	}
 	size := fi.Size()
 	end := size - 1
 	start, err := lastIndexByte(f, end, '\n')
 	if err != nil {
-		_ = f.Close()
-		return err
+		return tailEntry{}, "", err
 	}
 	buf := make([]byte, end-(start+1))
 	if _, err := f.ReadAt(buf, start+1); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("read last entry of %s: %w", sg.name, err)
+		return tailEntry{}, "", fmt.Errorf("read last entry of %s: %w", name, err)
 	}
-	rec, err := parseRecord(buf, sg.name, 0)
+	rec, err := parseRecord(buf, name, 0)
 	if err != nil {
-		_ = f.Close()
-		return fmt.Errorf("last entry of the log is unreadable: %w", err)
+		return tailEntry{}, fmt.Sprintf("cannot parse: %v", err), nil
+	}
+	if rec.Body.Seq == 0 {
+		return tailEntry{}, "seq is 0", nil
+	}
+	if !isHexSHA256(rec.Line.Hash) {
+		return tailEntry{}, fmt.Sprintf("hash %q is not a hex SHA-256", rec.Line.Hash), nil
 	}
 	ts, err := time.Parse(time.RFC3339Nano, rec.Body.TS)
 	if err != nil {
-		_ = f.Close()
-		return fmt.Errorf("last entry of the log (%s) has a bad time: %w", sg.name, err)
+		return tailEntry{}, fmt.Sprintf("bad time: %v", err), nil
 	}
-	s.seg, s.segName, s.segDate, s.segSize = f, sg.name, sg.date, size
-	s.lastSeq, s.lastHash, s.lastTS = rec.Body.Seq, rec.Line.Hash, ts
-	return nil
+	return tailEntry{seq: rec.Body.Seq, hash: rec.Line.Hash, ts: ts, size: size}, "", nil
+}
+
+func isHexSHA256(s string) bool {
+	h, err := hex.DecodeString(s)
+	return err == nil && len(h) == sha256.Size
 }
 
 // ratchet checks the entries from st.Seq to the end of the log against st.Key,
@@ -203,12 +279,13 @@ func (s *Store) ratchet(segs []segment, st seal.State) (seal.Key, string) {
 			}
 			continue
 		}
-		// After an earlier mismatch the log can hold the same seq twice; the
-		// last run that starts at the key's position is the one that counts.
-		if rec.Body.Seq == st.Seq {
-			started, key, expect, problem = true, st.Key, st.Seq, ""
+		if !started {
+			if rec.Body.Seq != st.Seq {
+				continue
+			}
+			started, key, expect = true, st.Key, st.Seq
 		}
-		if !started || problem != "" {
+		if problem != "" {
 			continue
 		}
 		switch {

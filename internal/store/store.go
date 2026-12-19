@@ -124,9 +124,13 @@ func Open(o Options) (*Store, []RecoveryNote, error) {
 // file, and the key that sealed it is overwritten in the key file, before
 // Append returns; both files are synced at most every 100 ms and on Close.
 //
-// When the entry was written but a later step failed, Append returns the
-// entry's body together with the error. A zero body means nothing was
-// written and the seq was not used.
+// Errors come in two forms, and callers must tell them apart by the body:
+//   - Zero body (Seq == 0) and an error: nothing was written, the seq was
+//     not used, and the event counts as refused.
+//   - Non-zero body and an error: the entry is in the log under body.Seq,
+//     but advancing the key file or syncing failed afterwards. The event is
+//     stored and must not be counted as refused; the store keeps going and
+//     the next Append rewrites the key file.
 func (s *Store) Append(d Draft) (entry.Body, error) {
 	if err := s.usable(); err != nil {
 		return entry.Body{}, err

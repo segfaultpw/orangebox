@@ -143,9 +143,9 @@ func (b Body) marshal() ([]byte, error) {
 		writeString(buf, b.Harness)
 	}
 	for _, f := range []struct {
-		name string
-		val  json.RawMessage
-	}{{"norm", b.Norm}, {"raw", b.Raw}, {"data", b.Data}} {
+		name, key string
+		val       json.RawMessage
+	}{{"norm", `,"norm":`, b.Norm}, {"raw", `,"raw":`, b.Raw}, {"data", `,"data":`, b.Data}} {
 		if len(f.val) == 0 {
 			continue
 		}
@@ -153,7 +153,7 @@ func (b Body) marshal() ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("entry field %s: %w", f.name, err)
 		}
-		buf.WriteString(`,"` + f.name + `":`)
+		buf.WriteString(f.key)
 		buf.Write(v)
 	}
 	buf.WriteByte('}')
