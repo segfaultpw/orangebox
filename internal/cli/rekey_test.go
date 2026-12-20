@@ -16,6 +16,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/seal"
+	"github.com/segfaultpw/orangebox/internal/store"
 	"github.com/segfaultpw/orangebox/internal/verify"
 )
 
@@ -255,6 +256,61 @@ func TestRekeyInterruptWithdrawsKey(t *testing.T) {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
 	}
 	assertGone(t, r.pending)
+}
+
+func TestRekeyInterruptDuringConfirmEndsTheWait(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	// The daemon takes the key and records nothing, so only the interrupt
+	// can end the confirm phase before its five seconds.
+	onReload(sys, func() {
+		if err := os.Remove(r.pending); err != nil {
+			t.Error(err)
+		}
+		if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+			t.Error(err)
+		}
+	})
+	start := time.Now()
+	code, out, errs := runAdmin(sys, r.args()...)
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("rekey took %v after the interrupt", took)
+	}
+	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+	if !strings.HasPrefix(errs, "orangebox: orangeboxd took the new key but recorded no rekey within 5s.") {
+		t.Fatalf("stderr %q", errs)
+	}
+}
+
+func TestRekeyConfirmDoesNotBlockOnAFIFOSegment(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	onReload(sys, func() {
+		r.take()
+		segs, err := store.ListSegments(r.dir)
+		if err != nil || len(segs) != 1 {
+			t.Errorf("segments %v %v", segs, err)
+			return
+		}
+		fifo := filepath.Join(r.dir, "fifo")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(fifo, filepath.Join(r.dir, segs[0].Name)); err != nil {
+			t.Error(err)
+		}
+	})
+	start := time.Now()
+	code, out, errs := runAdmin(sys, r.args()...)
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("rekey took %v", took)
+	}
+	if code != 1 || len(recoveryCode.FindAllString(out, -1)) != 1 ||
+		!strings.HasPrefix(errs, "orangebox: cannot read the log to confirm the rekey: ") || !strings.Contains(errs, "is not a regular file") {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
 }
 
 func TestRekeyReloadFailureWithdrawsKey(t *testing.T) {

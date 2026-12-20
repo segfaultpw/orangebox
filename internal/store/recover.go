@@ -85,13 +85,11 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 		segs = segs[:len(segs)-1]
 	}
 
-	st, note, err := s.recoverRekey(segs, st)
+	st, rekeyNotes, err := s.recoverRekey(segs, st)
 	if err != nil {
 		return nil, err
 	}
-	if note != nil {
-		notes = append(notes, *note)
-	}
+	notes = append(notes, rekeyNotes...)
 
 	s.state = st
 	if len(segs) == 0 {
@@ -227,93 +225,225 @@ func highestKnownSeq(dir string, segs []segment) (uint64, error) {
 // recoverRekey finishes or undoes a rekey that stopped before it removed
 // NextKeyFileName, and returns the state to continue from. The new chain is
 // in force exactly when the log holds the rekey entry that hands over to
-// it, so that entry decides.
-func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, *RecoveryNote, error) {
-	fi, err := s.root.Lstat(NextKeyFileName)
-	if errors.Is(err, fs.ErrNotExist) {
-		return st, nil, nil
+// it, so that entry decides. Nothing here stops the store from opening:
+// recording goes on with the current key, and what needs a person is a
+// critical note.
+func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []RecoveryNote, error) {
+	var notes []RecoveryNote
+	incomplete := func(format string, args ...any) {
+		notes = append(notes, RecoveryNote{Rule: RuleRekeyIncomplete, Message: fmt.Sprintf(format, args...)})
 	}
-	if err != nil {
-		return st, nil, fmt.Errorf("stat %s: %w", NextKeyFileName, err)
-	}
-	next, why, err := s.readNextKey(fi)
-	if err != nil {
-		return st, nil, err
-	}
-	if why != "" {
-		return st, &RecoveryNote{
-			Rule: RuleRekeyIncomplete,
-			Message: fmt.Sprintf("%s was found but %s; it was left in place for inspection and the current key stays in force",
-				NextKeyFileName, why),
-		}, nil
-	}
-	found := false
-	if next.Seq >= 2 {
-		if found, err = hasRekeyAt(s.dir, segs, next.Seq-1); err != nil {
-			return st, nil, err
-		}
-	}
-	if !found {
+	abandon := func() error {
 		if err := s.removeNextKey(); err != nil {
-			return st, nil, err
+			return err
 		}
-		return st, &RecoveryNote{
+		notes = append(notes, RecoveryNote{
 			Rule:    RuleRekeyAbandoned,
 			Message: "a rekey was interrupted before its entry was written; the old key stays in force",
-		}, nil
+		})
+		return nil
 	}
-	if err := s.setState(next); err != nil {
+	const leftInPlace = "; it was left in place for inspection and the current key stays in force"
+	// A rekey entry at or after the key file's position hands over to a
+	// chain the key file does not hold yet.
+	pending, havePending, err := newestRekeyFrom(s.dir, segs, st.Seq)
+	if err != nil {
 		return st, nil, err
 	}
-	if err := s.removeNextKey(); err != nil {
-		return st, nil, err
+	side := s.inspectNextKey()
+	switch side.kind {
+	case sideNone:
+	case sideUnusable:
+		incomplete("%s was found but %s%s", NextKeyFileName, side.why, leftInPlace)
+	case sideDamaged:
+		// Rekey writes its entry only after the side file is synced, so a
+		// damaged one with no rekey entry pending is a rekey that stopped
+		// while it was written.
+		if havePending {
+			incomplete("%s was found but %s, and a rekey entry at seq %d is on record%s", NextKeyFileName, side.why, pending, leftInPlace)
+			break
+		}
+		if err := abandon(); err != nil {
+			return st, nil, err
+		}
+	case sideValid:
+		found := false
+		if side.st.Seq >= 2 {
+			if found, err = hasRekeyAt(s.dir, segs, side.st.Seq-1); err != nil {
+				return st, nil, err
+			}
+		}
+		switch {
+		case found:
+			if err := s.setState(side.st); err != nil {
+				return st, nil, err
+			}
+			if err := s.removeNextKey(); err != nil {
+				return st, nil, err
+			}
+			notes = append(notes, RecoveryNote{
+				Rule: RuleRekeyCompleted,
+				Message: fmt.Sprintf("a rekey was interrupted after its entry at seq %d was written; it was finished and the new key seals the entries from seq %d",
+					side.st.Seq-1, side.st.Seq),
+			})
+			st = side.st
+			havePending = pending >= st.Seq
+		case havePending:
+			incomplete("%s names seq %d but the rekey entry on record is at seq %d%s", NextKeyFileName, side.st.Seq, pending, leftInPlace)
+		default:
+			if err := abandon(); err != nil {
+				return st, nil, err
+			}
+		}
 	}
-	return next, &RecoveryNote{
-		Rule: RuleRekeyCompleted,
-		Message: fmt.Sprintf("a rekey was interrupted after its entry at seq %d was written; it was finished and the new key seals the entries from seq %d",
-			next.Seq-1, next.Seq),
-	}, nil
+	if havePending {
+		// The new chain's first key is gone. The old key is still ratcheted
+		// past the entry so recording goes on, but not silently: verify
+		// fails from the next seq whatever keys it is given.
+		incomplete("a rekey entry is on record at seq %d but its key file is missing; entries after seq %d cannot be verified until orangebox rekey is run again",
+			pending, pending)
+	}
+	return st, notes, nil
 }
 
-// readNextKey reads NextKeyFileName, which fi describes without following
-// a link, through one descriptor. why says what makes it unusable; errors
-// are I/O failures.
-func (s *Store) readNextKey(fi fs.FileInfo) (st seal.State, why string, err error) {
-	if !fi.Mode().IsRegular() {
-		return st, "it is not a regular file", nil
+// nextKeyOpenHook is nil except in tests, which set it to act between the
+// lstat and the open of NextKeyFileName.
+var nextKeyOpenHook func()
+
+type sideKind int
+
+const (
+	sideNone sideKind = iota
+	// sideUnusable is a side file the store did not write, or cannot read.
+	sideUnusable
+	// sideDamaged is the store's own side file, cut short by a crash.
+	sideDamaged
+	sideValid
+)
+
+type sideFile struct {
+	kind sideKind
+	why  string
+	st   seal.State
+}
+
+// inspectNextKey reads NextKeyFileName through one descriptor, opened
+// without blocking, after an lstat that does not follow a link. A file it
+// cannot open or check is unusable, never an error, so a bad side file does
+// not keep the store from opening.
+func (s *Store) inspectNextKey() sideFile {
+	fi, err := s.root.Lstat(NextKeyFileName)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return sideFile{kind: sideNone}
+	case err != nil:
+		return sideFile{kind: sideUnusable, why: fmt.Sprintf("it could not be examined (%v)", err)}
+	case !fi.Mode().IsRegular():
+		return sideFile{kind: sideUnusable, why: "it is not a regular file"}
 	}
-	f, err := s.root.Open(NextKeyFileName)
+	if nextKeyOpenHook != nil {
+		nextKeyOpenHook()
+	}
+	f, err := s.root.OpenFile(NextKeyFileName, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return st, "", fmt.Errorf("open %s: %w", NextKeyFileName, err)
+		return sideFile{kind: sideUnusable, why: fmt.Sprintf("it could not be opened (%v)", err)}
 	}
 	defer func() { _ = f.Close() }()
 	open, err := f.Stat()
 	if err != nil {
-		return st, "", fmt.Errorf("stat %s: %w", NextKeyFileName, err)
+		return sideFile{kind: sideUnusable, why: fmt.Sprintf("it could not be examined (%v)", err)}
 	}
 	sys, ok := open.Sys().(*syscall.Stat_t)
 	switch {
-	case !os.SameFile(fi, open):
-		return st, "it changed while it was read", nil
-	case open.Size() != nextKeyBytes:
-		return st, fmt.Sprintf("it is %d bytes, not %d", open.Size(), nextKeyBytes), nil
+	case !os.SameFile(fi, open) || !open.Mode().IsRegular():
+		return sideFile{kind: sideUnusable, why: "it changed while it was read"}
 	case open.Mode().Perm() != 0o600:
-		return st, fmt.Sprintf("it has mode %04o, not 0600", open.Mode().Perm()), nil
+		return sideFile{kind: sideUnusable, why: fmt.Sprintf("it has mode %04o, not 0600", open.Mode().Perm())}
 	case !ok || int(sys.Uid) != processUID():
-		return st, fmt.Sprintf("it is not owned by uid %d", processUID()), nil
+		return sideFile{kind: sideUnusable, why: fmt.Sprintf("it is not owned by uid %d", processUID())}
+	case open.Size() != nextKeyBytes:
+		return sideFile{kind: sideDamaged, why: fmt.Sprintf("it is %d bytes, not %d", open.Size(), nextKeyBytes)}
 	}
 	// The descriptor's own link in /proc reopens the same file whatever
 	// happens to its name.
-	st, err = seal.LoadState("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))) //nolint:gosec // descriptors fit in an int
+	st, err := seal.LoadState("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))) //nolint:gosec // descriptors fit in an int
 	if err != nil {
-		return seal.State{}, "it is not a valid key file", nil
+		return sideFile{kind: sideDamaged, why: "it is not a valid key file"}
 	}
-	return st, "", nil
+	return sideFile{kind: sideValid, st: st}
 }
 
 // nextKeyBytes is the size of the key file format: a four byte magic, the
 // seq and the key.
 const nextKeyBytes = 4 + 8 + int64(len(seal.Key{}))
+
+// newestRekeyFrom returns the seq of the newest rekey entry at or after
+// seq from that hands over to the chain after it.
+func newestRekeyFrom(dir string, segs []segment, from uint64) (seq uint64, found bool, err error) {
+	if len(segs) == 0 {
+		return 0, false, nil
+	}
+	// On an ordinary start the key file is past the end of the log, which
+	// the last line shows without reading the segment.
+	if last, ok := tailSeq(dir, segs[len(segs)-1].name); ok && last < from {
+		return 0, false, nil
+	}
+	start := 0
+	for i, sg := range segs {
+		if sg.first <= from {
+			start = i
+		}
+	}
+	for rec, err := range readSegments(dir, segs[start:]) {
+		var le *LineError
+		switch {
+		case errors.As(err, &le):
+			continue
+		case err != nil:
+			return 0, false, err
+		}
+		if rec.Body.Seq >= from && isHandover(rec) {
+			seq, found = rec.Body.Seq, true
+		}
+	}
+	return seq, found, nil
+}
+
+// tailSeq returns the seq of the last entry of segment name, when it can be
+// read.
+func tailSeq(dir, name string) (uint64, bool) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = root.Close() }()
+	f, err := openSegment(root, name)
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return 0, false
+	}
+	t, problem, err := lastEntry(f, name)
+	if err != nil || problem != "" {
+		return 0, false
+	}
+	return t.seq, true
+}
+
+// isHandover reports whether rec is a rekey entry whose data names the seq
+// after it as the start of the new chain.
+func isHandover(rec Record) bool {
+	if rec.Body.Kind != entry.KindRekey || !rec.Line.HashOK() {
+		return false
+	}
+	var data struct {
+		NextSeq uint64 `json:"next_seq"`
+	}
+	return json.Unmarshal(rec.Body.Data, &data) == nil && data.NextSeq == rec.Body.Seq+1
+}
 
 // hasRekeyAt reports whether the log holds a rekey entry at seq that hands
 // over to the chain starting at seq+1.
@@ -334,13 +464,7 @@ func hasRekeyAt(dir string, segs []segment, seq uint64) (bool, error) {
 		case rec.Body.Seq != seq:
 			continue
 		}
-		if rec.Body.Kind != entry.KindRekey || !rec.Line.HashOK() {
-			return false, nil
-		}
-		var data struct {
-			NextSeq uint64 `json:"next_seq"`
-		}
-		return json.Unmarshal(rec.Body.Data, &data) == nil && data.NextSeq == seq+1, nil
+		return isHandover(rec), nil
 	}
 	return false, nil
 }

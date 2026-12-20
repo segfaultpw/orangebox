@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -114,7 +115,7 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 			return code
 		}
 	}
-	return confirmRekey(fl, next, stdout, stderr)
+	return confirmRekey(fl, next, sigs, stdout, stderr)
 }
 
 // daemonRunning tells whether orangeboxd runs: systemd's view of the
@@ -199,21 +200,8 @@ type handover struct {
 
 // confirmRekey reads the entries the daemon writes after taking the key
 // and prints the key unless the log shows it was not used.
-func confirmRekey(fl *follower, next seal.Key, stdout, stderr io.Writer) int {
-	var h handover
-	deadline := time.Now().Add(rekeyWait)
-	for {
-		h.readErr = fl.poll(func(rec store.Record, err error) bool {
-			if err != nil {
-				return true
-			}
-			return h.observe(rec, next)
-		})
-		if h.readErr != nil || h.rejected != "" || h.sealed || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(rekeyPoll)
-	}
+func confirmRekey(fl *follower, next seal.Key, sigs <-chan os.Signal, stdout, stderr io.Writer) int {
+	h := watchHandover(fl, next, sigs)
 	switch {
 	case h.rejected != "":
 		return fail(stderr, "orangeboxd rejected the new key: %s", h.rejected)
@@ -240,6 +228,55 @@ func confirmRekey(fl *follower, next seal.Key, stdout, stderr io.Writer) int {
 	}
 	warning += " " + verifyBothKeys
 	return fail(stderr, "%s", warning)
+}
+
+// watchHandover reads the log for the handover, rekeyWait at most. The
+// reads run on their own goroutine, so neither a read that does not return
+// nor an interrupt holds the wait past that; it then returns what was seen
+// so far, and the key is printed, because the daemon has taken it.
+func watchHandover(fl *follower, next seal.Key, sigs <-chan os.Signal) handover {
+	var (
+		mu sync.Mutex
+		h  handover
+	)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			err := fl.poll(func(rec store.Record, err error) bool {
+				if err != nil {
+					return true
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				return h.observe(rec, next)
+			})
+			mu.Lock()
+			h.readErr = err
+			finished := err != nil || h.rejected != "" || h.sealed
+			mu.Unlock()
+			if finished {
+				return
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(rekeyPoll):
+			}
+		}
+	}()
+	timer := time.NewTimer(rekeyWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-sigs:
+	}
+	close(stop)
+	mu.Lock()
+	defer mu.Unlock()
+	return h
 }
 
 // observe takes one new entry and reports whether to read on.

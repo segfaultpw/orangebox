@@ -421,11 +421,19 @@ func (d *Daemon) takePendingKey() {
 		d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
 		return
 	}
-	if err := d.st.Rekey(st.Key); err != nil {
-		if errors.Is(err, store.ErrRekeyNotStarted) {
-			d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
-			return
-		}
+	err = d.st.Rekey(st.Key)
+	switch {
+	case errors.Is(err, store.ErrRekeyNotStarted):
+		d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
+		return
+	case errors.Is(err, store.ErrRekeyUnfinished):
+		// The new chain is in force and the store keeps trying to remove
+		// the file; until it is gone the file exposes the new chain.
+		msg := fmt.Sprintf("%v; delete %s by hand: until it is gone, whoever can read it can derive every key of the new chain",
+			err, filepath.Join(d.cfg.StateDir, store.NextKeyFileName))
+		d.log.Printf("rekey: %s", msg)
+		d.append(findingDraft(detect.Finding{Rule: store.RuleRekeyIncomplete, Severity: detect.Critical, Message: msg, Evidence: store.NextKeyFileName}))
+	case err != nil:
 		d.log.Printf("rekey: %v", err)
 		return
 	}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"iter"
 	"os"
+	"syscall"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
 )
@@ -35,7 +36,33 @@ func (e *LineError) Unwrap() error { return e.Err }
 
 // Tests replace this to simulate I/O failures, which file modes cannot do
 // when the tests run as root.
-var openSegment = func(root *os.Root, name string) (*os.File, error) { return root.Open(name) }
+var openSegment = openRegular
+
+// openRegular opens a segment for reading. Root follows links inside the
+// directory and a FIFO would block the open, so the open does not block and
+// the file must be the regular file the name held before it, not a link.
+func openRegular(root *os.Root, name string) (*os.File, error) {
+	before, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", name)
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && (!fi.Mode().IsRegular() || !os.SameFile(before, fi)) {
+		err = fmt.Errorf("%s changed while it was opened", name)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
 
 // Read yields every entry of every segment in dir, oldest segment first.
 //

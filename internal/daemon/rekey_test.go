@@ -358,10 +358,49 @@ func (f *faultyStore) Rekey(k seal.Key) error {
 	f.mu.Lock()
 	mode := f.mode
 	f.mu.Unlock()
-	if mode == "refuse-rekey" {
+	switch mode {
+	case "refuse-rekey":
 		return errors.New("injected: disk full")
+	case "unfinished-rekey":
+		if err := f.Store.Rekey(k); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: injected: remove %s: permission denied", store.ErrRekeyUnfinished, store.NextKeyFileName)
 	}
 	return f.Store.Rekey(k)
+}
+
+func TestUnfinishedRekeyIsACriticalFinding(t *testing.T) {
+	e := newEnv(t)
+	f := withFaultyStore(e)
+	r := e.startDetecting()
+	next := e.writePending()
+	f.set("unfinished-rekey")
+	r.reload()
+	f.set("")
+	recs := r.records()
+	if lastOfKind(t, recs, entry.KindRekey).Body.Seq == 0 {
+		t.Fatal("no rekey entry")
+	}
+	var got []detect.Finding
+	for _, fd := range findings(t, recs) {
+		if fd.Rule == store.RuleRekeyIncomplete {
+			got = append(got, fd)
+		}
+	}
+	path := filepath.Join(e.cfg.StateDir, store.NextKeyFileName)
+	if len(got) != 1 || got[0].Severity != detect.Critical || !strings.Contains(got[0].Message, "delete "+path+" by hand") ||
+		!strings.Contains(got[0].Message, "could not be removed") {
+		t.Fatalf("findings %+v", got)
+	}
+	// The rekey took effect: the entries after it are under the new key.
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root, next}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK() || rep.MACUncheckedFrom != 0 {
+		t.Fatalf("verify with both keys: %+v", rep)
+	}
 }
 
 func TestRekeyFailureLeavesOldKeyInForce(t *testing.T) {

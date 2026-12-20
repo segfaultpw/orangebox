@@ -369,7 +369,7 @@ func BuiltinRules() []RuleInfo {
 		{"rekey-rejected", Critical, "A key left by orangebox rekey was not a file rekey writes, or could not be taken, so it was not used; the current key stays in force."},
 		{"rekey-completed", Low, "At start a rekey interrupted after its entry was written was finished; the new key seals the entries after it."},
 		{"rekey-abandoned", Low, "At start a rekey interrupted before its entry was written was undone; the old key stays in force."},
-		{"rekey-incomplete", Critical, "At start the side file of an interrupted rekey was not one the store writes; it was left in place for inspection."},
+		{"rekey-incomplete", Critical, "A rekey's temporary key file could not be used or removed, or a rekey entry's key is missing; the message says what needs a person."},
 	}
 }
 
