@@ -391,6 +391,21 @@ cannot read the log or subscribe to the alert stream.
   `--no-key` to check the hash chain only: without either, it prints "no
   key given and no terminal to ask on" and exits 1. Scripts and cron jobs
   must pass `--key-file`.
+- With `--heads <file>`: that every saved line of `orangebox head` output
+  in the file is in the log with the hash it was saved with. A saved head
+  past the end of the log, or one whose seq has another hash, fails the
+  run; this is the check that catches a cut tail and a rewrite made with
+  a copied key state, which pass every check above. Saved heads from
+  before a pruned start are counted and skipped, and a file with no head
+  in the range of the log fails, since nothing was checked.
+
+Where it runs decides what it proves. On the audited machine it shows
+whether the agent, as your user, changed the log. It shows nothing
+against root, who can replace `/usr/bin/orangebox` or read the keys as you
+type them; and a `--key-file` your user can read is a key the agent can
+read. Against root, verify a copy of `/var/lib/orangebox` on another
+machine, with keys that were on the audited machine only when `init` and
+`rekey` printed them, and saved heads fetched from where they are kept.
 
 The exit status is 0 when the log passed, 1 when it failed or was used
 wrongly, and 2 when it passed with warnings: unclean gaps, or a rekey that

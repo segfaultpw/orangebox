@@ -66,6 +66,7 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	c := addCommon(fs)
 	keyFile := fs.String("key-file", "", "file with the recovery codes, one per line: every key you hold for this log, in any order")
 	noKey := fs.Bool("no-key", false, "check the hash chain only, not the signatures")
+	headsFile := fs.String("heads", "", "file of saved orangebox head lines: each must be in the log with the hash it was saved with")
 	maxRatchet := fs.Uint64("max-ratchet", 0, fmt.Sprintf("ratchet steps allowed for seqs the log does not hold in order (default %d)", verify.DefaultMaxRatchet))
 	// Exit status 2 means the log passed with unclean gaps, so usage errors
 	// exit 1 to keep a mistyped flag from reading as a pass.
@@ -84,6 +85,12 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	cfg, dir, err := c.load()
 	if err != nil {
 		return fail(stderr, "%v", err)
+	}
+	var heads []savedHead
+	if *headsFile != "" {
+		if heads, err = headsFromFile(*headsFile); err != nil {
+			return fail(stderr, "%v", err)
+		}
 	}
 	// Reading the log before asking for a key spares the user typing one
 	// in for a directory that cannot be read.
@@ -123,8 +130,20 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		return failRead(stderr, dir, err)
 	}
+	var saved headsResult
+	if heads != nil {
+		if saved, err = checkHeads(dir, *headsFile, heads, rep); err != nil {
+			return failRead(stderr, dir, err)
+		}
+	}
 	out := bufio.NewWriter(stdout)
 	code := writeVerify(out, rep, ks.describe(), time.Local, before)
+	if heads != nil {
+		line := func(label, text string) { _, _ = fmt.Fprintf(out, "%-*s%s\n", labelCol, label, text) }
+		if !writeHeads(line, saved) {
+			code = 1
+		}
+	}
 	if err := out.Flush(); err != nil {
 		return fail(stderr, "write output: %s", rootCause(err))
 	}

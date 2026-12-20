@@ -25,9 +25,12 @@ commands:
                  partial last line of the newest segment is a write in
                  progress, not damage, and leaves the status at 0
   verify         check the hash chain, the signatures and the time gaps
-                 [--key-file <path> | --no-key] [--max-ratchet <steps>]
+                 [--key-file <path> | --no-key] [--heads <path>]
+                 [--max-ratchet <steps>]
                  on a terminal it asks for the keys; anywhere else it needs
                  --key-file, or --no-key to check the hash chain only
+                 --heads <path> also checks saved "orangebox head" lines:
+                 each must be in the log with the hash it was saved with
                  exit status 0: passed, 1: failed or used wrongly, 2: passed
                  with unclean gaps or a rekey that did not take effect
   status         check the daemon, the log, the hooks and the notifier

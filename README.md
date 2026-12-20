@@ -293,8 +293,20 @@ key, put it in a file with every other key you hold, and run
 `orangebox verify --key-file <file>`. When to rekey, and what it does and
 does not protect, is in
 [docs/threat-model.md](docs/threat-model.md#what-rekey-is-for).
-`orangebox verify --dir <copy>` checks a copy of `/var/lib/orangebox` on
-another machine.
+`--max-ratchet <steps>` raises the number of key steps `verify` may take
+for entries the log does not hold in order (default 268,435,456); it says
+so when it needs more.
+
+Where you verify matters. On the machine that is audited, `verify` answers
+the question "did the agent, as my user, change the log", and for that it
+is sound. It proves nothing against root: root can replace
+`/usr/bin/orangebox` or read what you type. A key typed there, or kept in
+a `--key-file` your user can read, is also within the agent's reach from
+then on, and whoever has a key can rewrite its chain from the start. To
+check against root, or after you suspect the machine, copy
+`/var/lib/orangebox` to another machine and run
+`orangebox verify --dir <copy>` there, with keys that never were on the
+audited machine other than at `init` and `rekey`.
 
 `orangebox help` lists every command and flag. The commands that read the
 log need membership in group `orangebox`; `init` and `rekey` need root.
@@ -368,12 +380,29 @@ crontab (`crontab -e`):
 */10 * * * * orangebox head | ssh backup.example.org 'cat >> orangebox-heads.log'
 ```
 
-Later, every stored line must still be in the log with the same hash, with
-entries after it:
+The receiving end must be one the sender can add to and not rewrite: the
+example writes with your user's SSH key, which the agent has too, so on the
+backup host give that key a forced command that only appends (in
+`authorized_keys`: `command="cat >> orangebox-heads.log",restrict ssh-ed25519 ...`),
+or send the line to a service that keeps what it receives.
+
+Later, every saved line must still be in the log with the same hash. Fetch
+the file and let `verify` check it:
 
 ```sh
-orangebox show 19 | grep '^hash:'
+scp backup.example.org:orangebox-heads.log .
+orangebox verify --heads orangebox-heads.log
 ```
+
+```text
+Heads:       OK (144 saved heads from orangebox-heads.log match the log)
+```
+
+A saved head that is past the end of the log means the log was cut back
+or replaced; one with another hash means it was rewritten. Either fails
+the run with exit status 1, and so does a file in which no head is recent
+enough to be in the log. Heads older than a pruned start are counted and
+skipped.
 
 `orangebox head` exits 3 when it printed the line but saw unreadable lines
 on the way, so a job that checks the status notices damage.

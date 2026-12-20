@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -857,5 +858,65 @@ func TestUnreadableDirGivesGroupHint(t *testing.T) {
 	}
 	if strings.Contains(r.Stdout+r.Stderr, "openat") || strings.Contains(r.Stdout+r.Stderr, "goroutine") {
 		t.Fatalf("status leaked a Go error: %+v", r)
+	}
+}
+
+// TestVerifyHeadsAcrossARealCut: heads saved from a running recorder match
+// its log, and stop matching once the newest segment's tail is cut back to
+// an earlier entry, which the hash chain alone accepts.
+func TestVerifyHeadsAcrossARealCut(t *testing.T) {
+	i := Start(t)
+	hook(t, i, "userpromptsubmit")
+	first := mustCLI(t, i.CLI("head"), "head")
+	hook(t, i, "pretooluse_bash")
+	hook(t, i, "posttooluse")
+	second := mustCLI(t, i.CLI("head"), "head")
+	i.Stop()
+
+	heads := filepath.Join(t.TempDir(), "orangebox-heads.log")
+	if err := os.WriteFile(heads, []byte(first+second), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := i.CLI("verify", "--no-key", "--heads", heads)
+	if r.Code != 0 || !strings.Contains(r.Stdout, "Heads:       OK (2 saved heads from "+heads+" match the log)") {
+		t.Fatalf("verify --heads on the untouched log: %+v", r)
+	}
+
+	// Cut the log back to the entry of the first saved head.
+	var cut uint64
+	if _, err := fmt.Sscanf(first, "seq=%d ", &cut); err != nil {
+		t.Fatal(err)
+	}
+	segs, err := store.ListSegments(i.StateDir)
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("segments %v: %v", segs, err)
+	}
+	segment := filepath.Join(i.StateDir, segs[0].Name)
+	data, err := os.ReadFile(segment) //nolint:gosec // a file of the test's own daemon
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []byte
+	for _, line := range bytes.SplitAfter(data, []byte("\n")) {
+		var l struct {
+			Body struct {
+				Seq uint64 `json:"seq"`
+			} `json:"body"`
+		}
+		if err := json.Unmarshal(line, &l); err != nil || l.Body.Seq > cut {
+			break
+		}
+		kept = append(kept, line...)
+	}
+	if len(kept) == 0 || len(kept) == len(data) {
+		t.Fatalf("test setup: kept %d of %d bytes", len(kept), len(data))
+	}
+	if err := os.WriteFile(segment, kept, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r = i.CLI("verify", "--no-key", "--heads", heads)
+	if r.Code != 1 || !strings.Contains(r.Stdout, "Hash chain:  OK") || !strings.Contains(r.Stdout, "Heads:       FAILED (1 of 2 saved heads") ||
+		!strings.Contains(r.Stdout, "it was cut back or replaced") {
+		t.Fatalf("verify --heads on the cut log: %+v", r)
 	}
 }
