@@ -18,6 +18,10 @@
 # Extra detection rules and suppressions, one TOML file per rule set.
 # rules_dir = "/etc/orangebox/rules.d"
 
+# The Claude Code managed-settings file that registers the hooks. Only
+# "orangebox status" reads it, to report whether the hooks are in place.
+# managed_settings_path = "/etc/claude-code/managed-settings.d/50-orangebox.json"
+
 # A log segment is rotated when the UTC date changes or at this size, in
 # bytes.
 # segment_max_bytes = 268435456
