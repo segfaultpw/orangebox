@@ -47,6 +47,18 @@
         ]
       }
     ],
+    "PreSkillShellCommand": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/orangebox hook --harness claude-code",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "*",

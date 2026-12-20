@@ -28,10 +28,13 @@ permission system.
 ## What it records
 
 orangebox registers a hook for these Claude Code events: `SessionStart`,
-`SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
-`PostToolUseFailure`, `PermissionRequest`, `PermissionDenied`,
-`SubagentStart`, `SubagentStop`, `ConfigChange`, `Stop` and `PreCompact`.
-Each becomes an entry with:
+`SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PreSkillShellCommand`,
+`PostToolUse`, `PostToolUseFailure`, `PermissionRequest`,
+`PermissionDenied`, `SubagentStart`, `SubagentStop`, `ConfigChange`, `Stop`
+and `PreCompact`. `PreSkillShellCommand` is the shell command a skill or a
+slash command runs while it loads (`` !`command` `` in its file): Claude
+Code fires no `PreToolUse` for those, so this event is their only record,
+and it is analysed like any other command. Each becomes an entry with:
 
 - the time, from the daemon's clock, and the uid, gid and pid of the
   process that sent it;
@@ -60,7 +63,11 @@ else is considered.
 
 ## Install
 
-orangebox needs Linux with systemd, and Go 1.27 or later to build.
+orangebox needs Linux with systemd, Claude Code 2.1.332 or later, and Go
+1.27 or later to build. An older Claude Code does not know the
+`PreSkillShellCommand` event: it runs the shell commands that skills inject
+without calling any hook, and opens each session with the notice `Unknown
+hook event "PreSkillShellCommand" was ignored`.
 
 On Arch Linux, build the package from a checkout and install it:
 

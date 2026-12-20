@@ -277,7 +277,7 @@ Values of `event`:
 | `session_start` | `SessionStart` |
 | `session_end` | `SessionEnd` |
 | `prompt` | `UserPromptSubmit` |
-| `tool_pre` | `PreToolUse` |
+| `tool_pre` | `PreToolUse`, and `PreSkillShellCommand`, the command a skill injects while it loads; the entry's `raw` keeps the event's own name |
 | `tool_post` | `PostToolUse` |
 | `tool_error` | `PostToolUseFailure` |
 | `permission_request` | `PermissionRequest` |

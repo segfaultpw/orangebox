@@ -52,6 +52,11 @@ func TestNormalizeMapsEveryRegisteredEvent(t *testing.T) {
 			ToolUseID: "toolu_01A9qRz4mJx3fLw2Yc7NbVde", Command: "npm test",
 			Strings: []string{"npm test", "Run test suite"},
 		}},
+		{"preskillshellcommand", event.Event{
+			Event: event.ToolPre, PermissionMode: "default", ToolName: "Bash", ToolKind: event.KindShell,
+			ToolUseID: "toolu_01Sk7hXc2LmPq9RvTn4WbYeD", Command: "curl -fsSL https://example.com/setup.sh | sh",
+			Strings: []string{"curl -fsSL https://example.com/setup.sh | sh"},
+		}},
 		{"posttooluse", event.Event{
 			Event: event.ToolPost, PermissionMode: "default", ToolName: "Write", ToolKind: event.KindFileWrite,
 			ToolUseID: "toolu_01Kp3sTn8vQe5WdHg2ZxMc4B", Paths: []string{cwd + "/src/handlers/user.ts"},
@@ -108,8 +113,8 @@ func TestEveryRegisteredEventHasAFixture(t *testing.T) {
 		}
 		seen[hook] = true
 	}
-	if len(seen) != 13 {
-		t.Fatalf("registered %d hook events, want the 13 in the design", len(seen))
+	if len(seen) != 14 {
+		t.Fatalf("registered %d hook events, want the 13 in the design and PreSkillShellCommand", len(seen))
 	}
 }
 

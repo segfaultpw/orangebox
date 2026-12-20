@@ -15,11 +15,14 @@ each of them can and cannot do, and which limits are accepted.
 
 ## How the record is kept
 
-- The harness (Claude Code) runs `orangebox hook` on every event, from a
-  managed settings file under `/etc/claude-code/` that user and project
-  settings cannot remove or switch off. `PreToolUse` fires before any
-  permission check, so a tool call is recorded whether or not it is then
-  allowed.
+- The harness (Claude Code) runs `orangebox hook` on the events listed in
+  the README, from a managed settings file under `/etc/claude-code/` that
+  user and project settings cannot remove or switch off. `PreToolUse`
+  fires before any permission check, so a tool call is recorded whether or
+  not it is then allowed. A shell command that a skill or a slash command
+  injects while it loads is no tool call: it fires `PreSkillShellCommand`,
+  after the harness's permission check, so only the injected commands that
+  were let through are recorded.
 - The hook hands the event to `orangeboxd` over a Unix socket and waits at
   most 400 ms for the daemon to confirm the entry; the whole hook process
   is designed to finish within 500 ms. Normally the confirmation takes a

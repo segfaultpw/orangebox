@@ -24,7 +24,7 @@ import (
 
 // hookEvents are the Claude Code events the spec registers the hook on.
 var hookEvents = []string{
-	"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+	"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PreSkillShellCommand", "PostToolUse",
 	"PostToolUseFailure", "PermissionRequest", "PermissionDenied", "SubagentStart",
 	"SubagentStop", "ConfigChange", "Stop", "PreCompact",
 }

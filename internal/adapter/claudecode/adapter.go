@@ -18,20 +18,25 @@ func init() {
 	event.Register(Adapter{})
 }
 
+// A command that a skill or a slash command injects while it loads runs
+// without a tool call: PreToolUse does not fire for it, and
+// PreSkillShellCommand, which carries the same tool_name and tool_input,
+// is the only event that shows it.
 var eventNames = map[string]string{
-	"SessionStart":       event.SessionStart,
-	"SessionEnd":         event.SessionEnd,
-	"UserPromptSubmit":   event.Prompt,
-	"PreToolUse":         event.ToolPre,
-	"PostToolUse":        event.ToolPost,
-	"PostToolUseFailure": event.ToolError,
-	"PermissionRequest":  event.PermissionRequest,
-	"PermissionDenied":   event.PermissionDenied,
-	"SubagentStart":      event.SubagentStart,
-	"SubagentStop":       event.SubagentStop,
-	"ConfigChange":       event.ConfigChange,
-	"Stop":               event.Stop,
-	"PreCompact":         event.Compact,
+	"SessionStart":         event.SessionStart,
+	"SessionEnd":           event.SessionEnd,
+	"UserPromptSubmit":     event.Prompt,
+	"PreToolUse":           event.ToolPre,
+	"PreSkillShellCommand": event.ToolPre,
+	"PostToolUse":          event.ToolPost,
+	"PostToolUseFailure":   event.ToolError,
+	"PermissionRequest":    event.PermissionRequest,
+	"PermissionDenied":     event.PermissionDenied,
+	"SubagentStart":        event.SubagentStart,
+	"SubagentStop":         event.SubagentStop,
+	"ConfigChange":         event.ConfigChange,
+	"Stop":                 event.Stop,
+	"PreCompact":           event.Compact,
 }
 
 // Adapter implements event.Adapter for Claude Code.
