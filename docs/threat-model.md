@@ -1,0 +1,499 @@
+# Threat model
+
+orangebox keeps a record of what an AI coding agent did, made where the
+agent cannot reach it. An agent running as your user can add to the record
+but cannot change or delete what is already in it. A process with root, or
+with the daemon's account, can delete the record or cut off its newest
+entries, but cannot change or remove anything in the middle of the history
+without `verify` noticing, except from a key state it recovers or reads
+while it is on disk (see the accepted limits). Cutting off the newest
+entries shows only against copies of `orangebox head` kept off the
+machine, and only back to the newest copy. orangebox does not block
+anything: stopping a tool call is the job of the harness's own permission
+system. This document says who orangebox defends the record against, what
+each of them can and cannot do, and which limits are accepted.
+
+## How the record is kept
+
+- The harness (Claude Code) runs `orangebox hook` on every event, from a
+  managed settings file under `/etc/claude-code/` that user and project
+  settings cannot remove or switch off. `PreToolUse` fires before any
+  permission check, so a tool call is recorded whether or not it is then
+  allowed.
+- The hook hands the event to `orangeboxd` over a Unix socket and waits at
+  most 400 ms for the daemon to confirm the entry; the whole hook process
+  is designed to finish within 500 ms. Normally the confirmation takes a
+  few milliseconds, so a command is on record before it runs, including a
+  command that attacks the recorder. Past 400 ms the hook gives up, so the
+  agent is never held up for longer than that, and the tool runs; the
+  event, if it was sent, is written after the tool may have started. See
+  the accepted limits.
+- `orangeboxd` runs as its own system user, `orangebox`. The log lives in
+  `/var/lib/orangebox/` (directory `0750`, files `0640`, owner
+  `orangebox`), so members of group `orangebox` can read it and only the
+  daemon can write it. The current key state is in `seal.key`, mode
+  `0600`.
+- Every entry carries the SHA-256 hash of its body and of the entry before
+  it, and an HMAC of its hash under a key that changes with every entry.
+- The key shown to you, the root key R, is never written to disk and never
+  reaches the daemon. `orangebox init` derives from it the seal start
+  state S, which seals the first entry, and a separate tag key T, which
+  names the chain. The daemon gets S only. See [Keys and
+  chains](#keys-and-chains).
+
+## Keys and chains
+
+The derivations are those of `internal/seal`, with HMAC-SHA256(key,
+message):
+
+- S = HMAC-SHA256(R, `orangebox seal`), the seal start state.
+- T = HMAC-SHA256(R, `orangebox tag`), the tag key.
+- The key of a chain's first entry is S; the key of each next entry is
+  HMAC-SHA256(previous key, `orangebox-ratchet`).
+- The tag of chain number o is the hex HMAC-SHA256(T, `orangebox chain`
+  followed by o as 8 bytes big endian).
+
+A chain is the run of entries sealed from one root key. `init` starts
+chain 0; each `rekey` that takes effect starts the next. Every segment
+begins with a `segment_header` entry that names the chain in force (its
+number, the seq of its first entry, and its tag) and lists every chain
+before it; a `rekey` entry, sealed by the old chain, names the chain it
+starts. The tags are public, but only the holder of a chain's root can
+compute one, so a tag ties a root key to its chain number: nobody without
+the root can make a chain pass under another number, or make up a chain
+that your keys would vouch for. The formats are in
+[protocol.md](protocol.md#keys).
+
+### Why the key changes with every entry
+
+The ratchet step cannot be run backwards: holding one key state gives
+every later state of its chain and none of the earlier ones, and no state
+gives R or T. The daemon keeps only the state for the next entry and
+overwrites the key file as soon as an entry is written, before it
+acknowledges the event. (Two exceptions are described in
+[protocol.md](protocol.md#one-connection-one-event): a key file that
+cannot be written, which leaves the state that sealed an acknowledged
+entry on disk until the next append, and the moment between a rekey entry
+and its sync.)
+
+Whoever takes the key state at some moment therefore holds only the state
+for the entry after the newest one. To change an entry already written,
+they would need that entry's key, which they cannot compute. The hashes
+alone would not be enough: anyone can recompute a hash chain, which is why
+`orangebox verify --no-key` catches only careless edits and a check with
+your keys is the one that counts.
+
+A key that changed with time instead, say every minute, would leave a
+window in which the key on disk could still sign entries already written:
+whoever took over in that minute could rewrite it. Changing the key with
+every entry leaves no such window. When the daemon confirms a `PreToolUse`
+event within the hook's 400 ms, the hook returns only after the key that
+sealed its entry is gone, so the command that attacks the recorder is
+itself on record, sealed with a key its author never saw. When it does not
+(see the accepted limits), the command may run first.
+
+### What each kind of key state allows
+
+- **The current key state** (chain n, next seq q): seal any entry of chain
+  n from seq q on. It cannot seal anything at an earlier seq or in another
+  chain, and it cannot compute a tag, so it cannot name a chain other than
+  the one the log is in. A rekey entry to a key of its own making leaves
+  entries that do not verify with your keys.
+- **A stale key state** (chain j at seq q, copied earlier): rewrite the
+  log from seq q on, in chain j. When chain j is the newest chain, the one
+  in force, the rewrite passes `verify` with every key you hold, because no
+  later chain exists whose key could be left over. This is the likely case:
+  `seal.key` is overwritten after every entry, so most copies of it that a
+  backup, an SSD or a copy-on-write file system leaves behind are states of
+  the current chain. Giving `verify` more keys does not protect the current
+  chain. What does: a copy of `orangebox head` that left the machine after
+  seq q (the rewrite changes the hash at that seq), and a rekey, which
+  makes every older state stale against a key you hold. When chain j is
+  older than the newest chain, the rewrite passes only for anyone who
+  verifies without a later chain's key; with every key given, each later
+  chain's key matches nothing and the run fails ("key number N matches
+  nothing in this log"). It cannot give chain j another number: "key
+  number N verifies the entries from seq X on, but it is not the key of
+  chain O, which the log says they are in".
+- **A chain's start state S**: the same as a stale state at the chain's
+  first entry, so the whole chain can be rewritten, also at another start
+  seq.
+- **R or T**: never on disk and never in the daemon, so no account on the
+  machine holds them unless it reads them from you.
+
+## Actors
+
+### The agent, running as your user
+
+This is the case orangebox is built for. The agent can do anything your
+user can, but it does not have root.
+
+It can:
+
+- Submit extra events to the intake socket, which accepts any local user.
+  Each carries the sender's uid and pid, so a forged event adds noise and
+  removes nothing.
+- Flood the intake. Your hooks and the agent share a uid, so the daemon
+  cannot tell them apart and drops nothing for its rate. Instead:
+  - a rate above `flood.events_per_second` (default 200) that lasts
+    `flood.sustain_seconds` (default 5) raises the critical finding
+    `intake-flood`, at most once per uid every 60 seconds, told again
+    while the flood lasts and once more when it ends;
+  - one uid may hold `flood.max_conns_per_uid` connections (default
+    1,024); at the cap the uid's oldest connection that has not sent a
+    whole message is closed without an ack, and when every one has, the
+    new connection is closed unread, both counted in `intake-conns-full`.
+    A hook whose connection is closed sends its event once more; one
+    closed twice loses its event;
+  - one uid's messages larger than 64 KiB share a budget of 64 MiB: each
+    such read reserves room for the largest message allowed (about 4 MiB,
+    so about 16 at a time whatever their real size); a reader that finds
+    no room before its read deadline is closed without an ack and counted
+    in `intake-bytes-full`.
+  A message on a connection closed by eviction or by the byte budget is
+  not recorded unless its sender sends it again; the hook does so once.
+- Delay its own record. Messages of at most 64 KiB are written ahead of
+  larger ones, so a small event waits behind at most one large append plus
+  the small entries already queued. A flood of small messages, which queue
+  up with the hook's own, can still make the daemon take longer than the
+  hook's 400 ms, so that the next command runs before it is on record, or,
+  if the hook's connection is closed twice at the cap, is not recorded at
+  all. That is one reason flooding is made loud.
+- Reduce the record of its own large file writes. A hook event larger
+  than 64 KiB (a `Write` or `Edit` with large content, a `PostToolUse`
+  with a large response) is itself a large message. While the agent's own
+  large messages hold the uid's 64 MiB budget, such an event waits for
+  room; after at most 250 ms of its 400 ms the hook sends a reduced copy
+  under 64 KiB instead, which the daemon reads without the budget and
+  writes ahead of large messages. The record of the write is then the
+  copy: the tool, the path and the beginning of the content, with the rest
+  only as its size and SHA-256 (see
+  [protocol.md](protocol.md#reduced-copies)). What was cut is not analysed
+  by detection and cannot be read later. If the whole event did reach the
+  daemon and only its acknowledgement was late, both are in the log and the
+  hashes tie them together. The flood raises `intake-bytes-full` and
+  usually `intake-flood`; a flood of small messages on top can still delay
+  or keep out the copy itself, as for any event.
+- Fill the disk. Below the storage floor (the larger of
+  `storage.floor_bytes`, default 512 MiB, and `storage.floor_percent`,
+  default 5 percent, of the file system holding the log) the daemon
+  raises the critical finding `storage-low` and stores new events without
+  their raw body: the normalized fields stay (session, tool, command,
+  paths, URLs, working directory), with the size and SHA-256 of the raw
+  event, but the content of file writes and tool output is not kept.
+  Detection still sees the whole event. The daemon returns to normal, with
+  `storage-recovered`, once free space is a tenth of the floor above it.
+  If free space reaches zero, appends fail: hooks are still acknowledged,
+  the events are lost, and only a later `refused` entry gives how many
+  were lost and between which times. The floor is measured on the space
+  available to unprivileged users and the daemon is not root, so blocks
+  reserved for root do not help; when the log shares a file system with
+  your files, the agent can drive free space to zero. A separate file
+  system for `/var/lib/orangebox`, or a disk quota on your own account
+  that keeps it short of the floor, prevents that.
+- Keep the detection queue full. Events are then still recorded, but not
+  analysed; an `analysis-limit` finding says how many were skipped.
+- Stop the desktop notifier, which runs as your user, or occupy your
+  user's four slots on the alert stream so that the notifier cannot
+  connect. The daemon records `alert-subscribers-full` in the log and sends
+  it to the webhook, but it cannot reach your desktop then. The webhook,
+  sent by the daemon itself, is the alert channel the agent cannot stop.
+- Read the whole log, if your user is in group `orangebox` (which
+  `orangebox init` arranges, so that you can read it). Whatever secrets
+  passed through the agent's commands are in the log. It can also read
+  `/etc/orangebox/config.toml`, including a webhook URL and any token in
+  it, and post to that endpoint itself.
+- Get a command past the detection rules (see the known gaps in
+  [rules.md](rules.md)). The command is still recorded.
+- Do things through programs it started earlier. orangebox records what
+  the harness reports: the command that starts a script or a background
+  job, not each thing that program does afterwards.
+
+It cannot:
+
+- Change, delete or reorder anything already in the log, or read the key
+  state.
+- Unregister the hooks: they are in root's managed settings, and
+  `disableAllHooks` in user or project settings does not reach managed
+  hooks. Writing `disableAllHooks` to a settings file raises
+  `oversight-tamper` anyway.
+- Change the daemon's configuration or rules, both owned by root.
+- Stop the daemon, which runs as another user under systemd.
+
+### A process that took over the daemon's account
+
+A bug in the daemon, or a mistake in the system's configuration, could give
+an attacker the `orangebox` account. That account owns the log and the
+current key state, and at each rekey it receives the new chain's start
+state.
+
+It can:
+
+- Read and delete the log, and stop the daemon. Stopping it shows as gaps;
+  deleting every segment, or every readable header, loses the log's chains
+  (below), which fails verify.
+- Everything the current key state allows: delete the newest entries back
+  to any point, and write new entries that verify, from the current state
+  onward. Every entry written after the takeover is suspect.
+- Write a chain it is starting at a rekey as it likes, or swap the start
+  state in the offer for one of its own. `orangebox rekey` checks the
+  handover before it prints the new key: when the new chain's first entry
+  is not sealed with the start state of the key it made, or the `rekey`
+  entry gives the chain another tag, it prints no key and exits 1, and
+  `verify` with your keys fails from that chain on.
+- Prune old segments as the retention setting does. A prune by someone
+  holding the current key state cannot be told apart from a legitimate
+  one. In the extreme it deletes everything before the current entry and
+  writes a first header that copies the real chain list (the tags are
+  public): `verify` passes, shows "History: starts at seq N" and names
+  your older keys as the keys of pruned chains. Only comparing where the
+  history starts with your retention setting catches it; `orangebox
+  status` shows the setting and the date of the oldest segment, and
+  `verify` shows the newest prune entry.
+
+It cannot:
+
+- Compute the key of any entry written before the takeover, so it cannot
+  change or remove anything in the middle of the history without the
+  signatures failing.
+- Compute a tag. It cannot give a chain another number, invent a pruned
+  chain to account for a key of yours, or make a chain your keys vouch
+  for under any number but the one `orangebox rekey` offered.
+- Cut off the newest entries and leave a log that both verifies and keeps
+  running. Entries the daemon writes after a cut link to the removed entry,
+  or carry a sequence number past it, and either is a break. If the cut
+  removes a rekey, the cut chain's key matches nothing and `verify` with
+  every key fails.
+- Use `orangebox init` or `orangebox rekey`, which run as root, against
+  root: they handle the files in the state directory through file
+  descriptors, never follow links there, and check what they open.
+
+### Root
+
+An agent with `sudo` is root. Nothing on a machine can stop root from
+deleting files, so the guarantee against root is that it cannot change the
+past unnoticed, not that it cannot destroy it.
+
+Root can do everything the daemon's account can, and also:
+
+- Delete the log and the key state, uninstall orangebox, remove the hooks
+  from the managed settings, or change the rules and configuration. From
+  then on, nothing new is recorded.
+- Replace the whole log with a new one under a new key. `orangebox verify`
+  with your keys then fails: every key you give must seal a chain in the
+  log or be the key of a chain its first header lists as pruned.
+- Cut off the newest entries and stop the daemon for good, so that the
+  log simply ends at an earlier point. If no rekey is cut, only a copy of
+  `orangebox head` kept elsewhere shows what was lost, and only up to the
+  newest copy that left the machine.
+- Read a seal start state or a stale key state from disk, in the windows
+  listed under the accepted limits, or from freed blocks on the raw
+  device. What that allows is listed under [What each kind of key state
+  allows](#what-each-kind-of-key-state-allows).
+
+Apart from that, root cannot change or remove anything in the middle of
+the history, or recompute the signatures of entries written before it
+took over, without `orangebox verify` reporting it.
+
+### Someone with the disk offline
+
+Someone who reads the disk with the machine off, from a stolen laptop, a
+backup or another operating system, can read everything unless the disk is
+encrypted, and holds the current key state from `seal.key`. That is what
+the daemon's account holds, with the same limits. Key states that remain
+in freed disk blocks may give such a person older ones as well. Full-disk
+encryption closes this case while the machine is off.
+
+### Other local users
+
+Every local user can submit events, each recorded with that user's uid,
+and is subject to the same per-uid limits. Users outside group `orangebox`
+cannot read the log or subscribe to the alert stream.
+
+## What verify checks
+
+`orangebox verify` reads the whole log:
+
+- Without a key: that each entry matches its hash, links to the entry
+  before it and carries the next sequence number; that the log starts with
+  a segment header that names its chain; that headers and rekey entries
+  name their chains consistently (chain 0 and only chain 0 starts at seq
+  1, a rekey names the next chain number and starts it at the next seq, a
+  header names the chain of the header before it or one a rekey started
+  since); where history starts and the newest prune entry; the time of the
+  last entry; every gap longer than three heartbeats (three minutes by
+  default), labelled clean when the daemon stopped or the machine
+  suspended before it, and unclean otherwise (a crash, a power loss, a
+  kill); and every time the clock stepped back.
+- With your keys: every signature, from the start state of each chain,
+  derived from its key. The key that seals a chain must reproduce the tag
+  the log gives that chain. A key that seals no chain present is accepted
+  only if it reproduces the tag of a chain the first header lists as
+  earlier, which retention pruned; `verify` then prints "key number N is
+  the key of chain K, which was pruned". Any other key fails the run: the
+  log may have been cut back to before that key's rekey, or replaced, or
+  the key belongs to another log. The keys may be given in any order.
+- On a terminal, `verify` asks for every key first ("Enter every key you
+  hold for this log, one per line; press Enter on an empty line to
+  finish."), then checks once. Anywhere else it needs `--key-file`, or
+  `--no-key` to check the hash chain only: without either, it prints "no
+  key given and no terminal to ask on" and exits 1. Scripts and cron jobs
+  must pass `--key-file`.
+
+The exit status is 0 when the log passed, 1 when it failed or was used
+wrongly, and 2 when it passed with warnings: unclean gaps, or a rekey that
+did not take effect.
+
+`orangebox status` checks the chain of the newest 1,000 entries only, as a
+quick look; `orangebox verify` checks everything.
+
+## What rekey is for
+
+`sudo orangebox rekey` starts a new chain with a new root key. It writes
+an offer for the daemon (the new chain's start state and its tag, not the
+root key), the daemon writes a `rekey` entry sealed by the old chain and
+starts the new chain in a new segment, and `rekey` prints the new key once
+it has seen that the new chain is the one it offered. It needs the daemon
+running.
+
+When `rekey` saw neither the handover nor a rejection within 5 seconds, it
+prints the key anyway and exits 1 with: "orangeboxd was signalled and the
+key offer was removed, but within 5s the log showed no rekey entry, no
+entry sealed with the new key and no rejection of it. The key above is in
+force only if a later orangebox verify accepts it: put every key you hold
+for this log in a file, this one included, and run "orangebox verify
+--key-file <file>"." Keep the printed key and do that: if `verify` accepts
+the new key as the key of a chain, it is in force; if it reports the key
+as matching nothing, either the rekey did not take effect or the log was
+cut back past it, so look at what the log shows around that time.
+
+Use it when you lost a key, when someone may have seen one, or to rotate
+keys on a schedule. After a lost key, the old chain's signatures can no
+longer be checked: `verify` with the new key checks everything after the
+rekey, lists the entries before it as not verified by any key given, and
+exits 1, because it cannot tell a missing key from a chain rewritten from
+its first entry. Rekey does not help while an attacker still has root or
+the daemon's account: the new chain's start state passes through the
+daemon.
+
+Keep every key. The old key verifies the entries before the rekey and the
+new key those after it. Always give `verify` every key you hold for the
+log. A log cut back to before a rekey passes if you do not give the later
+key, because verify cannot know about a key it was never given.
+
+## Accepted limits
+
+- **The hook waits at most 400 ms.** Past that it exits 0 and the tool
+  runs, so the agent is never held up for longer than that. An event
+  already sent is still written, but after the tool may have started; one
+  only partly sent is stored as an unreadable message (harness `unknown`);
+  one that could not be sent, or whose connection was closed twice at the
+  connection cap, is lost. The agent can cause this itself by flooding the
+  intake with small messages, which is one reason flooding is made loud:
+  the record of its next command can then come after the command ran, or
+  not at all.
+- **Root can cut the tail or replace everything.** The defences are a
+  copy of `orangebox head` kept off the machine, on a schedule, and
+  `verify` with all your keys. Entries written since the last copy left
+  the machine (up to the schedule's interval) can be removed by root
+  without a trace, and a daemon that root stops for good shows only as
+  copies that stop advancing.
+- **A log cut back to before a rekey passes verification if the later key
+  is not given.** `verify` cannot know about a key it was never given, so
+  keep every key and always give all of them.
+- **A start state is on disk for short windows.** `seal.key` holds chain 0's
+  start state from `init` until the daemon writes its first entry (`init`
+  with systemd starts the daemon at once). At each rekey the new chain's
+  start state is in `rekey.pending` from the moment `orangebox rekey` writes
+  it until the daemon takes it, or `rekey` withdraws it after 5 seconds, and
+  in `seal.key.next` while the daemon switches chains. A `rekey` that is
+  killed before it withdraws its offer leaves `rekey.pending` until it is
+  removed: by the daemon's next start (which records
+  `rekey-pending-discarded`, low) or the next `rekey` once it is older
+  than 30 seconds, or by the daemon's next reload, which rejects it when it
+  is older than 30 seconds. That start state belongs to a chain whose key
+  nobody was shown. A reload sooner than that takes the offer and starts
+  that chain: `verify` then lists its entries as not verified by any key
+  given and exits 1, and another rekey starts a chain your new key
+  verifies but leaves that stretch unverified. `orangebox help` says to
+  wait 30 seconds. R and T are in none of these files.
+- **A holder of a stale key state can rewrite the log from that state's
+  entry on.** A state of the chain in force, which is what most leftover
+  copies of `seal.key` are, gives a rewrite that passes `verify` with every
+  key; with the chain's start state the whole chain can be rewritten. Only
+  a copy of `orangebox head` that left the machine after that entry shows
+  it, and a rekey limits it to the chains before the new one, where a
+  rewrite passes only for someone who does not give a later chain's key.
+- **Key states on SSDs and copy-on-write file systems.** The key file is
+  overwritten in place and the offer and side files are unlinked, but an
+  SSD's flash translation layer or a copy-on-write file system (btrfs,
+  ZFS) can keep the old bytes in freed blocks. Someone who recovers a key
+  state from the raw device has a stale key state, with the limits above.
+- **A power loss can leave the key file ahead of the log.** Entries and the
+  key file reach the disk in batches of up to 100 ms, and after a power
+  loss the key file can be ahead of the last entry that made it to disk.
+  The daemon then continues from the key's position and records a critical
+  `key-log-mismatch` that says a power loss can cause it, and `verify`
+  reports a sequence break at that point, for example:
+
+  ```text
+  Hash chain:  FAILED (1 break in 38 entries)
+               seq 35 follows seq 33 in 20261220-000000000001.jsonl
+  ```
+
+  The same picture can come from tampering, so look at what the log shows
+  around that time.
+- **A log whose chains are lost cannot verify again.** When every segment,
+  or every readable segment header, is gone while the key file is past the
+  first entry, the daemon can no longer tell which chains the log has. It
+  goes on recording, raises `log-chains-lost` (critical) at every start,
+  and `verify` fails on its first header. The way out is a new log: move
+  the state directory aside and run `sudo orangebox init`.
+- **Flooding is loud, not prevented** (see the agent's section above).
+  orangebox is a recorder, not a guard. Flooding it or starving it of
+  memory or disk is not prevented: it is made loud, and it is attributable.
+  Every event entry, reduced copies included, carries the uid and pid of the
+  process that sent it and, when the harness gives one, its session, and
+  the `intake-flood`, `intake-conns-full` and `intake-bytes-full` findings
+  name the uid that caused them. A `refused` entry gives only how many
+  entries were lost and when.
+- **Disk exhaustion drops raw bodies, then events.** Below the storage
+  floor new events keep their normalized fields but not the content of file
+  writes and tool output. When the disk is completely full, events are
+  acknowledged and lost, and a later `refused` entry counts them. Put the
+  state directory on a file system of its own, or give your account a disk
+  quota, if the agent can write to the file system the log is on.
+- **Large events can be reduced.** A hook event over 64 KiB that does not
+  get into the log whole within 250 ms is recorded as a reduced copy: its
+  path and the beginning of its content, with the rest only as a size and
+  a hash. The agent can arrange that for its own large file writes by
+  flooding large messages, which `intake-bytes-full` and `intake-flood`
+  report. What was cut is neither analysed nor readable later.
+- **Retention can stall.** When retention meets a segment whose age it
+  cannot tell, it stops there and raises `retention-stalled` (medium, at
+  most once a day); the log then grows past `retention_days` until someone
+  looks at that segment.
+- **Analysis can be skipped.** While the detection queue is full, events
+  are recorded but not analysed, and a finding says how many.
+- **Desktop notifications are best effort.** A process running as your user
+  can stop the notifier or take its slots. Configure the webhook if alerts
+  matter.
+- **No secret redaction.** Redaction would weaken the log as evidence, so
+  the log holds whatever the agent's commands, file writes and prompts
+  held, readable by group `orangebox`.
+- **The content of downloaded files is unseen.** The daemon never reads
+  your files; it knows only what events tell it.
+- **A failing recorder fails open.** The intake socket belongs to systemd,
+  and a connection to it starts the daemon if it is not running, so an
+  event sent while the daemon is stopped or restarting waits in the
+  socket's queue and is written once the daemon is up, after the tool has
+  run if that took longer than the hook's 400 ms. The event is lost when
+  the socket unit itself is not listening: stopped, failed, or not yet
+  started because `sudo orangebox init` has not created the key state (the
+  unit starts only once `/var/lib/orangebox/seal.key` exists). The hook
+  then exits 0 silently. Time without a running daemon shows in `verify`
+  as a gap.
+- **A retention prune by someone holding the current key state is
+  indistinguishable from a legitimate one** (see the daemon account's
+  section).
+- **Linux with systemd only.**
