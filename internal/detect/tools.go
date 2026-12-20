@@ -168,7 +168,7 @@ func shellFindings(cmd string, ind *indicators, raw bool, out *[]Finding) {
 		*out = append(*out, structural(l, s)...)
 		if raw {
 			rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
-			categoryInto(rs, l, s, ind)
+			categoryInto(rs, l, s, ind, nil)
 			*out = append(*out, rs.out...)
 		} else {
 			*out = append(*out, categoryWith(l, s, ind)...)

@@ -5,7 +5,7 @@ import (
 )
 
 // role is what a command does with a file it names.
-type role uint8
+type role uint16
 
 const (
 	roleRead role = 1 << iota
@@ -20,6 +20,11 @@ const (
 	roleDeep
 	// roleMount hands the path to a container.
 	roleMount
+	// roleMake marks an attribute change that only creates the path or
+	// updates its times: mkdir, touch, mkfifo, install -d.
+	roleMake
+	// roleKeep marks a chmod whose mode leaves the owner full access.
+	roleKeep
 )
 
 // fileRef is a file a command names and what it does with it.
@@ -218,7 +223,7 @@ func fileRefs(v *view) []fileRef {
 		opts, _ := scanArgs(v.args, copySpec)
 		if b == "install" && hasOpt(opts, "-d", "--directory") {
 			_, ops := scanArgs(v.args, copySpec)
-			return refs(ops, roleAttr)
+			return refs(ops, roleAttr|roleMake)
 		}
 		return copyRefs(v.args, roleRead)
 	case b == "ln":
@@ -228,15 +233,29 @@ func fileRefs(v *view) []fileRef {
 		return refs(ops, roleWrite)
 	case b == "touch" || b == "mkdir" || b == "mkfifo" || b == "chattr" || b == "mount" || b == "umount":
 		_, ops := scanArgs(v.args, optSpec{short: "mdrtoT", long: set("--mode", "--date", "--reference", "--types", "--options")})
+		if b == "touch" || b == "mkdir" || b == "mkfifo" {
+			return refs(ops, roleAttr|roleMake)
+		}
 		return refs(ops, roleAttr)
 	case modeFirst[b]:
 		opts, ops := scanArgs(v.args, optSpec{})
-		if len(ops) > 0 && !hasOpt(opts, "--reference") {
-			ops = ops[1:]
-		}
 		rl := roleAttr
 		if hasOpt(opts, "-R", "--recursive") {
 			rl |= roleDeep
+		}
+		// chmod reads -w, -x and the like as a mode, so every operand is
+		// then a file; with --reference there is no mode either, and what it
+		// sets is unknown.
+		switch {
+		case b == "chmod" && hasOpt(opts, "-r", "-w", "-x", "-X"):
+		case b == "chmod" && hasOpt(opts, "-s", "-t"):
+			rl |= roleKeep
+		case hasOpt(opts, "--reference") || len(ops) == 0:
+		case b == "chmod" && !stripsOwner(ops[0]):
+			rl |= roleKeep
+			ops = ops[1:]
+		default:
+			ops = ops[1:]
 		}
 		return refs(ops, rl)
 	case b == "dd":
@@ -329,6 +348,53 @@ func fileRefs(v *view) []fileRef {
 		}
 	}
 	return out
+}
+
+// stripsOwner reports a chmod mode that takes read, write or search
+// access from the owner: an octal mode whose owner digit is not 7, or a
+// symbolic clause for the user or for all that removes one of them or sets
+// less than all three. A mode that cannot be read counts.
+func stripsOwner(m string) bool {
+	if m == "" {
+		return true
+	}
+	if strings.Trim(m, "01234567") == "" {
+		return len(m) < 3 || m[len(m)-3] != '7'
+	}
+	for rest, more := m, true; more; {
+		var clause string
+		clause, rest, more = strings.Cut(rest, ",")
+		i := 0
+		for i < len(clause) && strings.IndexByte("ugoa", clause[i]) >= 0 {
+			i++
+		}
+		if who := clause[:i]; who != "" && !strings.ContainsAny(who, "ua") {
+			continue
+		}
+		for i < len(clause) {
+			op := clause[i]
+			j := i + 1
+			for j < len(clause) && strings.IndexByte("+-=", clause[j]) < 0 {
+				j++
+			}
+			perms := clause[i+1 : j]
+			i = j
+			switch op {
+			case '-':
+				if strings.ContainsAny(perms, "rwxX") {
+					return true
+				}
+			case '=':
+				if strings.IndexByte(perms, 'r') < 0 || strings.IndexByte(perms, 'w') < 0 || !strings.ContainsAny(perms, "xX") {
+					return true
+				}
+			case '+':
+			default:
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func refs(paths []string, rl role) []fileRef {

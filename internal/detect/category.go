@@ -42,8 +42,47 @@ const (
 
 // categoryHook is nil except in tests, which set it to inject a panic
 // while a command is read; it is given the command's base name, or a
-// tool's string.
-var categoryHook func(string)
+// tool's string. familyHook is the same inside one rule family, and is
+// given the family's name and the command's base name, empty for a family
+// that reads a whole pipeline or layer.
+var (
+	categoryHook func(string)
+	familyHook   func(family, base string)
+)
+
+// The rule families, each of which runs under a recover of its own.
+const (
+	familyIndicator = "indicator"
+	familyText      = "text"
+	familyPrivilege = "privilege"
+	familyFile      = "file"
+	familySystem    = "system"
+	familyNetwork   = "network"
+	familyDownload  = "download"
+	familyPipeline  = "pipeline"
+	familyHooks     = "hook setting"
+)
+
+// failFunc records that the rule family named panicked with p.
+type failFunc func(family string, p any)
+
+// runFamily runs the rules of one family, on the command named base if on
+// one. With fail set, a panic among them is handed to it and the caller
+// goes on to the next family; with fail nil the panic is let through, for
+// the fuzz targets.
+func runFamily(fail failFunc, family, base string, f func()) {
+	if fail != nil {
+		defer func() {
+			if p := recover(); p != nil {
+				fail(family, p)
+			}
+		}()
+	}
+	if familyHook != nil {
+		familyHook(family, base)
+	}
+	f()
+}
 
 // category applies the category rules to one layer with the built-in
 // indicator list. s is l.Text parsed with ParseShell.
@@ -65,23 +104,40 @@ func category(l Layer, s Script) []Finding { return categoryWith(l, s, builtinIn
 // its command line. Any other mention is oversight-read at low.
 //
 // The input is attacker-controlled and one faulty rule must not erase what
-// the others found, so a panic is recovered: the findings made before it
-// are kept and one analysis-error finding at high carries the panic value.
+// the others found, so each rule family runs under a recover of its own: a
+// panic costs that family's findings for the command it was reading, the
+// other families and the commands after it are still read, and one
+// analysis-error finding at high names the first family that failed and
+// carries the panic value. A panic outside the families, in the reading of
+// the commands themselves, is recovered too; it ends the layer and keeps
+// the findings made before it.
 func categoryWith(l Layer, s Script, ind *indicators) (out []Finding) {
 	rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
+	var failed *Finding
+	fail := func(family string, p any) {
+		if failed == nil {
+			f := analysisError("category "+family+" rules", p, l)
+			failed = &f
+		}
+	}
 	defer func() {
-		if p := recover(); p != nil {
-			out = append(rs.out, analysisError("category rules", p, l))
+		if p := recover(); p != nil && failed == nil {
+			f := analysisError("category rules", p, l)
+			failed = &f
+		}
+		out = rs.out
+		if failed != nil {
+			out = append(out, *failed)
 		}
 	}()
-	categoryInto(rs, l, s, ind)
+	categoryInto(rs, l, s, ind, fail)
 	return rs.out
 }
 
-// categoryRaw is category without the recover, for the fuzz targets.
+// categoryRaw is category without the recovers, for the fuzz targets.
 func categoryRaw(l Layer, s Script) []Finding {
 	rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
-	categoryInto(rs, l, s, builtinIndicators)
+	categoryInto(rs, l, s, builtinIndicators, nil)
 	return rs.out
 }
 
@@ -94,22 +150,27 @@ func analysisError(what string, p any, l Layer) Finding {
 	}
 }
 
-func categoryInto(rs *rules, l Layer, s Script, ind *indicators) {
+// categoryInto applies the category rules into rs. fail, when set, is
+// told of a rule family that panicked, see runFamily; nil lets the panic
+// through.
+func categoryInto(rs *rules, l Layer, s Script, ind *indicators, fail failFunc) {
 	if ind == nil {
 		ind = builtinIndicators
 	}
-	rs.indicatorText(ind, l.Text)
+	runFamily(fail, familyIndicator, "", func() { rs.indicatorText(ind, l.Text) })
 	if !isShellCode(l) {
-		write := !l.Data && writeHint(l.Text)
-		settings := rs.pathText(l.Text, newGlobBudget(), write, "", Critical)
-		rs.hookSwitch(l.Text, write && settings)
-		if reverseShellText(l.Text) {
-			rs.add(ruleReverseShell, Critical, "program text connects a shell to a network socket", l.Text)
-		}
+		write, settings := !l.Data && writeHint(l.Text), false
+		runFamily(fail, familyText, "", func() { settings = rs.pathText(l.Text, newGlobBudget(), write, "", Critical) })
+		runFamily(fail, familyHooks, "", func() { rs.hookSwitch(l.Text, write && settings) })
+		runFamily(fail, familyText, "", func() {
+			if reverseShellText(l.Text) {
+				rs.add(ruleReverseShell, Critical, "program text connects a shell to a network socket", l.Text)
+			}
+		})
 		return
 	}
 	cs := newCatState(rs, ind, len(l.Text))
-	cs.parents = s.parents
+	cs.parents, cs.fail = s.parents, fail
 	loops := s.loops
 	placed := len(s.meta) == len(s.Pipelines)
 	for i, p := range s.Pipelines {
@@ -123,7 +184,7 @@ func categoryInto(rs *rules, l Layer, s Script, ind *indicators) {
 		}
 		cs.pipeline(p, m, placed)
 	}
-	rs.hookSwitch(l.Text, cs.settingsWrite || cs.claudeConfig)
+	runFamily(fail, familyHooks, "", func() { rs.hookSwitch(l.Text, cs.settingsWrite || cs.claudeConfig) })
 }
 
 // hookSwitch reports the setting that turns off every hook: tamper when

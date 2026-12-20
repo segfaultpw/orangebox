@@ -20,15 +20,19 @@ type Script struct {
 	// loops are the for loops over a word list, in order.
 	loops []loopVar
 	// meta says, for each pipeline, where it stands; the token fallback
-	// leaves it empty. parents gives, for each list scope, the scope it
-	// stands in; -1 for the top level.
+	// leaves it empty. parents gives, for each list scope, the scope whose
+	// working directory it starts from: the one it stands in, or for a case
+	// item reached by falling through, the item before it; -1 for the top
+	// level.
 	meta    []pipeMeta
 	parents []int
 }
 
 // pipeMeta places a pipeline in the command's lists. scope numbers the
 // list it is a command of: 0 is the top level, and every subshell,
-// substitution, function, loop and conditional body has its own. orRight
+// substitution, function, loop and conditional body has its own, as does
+// a group that bash runs in a subshell: in the background, as a coprocess
+// or as a pipeline stage. orRight
 // marks a pipeline that runs only when the one before it failed, on the
 // right of ||. sub marks a pipeline whose stage is a one-command subshell,
 // as in (cd /). async marks a pipeline run in the background or as a
@@ -205,8 +209,16 @@ func (b *builder) stmts(ss []*syntax.Stmt) {
 func (b *builder) stmt(s *syntax.Stmt) {
 	sub, async := b.sub, b.async
 	b.sub, b.async = false, false
-	p := b.stage(s, nil, false)
-	m := pipeMeta{scope: b.scope, orRight: b.orRight, sub: b.sub, async: b.async || s.Background || s.Coprocess || s.Disown}
+	detached := s.Background || s.Coprocess || s.Disown
+	var p []Cmd
+	if detached {
+		// The lists inside run in a subshell: { cd /; x; } & and
+		// cd / && x & leave the directory of what follows alone.
+		b.enter(func() { p = b.stage(s, nil, false) })
+	} else {
+		p = b.stage(s, nil, false)
+	}
+	m := pipeMeta{scope: b.scope, orRight: b.orRight, sub: b.sub, async: b.async || detached}
 	b.sub, b.async = sub, async
 	if len(p) == 0 {
 		return
@@ -271,7 +283,12 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 			b.stmt(c.Y)
 		}
 	case *syntax.Block:
-		p = b.group(s, c.Stmts, p, piped)
+		if piped {
+			// A pipeline stage runs in a subshell.
+			b.enter(func() { p = b.group(s, c.Stmts, p, piped) })
+		} else {
+			p = b.group(s, c.Stmts, p, piped)
+		}
 	case *syntax.Subshell:
 		// A one-command subshell takes its command's place in the pipeline,
 		// so the pipeline is marked; the lists inside get a scope of their
@@ -285,19 +302,33 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 	case *syntax.CoprocClause:
 		b.async = true
 		if c.Stmt != nil {
-			p = b.stage(c.Stmt, p, piped)
+			b.enter(func() { p = b.stage(c.Stmt, p, piped) })
 		}
 	case *syntax.CaseClause:
-		// Each branch is a list of its own: a cd in one does not reach
-		// another.
+		// Each item is a list of its own: a cd in one does not reach
+		// another, unless bash goes on from it. After ;& the next item runs,
+		// and after ;;& any later item may, in the directory the item left.
+		// 0 is the top level, never an item, and stands for none.
 		b.enter(func() {
 			b.nested(c.Word)
+			carry, resumed := 0, 0
 			for _, it := range c.Items {
 				b.enter(func() {
+					if carry != 0 {
+						b.parents[b.scope] = carry
+					}
 					for _, pat := range it.Patterns {
 						b.nested(pat)
 					}
 					b.stmts(it.Stmts)
+					switch it.Op {
+					case syntax.Fallthrough:
+						carry = b.scope
+					case syntax.Resume, syntax.ResumeKorn:
+						carry, resumed = b.scope, b.scope
+					default:
+						carry = resumed
+					}
 				})
 			}
 		})

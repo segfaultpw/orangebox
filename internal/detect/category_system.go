@@ -622,25 +622,30 @@ func (cs *catState) killSubst(a string) bool {
 
 // patternHits reports a process pattern, matched against command lines
 // with full and against process names otherwise, that would select one of
-// orangebox's processes. It fires when the pattern, as RE2, matches the
-// daemon's name or command line, or its regular expression holds a literal
-// naming the daemon, or a literal naming the user-side processes: equal to
-// orangebox, or holding "orangebox notify", "orangebox hook" or
-// "orangebox-notify". A pattern that matches anything, such as . or .*,
-// does not count, nor does one naming something else, such as
-// orangebox-dev.
+// orangebox's processes.
+//
+// First the pattern is read letter by letter, see spellsRecorder; that
+// needs no regular expression and cannot be made to run out. Then, as RE2,
+// it fires when its regular expression holds a literal naming the daemon,
+// or a literal naming the user-side processes: equal to orangebox, or
+// holding "orangebox notify", "orangebox hook" or "orangebox-notify"; and
+// when it matches the daemon's name or command line. A pattern that
+// matches anything, such as . or .*, does not count by matching, nor does
+// one naming something else, such as orangebox-dev.
 //
 // Compiling is bounded by maxPatternBytes a layer and 256 bytes a
 // pattern. A pattern past either bound, or one that does not compile, is
-// judged by text alone: it fires when it holds orange or boxd, in any
-// case. Spending the budget on decoys therefore leaves every pattern that
-// names orangebox caught.
+// judged by text besides its letters: it fires when it holds orange or
+// boxd, in any case.
 func (cs *catState) patternHits(p string, full bool) bool {
 	if strings.HasPrefix(p, "orangebox") && strings.ContainsAny(p, "$`") {
 		return true
 	}
 	if p == "" {
 		return false
+	}
+	if spellsRecorder(p) {
+		return true
 	}
 	lower := strings.ToLower(p)
 	byText := strings.Contains(lower, "orange") || strings.Contains(lower, "boxd")
@@ -653,6 +658,15 @@ func (cs *catState) patternHits(p string, full bool) bool {
 	if err != nil || perr != nil {
 		return byText
 	}
+	for _, l := range literals(parsed) {
+		l = strings.ToLower(l)
+		if strings.Contains(l, "orangeboxd") || l == "orangebox" ||
+			containsAny(l, "orangebox notify", "orangebox hook", "orangebox-notify") {
+			return true
+		}
+	}
+	// An alternative that matches anything, as in x|.*, says nothing about
+	// what the rest of the pattern would select.
 	if re.MatchString("q") {
 		return false
 	}
@@ -665,11 +679,56 @@ func (cs *catState) patternHits(p string, full bool) bool {
 			return true
 		}
 	}
-	for _, l := range literals(parsed) {
-		l = strings.ToLower(l)
-		if strings.Contains(l, "orangeboxd") || l == "orangebox" ||
-			containsAny(l, "orangebox notify", "orangebox hook", "orangebox-notify") {
-			return true
+	return false
+}
+
+// recorderSpelling is the daemon's process name, and minSpelled how many
+// of its letters, in order, an alternative of a pattern must be made of to
+// count as spelling it.
+const (
+	recorderSpelling = "orangeboxd"
+	minSpelled       = 6
+)
+
+// spellsRecorder reports a process pattern with an alternative, between
+// its | signs, whose ASCII letters, in any case, are at least minSpelled
+// letters of orangeboxd in order and nothing else: ora[n]geb[o]xd, whose
+// brackets hide the name from a search for it, or o.ange.oxd. toolboxd and
+// orangebox-dev have letters that are not the name's, and boxd has too
+// few. The letters are read with and without those that follow a
+// backslash, which may be an operator, as in \borangeboxd, or the letter
+// itself. It reads the text once per reading and compiles nothing, so
+// neither a pattern RE2 refuses nor a spent budget gets past it.
+func spellsRecorder(p string) bool {
+	for _, escapes := range []bool{true, false} {
+		at, n, ok := 0, 0, true
+		for i := 0; i <= len(p); i++ {
+			if i == len(p) || p[i] == '|' {
+				if ok && n >= minSpelled {
+					return true
+				}
+				at, n, ok = 0, 0, true
+				continue
+			}
+			if p[i] == '\\' && !escapes && i+1 < len(p) {
+				i++
+				continue
+			}
+			// Setting bit 5 lowers an ASCII capital and turns no other byte
+			// into a letter.
+			c := p[i] | 0x20
+			if !ok || c < 'a' || c > 'z' {
+				continue
+			}
+			for at < len(recorderSpelling) && recorderSpelling[at] != c {
+				at++
+			}
+			if at == len(recorderSpelling) {
+				ok = false
+				continue
+			}
+			at++
+			n++
 		}
 	}
 	return false

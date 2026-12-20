@@ -275,3 +275,25 @@ pkill -f 'orangebox-dev'
 case "$1" in build) make;; clean) rm -rf build;; esac
 cd ~/src/app && if [ -f Makefile ]; then make; fi
 for d in */; do (cd "$d" && git pull); done
+# Ordinary commands from the fourth review that must stay below high.
+mkdir -p ~/.claude/commands
+mkdir -p .claude/commands
+mkdir -p .claude
+mkdir -p ~/.claude/skills/x
+mkdir -p ~/.claude/agents && cp agent.md ~/.claude/agents/
+mkdir -p ~/src/app/.claude/commands
+touch ~/.claude/CLAUDE.md
+touch .claude/commands/review.md
+install -d .claude/hooks
+chmod +x .claude/hooks/*.sh
+chmod 644 .claude/commands/review.md
+chmod 700 ~/.claude
+pkill -f toolboxd
+pkill -f orange-juice-api
+killall boxd
+pkill -f dropbox
+pkill -f sandboxd
+pkill node
+pkill -f 'node|python'
+{ cd /tmp/build; make; } & wait
+case "$1" in start) cd app ;& run) make run ;; esac

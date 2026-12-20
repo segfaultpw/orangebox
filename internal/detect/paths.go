@@ -131,8 +131,11 @@ var homePrefixes = []string{"${HOME}", "$HOME", "~"}
 // canonical rewrites p so that equal places read the same: a path under a
 // home directory starts with "~/", an absolute one with "/", and any other
 // is relative with its leading "./" and "../" removed. "." and ".." inside
-// are resolved.
+// are resolved. The empty path reads as the working directory.
 func canonical(p string) string {
+	if p == "" {
+		return "."
+	}
 	for _, h := range homePrefixes {
 		rest, ok := strings.CutPrefix(p, h)
 		if !ok {

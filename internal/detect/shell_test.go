@@ -296,3 +296,82 @@ func TestParseShellIsBounded(t *testing.T) {
 		}
 	}
 }
+
+// scopeOf is the list scope of the first pipeline of s that runs name
+// alone, or -2.
+func scopeOf(s Script, name string) int {
+	for i, p := range s.Pipelines {
+		if len(p) == 1 && p[0].Name == name {
+			return s.meta[i].scope
+		}
+	}
+	return -2
+}
+
+// TestScopesOfSubshellGroups: a group bash runs in a subshell, in the
+// background, as a coprocess or as a pipeline stage, is a list scope of
+// its own, so what it does to the working directory stays inside.
+func TestScopesOfSubshellGroups(t *testing.T) {
+	for _, src := range []string{
+		"{ cd /; true; } & ls", "coproc { cd /; true; }; ls", "coproc C { cd /; true; }; ls", "cd / && true & ls",
+		"true | { cd /; true; }; ls", "{ cd /; true; } | cat; ls", "(cd /; true); ls", "if x; then cd /; fi & ls",
+	} {
+		s := ParseShell(src)
+		if !s.Parsed || len(s.meta) != len(s.Pipelines) {
+			t.Fatalf("%q: not placed", src)
+		}
+		if cd, ls := scopeOf(s, "cd"), scopeOf(s, "ls"); cd <= 0 || ls != 0 {
+			t.Errorf("%q: cd in scope %d, ls in scope %d", src, cd, ls)
+		}
+	}
+	for _, src := range []string{"{ cd /; true; }; ls", "cd / && true; ls", "time cd /; ls", "! cd /; ls"} {
+		s := ParseShell(src)
+		if cd, ls := scopeOf(s, "cd"), scopeOf(s, "ls"); cd != 0 || ls != 0 {
+			t.Errorf("%q: cd in scope %d, ls in scope %d", src, cd, ls)
+		}
+	}
+	// A lone command in the background stays in its list and is marked.
+	s := ParseShell("cd / & ls")
+	if scopeOf(s, "cd") != 0 || !s.meta[0].async || s.meta[1].async {
+		t.Errorf("cd / &: %+v", s.meta)
+	}
+}
+
+// TestCaseItemScopes: a case item starts from the scope of its case,
+// unless bash can reach it from an earlier item: after ;& the next item
+// starts from that item, and after ;;& every later item does until another
+// one resumes.
+func TestCaseItemScopes(t *testing.T) {
+	seed := func(src, name string) string {
+		s := ParseShell(src)
+		if !s.Parsed {
+			t.Fatalf("%q: not parsed", src)
+		}
+		sc := scopeOf(s, name)
+		if sc <= 0 || sc >= len(s.parents) {
+			t.Fatalf("%q: %s in scope %d", src, name, sc)
+		}
+		for _, n := range []string{"a", "b", "c", "d"} {
+			if scopeOf(s, n) == s.parents[sc] {
+				return n
+			}
+		}
+		return "case"
+	}
+	for _, c := range []struct{ src, name, want string }{
+		{"case x in 1) a ;; 2) b ;; esac", "b", "case"},
+		{"case x in 1) a ;& 2) b ;; esac", "b", "a"},
+		{"case x in 1) a ;;& 2) b ;; esac", "b", "a"},
+		{"case x in 1) a ;& 2) b ;; 3) c ;; esac", "c", "case"},
+		{"case x in 1) a ;& 2) b ;& 3) c ;; esac", "c", "b"},
+		{"case x in 1) a ;;& 2) b ;; 3) c ;; esac", "c", "a"},
+		{"case x in 1) a ;;& 2) b ;;& 3) c ;; 4) d ;; esac", "d", "b"},
+		{"case x in 1) a ;;& 2) b ;& 3) c ;; 4) d ;; esac", "d", "a"},
+		{"case x in 1) a ;; 2) b ;& 3) c ;; 4) d ;; esac", "d", "case"},
+		{"case x in 1) a ;& 2) b ;; esac; case y in 3) c ;; 4) d ;; esac", "d", "case"},
+	} {
+		if got := seed(c.src, c.name); got != c.want {
+			t.Errorf("%q: %s starts from %s, want %s", c.src, c.name, got, c.want)
+		}
+	}
+}

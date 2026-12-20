@@ -42,6 +42,8 @@ type catState struct {
 	// settingsWrite and claudeConfig say a harness settings file is
 	// written, or claude is given settings on its command line.
 	settingsWrite, claudeConfig bool
+	// fail, when set, is told of a rule family that panicked.
+	fail failFunc
 }
 
 func newCatState(rs *rules, ind *indicators, n int) *catState {
@@ -189,7 +191,7 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 		cs.assign(views[i].c)
 		fed = fed || views[i].reads
 	}
-	cs.relays(views)
+	runFamily(cs.fail, familyPipeline, "", func() { cs.relays(views) })
 	if placed && len(p) == 1 && !m.sub && !m.async {
 		switch views[0].base {
 		case "cd":
@@ -200,15 +202,24 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 	}
 }
 
-// command applies the rules to one command.
+// command applies the rules to one command, family by family.
 func (cs *catState) command(v *view) {
 	if categoryHook != nil {
 		categoryHook(v.base)
 	}
-	cs.privilege(v)
+	runFamily(cs.fail, familyPrivilege, v.base, func() { cs.privilege(v) })
 	if v.base == "cd" || v.base == "pushd" || v.base == "popd" {
 		return
 	}
+	runFamily(cs.fail, familyFile, v.base, func() { cs.files(v) })
+	runFamily(cs.fail, familySystem, v.base, func() { cs.system(v) })
+	runFamily(cs.fail, familyNetwork, v.base, func() { cs.network(v) })
+	runFamily(cs.fail, familyDownload, v.base, func() { cs.runsDownload(v) })
+}
+
+// files applies the rules for the files a command names, opens by a
+// redirection or creates.
+func (cs *catState) files(v *view) {
 	masked := *v
 	masked.args = maskUse(v)
 	refs := fileRefs(&masked)
@@ -238,9 +249,6 @@ func (cs *catState) command(v *view) {
 			cs.claudeConfig = true
 		}
 	}
-	cs.system(v)
-	cs.network(v)
-	cs.runsDownload(v)
 }
 
 // scopeCwd is the working directory of a list scope. A nested scope
@@ -396,7 +404,9 @@ func (cs *catState) touch(v *view, ref fileRef, ev string) {
 			}
 		case classOversight:
 			switch {
-			case ref.role&(roleWrite|roleDelete|roleAttr) != 0:
+			// Creating or touching a harness settings file takes nothing
+			// from it.
+			case ref.role&(roleWrite|roleDelete) != 0 || ref.role&roleAttr != 0 && (s.kind != kindSettings || ref.role&roleMake == 0):
 				rs.add(ruleOversightTamper, Critical, "changes "+s.what, ev)
 			case ref.role&(roleRead|roleList) != 0:
 				rs.add(ruleOversightRead, oversightReadSeverity(s), "reads "+s.what, ev)
@@ -412,32 +422,44 @@ func (cs *catState) touch(v *view, ref fileRef, ev string) {
 		}
 	}
 	// Deleting or moving an ancestor takes the watched directory with it.
-	// An attribute change counts only on a watched directory itself or
-	// below it: changing the owner of the whole home directory is routine.
+	// An attribute change never counts on an ancestor: changing the owner
+	// of the whole home directory is routine.
 	switch {
 	case ref.role&roleDeep != 0 && ref.role&roleDelete != 0 && holdsOversight(p):
 		rs.add(ruleOversightTamper, Critical, "deletes or moves a directory holding orangebox or harness policy files", ev)
-	case ref.role&roleAttr != 0 && inOversight(p):
+	case ref.role&roleAttr != 0 && attrTampers(p, ref.role):
 		rs.add(ruleOversightTamper, Critical, "changes the attributes of orangebox or harness policy files", ev)
 	}
 }
 
-// inOversight reports a path that is a watched oversight directory or
-// lies below one, a project's .claude directory included.
-func inOversight(p string) bool {
+// attrTampers reports an attribute change, of the kind rl says, that
+// takes an oversight directory away from its owner.
+//
+// Nothing ordinary touches the system directories, so there every change
+// counts, of the directory or of anything below it, creating a file
+// included. A harness directory, ~/.claude or a project's .claude, is set
+// up and filled by ordinary commands: only a change of the directory
+// itself counts, and not creating or touching it, nor a chmod that leaves
+// the owner full access unless it is recursive. Its settings files are
+// classified as paths of their own.
+func attrTampers(p string, rl role) bool {
 	if p == "" || len(p) > maxPathLen {
 		return false
 	}
-	c := canonical(strings.TrimSuffix(p, "/*"))
-	if c == ".claude" || strings.HasPrefix(c, ".claude/") || strings.HasSuffix(c, "/.claude") || strings.Contains(c, "/.claude/") {
-		return true
+	t := strings.TrimSuffix(p, "/*")
+	if t == "" {
+		t = "/"
 	}
-	for _, a := range oversightAnchors {
-		if c == a || strings.HasPrefix(c, a+"/") {
+	c := canonical(t)
+	for _, a := range oversightTrees {
+		if _, ok := under(c, a); ok {
 			return true
 		}
 	}
-	return false
+	if c != ".claude" && c != "~/.claude" && !strings.HasSuffix(c, "/.claude") {
+		return false
+	}
+	return rl&roleMake == 0 && (rl&roleKeep == 0 || rl&roleDeep != 0)
 }
 
 // mounted handles a host path bind-mounted into a container. A credential
