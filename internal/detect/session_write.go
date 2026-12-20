@@ -292,7 +292,7 @@ func (w *walk) setText(t *tracked, p, text string, always, stamp bool) {
 		return
 	}
 	t.lang = scriptLanguage(p, text)
-	t.text, t.hasText, t.found, t.includes, t.done, t.readings, t.whole, t.hasWhole = "", false, nil, nil, false, nil, nil, false
+	t.text, t.hasText, t.found, t.includes, t.done, t.readings = "", false, nil, nil, false, nil
 	t.gaps &^= gapUnread | gapCut
 	t.always = always
 	kind := capWrite
@@ -304,11 +304,9 @@ func (w *walk) setText(t *tracked, p, text string, always, stamp bool) {
 		w.caps.dirty = append(w.caps.dirty, t)
 	} else {
 		a, gaps := w.analyse(t.lang, text, kind, true)
-		t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|gaps
+		t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|gaps|a.gaps
 		if gaps&gapUnread == 0 {
-			var g gap
-			t.whole, g = w.whole(t.lang, text, a.found, kind)
-			t.hasWhole = g&gapUnread == 0
+			t.readings = w.consumerReadings(t.lang, text[:min(len(text), maxContentBytes)])
 		}
 	}
 	if stamp {
@@ -331,10 +329,18 @@ func (w *walk) addChunk(old *tracked, p, chunk string, always bool) {
 	t := old.copyTo(old.key)
 	lang := scriptLanguage(p, chunk)
 	a, gaps := w.analyse(lang, chunk, kind, true)
-	t.found, t.done, t.gaps = addStored(t.found, a.found), true, t.gaps|gaps|gapChanged
-	if t.hasWhole && gaps&gapUnread == 0 {
-		more, g := w.whole(lang, chunk, a.found, kind)
-		t.whole, t.hasWhole = addStored(t.whole, more), g&gapUnread == 0
+	t.found, t.done, t.gaps = addStored(t.found, a.found), true, t.gaps|gaps|a.gaps|gapChanged
+	// The part is read as each consumer's too, and added to what the
+	// file was read as when its text was dropped.
+	if gaps&gapUnread == 0 && len(t.readings) > 0 {
+		more := w.consumerReadings("", chunk[:min(len(chunk), maxContentBytes)])
+		for i, r := range t.readings {
+			for _, m := range more {
+				if m.lang == r.lang {
+					t.readings[i].found = addStored(append([]stored(nil), r.found...), m.found)
+				}
+			}
+		}
 	}
 	t.wrote(w.seq)
 	w.record(t)
@@ -342,26 +348,28 @@ func (w *walk) addChunk(old *tracked, p, chunk string, always bool) {
 
 // settle drops the text of t, a file of ss, keeping the findings of its
 // readings, made now where they were not made yet: as what its path and
-// first line say, and as shell text, for the programs that may use it.
+// first line say, and as the file of each consumer that may use it.
 // It marks t with g.
 func (w *walk) settle(ss *session, t *tracked, g gap) {
 	before := t.size()
 	if t.hasText {
 		if !t.done {
 			a, gaps := w.analyse(t.lang, t.text, capWrite, false)
-			t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|gaps
+			t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|gaps|a.gaps
 		}
-		if t.gaps&gapUnread == 0 {
-			var gaps gap
-			t.whole, gaps = w.whole(t.lang, t.text, t.found, capWrite)
-			t.hasWhole = gaps&gapUnread == 0
+		if t.gaps&gapUnread == 0 && w.caps.written < maxEventContents {
+			w.caps.written++
+			t.readings = w.consumerReadings(t.lang, t.text)
+		} else {
+			t.readings = nil
 		}
 		if t.textEl != nil {
 			ss.texts.Remove(t.textEl)
 			ss.text -= len(t.text)
 			t.textEl = nil
 		}
-		t.text, t.hasText, t.readings = "", false, nil
+		t.text, t.hasText = "", false
+		w.caps.closures = nil
 	}
 	t.gaps |= g
 	w.s.resize(ss, t.size()-before)
@@ -395,6 +403,7 @@ func (w *walk) forget(dir, p string) {
 		return
 	}
 	w.s.drop(ss, k)
+	w.caps.closures = nil
 }
 
 // content is what a pipeline stage reads or prints, as far as the command
@@ -501,7 +510,7 @@ func (w *walk) join(k, p string, parts []*tracked) {
 		got, gaps := w.read(part, "", 0)
 		found, t.gaps = addStored(found, got), t.gaps|gaps
 	}
-	t.text, t.hasText, t.readings, t.whole, t.hasWhole = "", false, nil, nil, false
+	t.text, t.hasText, t.readings = "", false, nil
 	t.found, t.done, t.gaps = found, true, t.gaps|gapChanged
 	w.record(t)
 }

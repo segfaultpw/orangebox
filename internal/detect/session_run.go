@@ -160,13 +160,26 @@ func (w *walk) runs(cs *catState, v *view) {
 			break
 		}
 	}
-	// GIT_SSH_COMMAND='ssh -F file' has git run ssh so.
+	// GIT_SSH_COMMAND='ssh -F file' has git run ssh so: set for one
+	// command, or exported for the git commands that follow and talk to
+	// another machine.
 	for _, a := range v.c.Assigns {
-		if val, ok := strings.CutPrefix(a, "GIT_SSH_COMMAND="); ok {
-			if f := strings.Fields(val); len(f) > 1 {
-				w.ran(cs, v, sshConfigFile(f[1:]), "ssh runs the commands configured in", langSSH, false)
-			}
+		val, ok := strings.CutPrefix(a, "GIT_SSH_COMMAND=")
+		if !ok {
+			continue
 		}
+		file := ""
+		if f := strings.Fields(val); len(f) > 1 {
+			file = sshConfigFile(f[1:])
+		}
+		if v.name == "" || declarations[v.base] {
+			w.gitSSH = file
+		} else {
+			w.ran(cs, v, file, "ssh runs the commands configured in", langSSH, false)
+		}
+	}
+	if sub, _ := gitSub(v.args); v.base == "git" && w.gitSSH != "" && gitNetwork[sub] {
+		w.ran(cs, v, w.gitSSH, "ssh runs the commands configured in", langSSH, false)
 	}
 	if strings.IndexByte(v.name, '/') >= 0 {
 		w.ran(cs, v, v.name, "runs", "", false)
@@ -380,6 +393,9 @@ var gitHooks = []string{
 
 var gitHookNames = set(gitHooks...)
 
+// gitNetwork are the git commands that talk to another machine.
+var gitNetwork = set("fetch", "pull", "push", "clone", "ls-remote", "remote", "submodule")
+
 // gitRunsHooks are the git commands that run hooks.
 var gitRunsHooks = set("commit", "merge", "push", "pull", "checkout", "switch", "rebase", "am", "cherry-pick", "revert", "gc")
 
@@ -399,7 +415,11 @@ func (w *walk) hooks(cs *catState, v *view, ss *session) {
 		}
 		dir, how = ".git/hooks", "git "+sub+" runs the hook"
 		for i := 0; i+1 < len(v.args) && v.args[i] != sub; i++ {
-			if key, val, ok := strings.Cut(v.args[i+1], "="); v.args[i] == "-c" && ok && strings.EqualFold(key, "core.hooksPath") {
+			switch key, val, ok := strings.Cut(v.args[i+1], "="); {
+			case v.args[i] == "-C":
+				// The repository git is told to work in.
+				dir = joinDir(v.args[i+1], ".git/hooks")
+			case v.args[i] == "-c" && ok && strings.EqualFold(key, "core.hooksPath"):
 				dir = val
 			}
 		}
@@ -643,7 +663,7 @@ func (w *walk) raise(t *tracked, v *view, p, how, lang string, unit bool) {
 		for _, s := range t.seqs {
 			earlier = earlier || s != w.seq
 		}
-		if !earlier {
+		if !earlier && !t.loud {
 			return
 		}
 	}
@@ -753,102 +773,180 @@ type contentKey struct {
 type analysed struct {
 	found    []stored
 	includes []string
+	// gaps is what the analysis itself left unread, see shellEach.
+	gaps gap
+}
+
+// closureKey names the reading of a file with what it includes.
+type closureKey struct {
+	t    *tracked
+	lang string
+}
+
+type closure struct {
+	found []stored
+	gaps  gap
 }
 
 // read is the findings of t read as lang, empty for what its path and
-// first line say, and what of it could not be read that way now.
-//
-// The reading a file's path and first line call for is made when the
-// file is written, and is never less than what running it as a program
-// raises. A reading by another consumer is made when the file is first
-// used so, from its text; a file whose text is not kept is then read by
-// the reading of its whole text as shell text made when the text was
-// dropped, and marked. The files a consumer's file includes are read
-// with it, as the same consumer's, to maxIncludeDepth.
+// first line say, and what of it could not be read that way now, with
+// the files it includes read as the same consumer's.
 func (w *walk) read(t *tracked, lang string, depth int) ([]stored, gap) {
 	if lang == "" {
 		lang = t.lang
 	}
-	own := lang == t.lang
-	if t.alias != "" || t.dir || t.busy {
-		return nil, 0
-	}
-	var found []stored
-	var includes []string
-	var gaps gap
-	switch {
-	case own && (t.done || !t.hasText):
-		found, includes = t.found, t.includes
-	case !t.hasText && consumed(lang):
-		// Its text is gone: the reading of the whole as shell text stands
-		// for every consumer's.
-		found, gaps = t.found, gapLong
-		if t.hasWhole {
-			found = t.whole
-		}
-		if t.gaps&gapEvicted != 0 {
-			gaps = 0
-		}
-	case !t.hasText:
-		found = t.found
-	default:
-		cached := false
-		for _, r := range t.readings {
-			if !own && r.lang == lang {
-				found, includes, cached = r.found, r.includes, true
-			}
-		}
-		if cached {
-			break
-		}
-		kind := capUse
-		switch {
-		case own && t.always:
-			kind = capAlways
-		case own && len(t.seqs) > 0 && t.seqs[len(t.seqs)-1] == w.seq:
-			kind = capWrite
-		}
-		t.busy = true
-		a, g := w.analyse(lang, t.text, kind, true)
-		t.busy = false
-		if g&gapUnread != 0 {
-			// Nothing less than what the file was found to hold when it
-			// was written; another event may have the room to read it.
-			if t.done {
-				return t.found, g
-			}
-			return nil, g
-		}
-		before := t.size()
-		if own {
-			t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|g
-		} else if len(t.readings) < maxNames {
-			t.readings = append(t.readings, reading{lang, a.found, a.includes})
-		}
-		found, includes, gaps = a.found, a.includes, g
-		if t.el != nil && w.ss != nil && w.ss.files[t.key] == t {
-			w.s.resize(w.ss, t.size()-before)
-			w.fit()
-		}
-	}
-	if len(includes) == 0 || depth >= maxIncludeDepth {
+	found, includes, gaps := w.readOwn(t, lang)
+	if len(includes) == 0 || depth > 0 {
 		return found, gaps
 	}
-	// An included file may have changed since: it is read each time.
-	t.busy = true
-	for _, inc := range includes {
-		dir := parentKey(t.key)
+	k := closureKey{t, lang}
+	if c, ok := w.caps.closures[k]; ok {
+		return c.found, c.gaps
+	}
+	// The files it includes, and those they include, each once.
+	found = append([]stored(nil), found...)
+	seen := map[*tracked]bool{t: true}
+	type item struct {
+		t        *tracked
+		includes []string
+		depth    int
+	}
+	queue := []item{{t, includes, 0}}
+	for len(queue) > 0 {
+		it := queue[0]
+		queue = queue[1:]
+		dir := parentKey(it.t.key)
 		if lang == langSSH {
 			dir = "~/.ssh"
 		}
-		if it := w.lookup(fileKey(dir, inc)); it != nil && it != t {
-			more, g := w.read(it, lang, depth+1)
-			found, gaps = addStored(append([]stored(nil), found...), more), gaps|g|it.gaps
+		for _, inc := range it.includes {
+			for _, in := range w.included(dir, inc) {
+				switch {
+				case seen[in]:
+				case len(seen) >= maxClosure:
+					gaps |= gapCut
+				default:
+					seen[in] = true
+					more, incs, g := w.readOwn(in, lang)
+					found, gaps = addStored(found, more), gaps|g|in.gaps
+					if it.depth+1 < maxIncludeDepth {
+						queue = append(queue, item{in, incs, it.depth + 1})
+					}
+				}
+			}
 		}
 	}
-	t.busy = false
+	if w.caps.closures == nil {
+		w.caps.closures = map[closureKey]closure{}
+	}
+	w.caps.closures[k] = closure{found, gaps}
 	return found, gaps
 }
+
+// included is the tracked files an include of the path or pattern inc,
+// read in dir, names.
+func (w *walk) included(dir, inc string) []*tracked {
+	ss := w.session()
+	if ss == nil {
+		return nil
+	}
+	if !strings.ContainsAny(inc, "*?[") {
+		if t := w.lookup(fileKey(dir, inc)); t != nil {
+			return []*tracked{t}
+		}
+		return nil
+	}
+	// A pattern in the last name: the tracked files of that directory
+	// whose name it matches.
+	slash := strings.LastIndexByte(inc, '/')
+	in := fileKey(dir, inc[:max(slash, 0)])
+	if slash < 0 {
+		in = dir
+	}
+	if strings.ContainsAny(inc[:max(slash, 0)], "*?[") || in == "" || w.caps.scans >= maxScans {
+		return nil
+	}
+	w.caps.scans++
+	var out []*tracked
+	for base, list := range ss.names {
+		if ok, err := path.Match(inc[slash+1:], base); err != nil || !ok {
+			continue
+		}
+		for _, t := range list {
+			if parentKey(t.key) == in && len(out) < maxGlobMatches && t.alias == "" && !t.dir && !t.made {
+				out = append(out, t)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
+	return out
+}
+
+// readOwn is the findings of t itself read as lang, the files that
+// reading includes, and what could not be read now.
+//
+// The reading a file's path and first line call for is made when the
+// file is written, and is never more than what running it as a program
+// raises. A reading by another consumer is made when the file is first
+// used so, from its text; for a file whose text is not kept it was made
+// when the text was dropped, and the file is marked.
+func (w *walk) readOwn(t *tracked, lang string) ([]stored, []string, gap) {
+	own := lang == t.lang
+	if t.alias != "" || t.dir || t.made || t.busy {
+		return nil, nil, 0
+	}
+	if own && (t.done || !t.hasText) {
+		return t.found, t.includes, 0
+	}
+	for _, r := range t.readings {
+		if r.lang == lang {
+			if t.hasText {
+				return r.found, r.includes, 0
+			}
+			// What the file was found to hold as its own kind counts too.
+			return addStored(append([]stored(nil), t.found...), r.found), r.includes, gapLong
+		}
+	}
+	if !t.hasText {
+		if consumed(lang) {
+			return t.found, nil, gapLong
+		}
+		return t.found, nil, 0
+	}
+	kind := capUse
+	switch {
+	case own && t.always:
+		kind = capAlways
+	case own && len(t.seqs) > 0 && t.seqs[len(t.seqs)-1] == w.seq:
+		kind = capWrite
+	}
+	t.busy = true
+	a, g := w.analyse(lang, t.text, kind, true)
+	t.busy = false
+	if g&gapUnread != 0 {
+		// Nothing less than what the file was found to hold when it was
+		// written; another event may have the room to read it.
+		if t.done {
+			return t.found, t.includes, g
+		}
+		return nil, nil, g
+	}
+	before := t.size()
+	if own {
+		t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|g|a.gaps
+	} else if len(t.readings) < maxReadings {
+		t.readings = append(t.readings, reading{lang, a.found, a.includes})
+	}
+	if t.el != nil && w.ss != nil && w.ss.files[t.key] == t {
+		w.s.resize(w.ss, t.size()-before)
+		w.fit()
+	}
+	return a.found, a.includes, g | a.gaps
+}
+
+// maxReadings bounds the readings kept for one file besides its own:
+// those of the five consumers and of a few languages.
+const maxReadings = 8
 
 // analyse returns the findings of text read as lang, and what of it was
 // not read: text past maxContentBytes is read at its two ends, and past
@@ -887,11 +985,15 @@ func (w *walk) analyse(lang, text string, kind capKind, deep bool) (analysed, ga
 		c.used, c.usedBytes = c.used+1, c.usedBytes+len(text)
 	}
 	a := w.analysis(lang, text, deep)
-	if c.contents == nil {
-		c.contents = map[contentKey]analysed{}
-	}
-	c.contents[k] = a
+	w.remember(k, a)
 	return a, gaps
+}
+
+func (w *walk) remember(k contentKey, a analysed) {
+	if w.caps.contents == nil {
+		w.caps.contents = map[contentKey]analysed{}
+	}
+	w.caps.contents[k] = a
 }
 
 // shellFound is the findings of text analysed as a shell script, with,
@@ -905,6 +1007,58 @@ func (w *walk) shellFound(text string, deep bool) []stored {
 		found = addStored(found, w.calls(text))
 	}
 	return found
+}
+
+// shellEach is the findings of commands that each stand alone, less
+// those of the rules in drop. A command that is complete in itself reads
+// the same among others, and those are analysed together. Any other, one
+// with a quote that is not closed, say, is analysed on its own, so that
+// it cannot take in the commands after it; past the event's allowance of
+// those it gets the text rules only, and cut reports it.
+func (w *walk) shellEach(cmds []string, deep bool, drop map[string]bool) (found []stored, cut bool) {
+	var together, rest strings.Builder
+	for _, cmd := range cmds {
+		switch {
+		case selfContained(cmd):
+			together.WriteString(cmd)
+			together.WriteByte('\n')
+		case w.caps.lines < maxEventLines:
+			w.caps.lines++
+			found = addStored(found, without(w.shellFound(cmd, deep), drop))
+		default:
+			rest.WriteString(cmd)
+			rest.WriteByte('\n')
+		}
+	}
+	found = addStored(found, without(w.shellFound(together.String(), deep), drop))
+	if rest.Len() > 0 {
+		found = addStored(found, without(keepFindings(programText(rest.String(), langOther, w.s.ind, w.raw)), drop))
+	}
+	return found, rest.Len() > 0
+}
+
+// wholeReading is the findings of a file read as shell text without
+// knowledge of its format: as a whole, and line by line, a line ending in
+// a backslash with the next, so that a line that cannot be read does not
+// hide the others. The rules of wholeDropped are left out.
+func (w *walk) wholeReading(text string) analysed {
+	k := contentKey{"shell text", text}
+	if got, ok := w.caps.contents[k]; ok {
+		return got
+	}
+	var each []string
+	lines(text, '\\', func(l string) {
+		if strings.TrimSpace(l) != "" && len(each) < maxCommands {
+			each = append(each, l)
+		}
+	})
+	found, cut := w.shellEach(each, false, wholeDropped)
+	a := analysed{found: addStored(without(w.shellFound(text, false), wholeDropped), found)}
+	if cut {
+		a.gaps = gapUnread
+	}
+	w.remember(k, a)
+	return a
 }
 
 // analysis runs the analysis of one text as lang. A panic in it is the
@@ -924,23 +1078,34 @@ func (w *walk) analysis(lang, text string, deep bool) (a analysed) {
 		a.found = w.shellFound(text, deep)
 	case consumed(lang):
 		c := commandsOf(lang, text)
+		whole := w.wholeReading(text)
+		hard, cut1 := w.shellEach(c.cmds, deep, nil)
+		soft, cut2 := w.shellEach(c.soft, false, softDropped)
 		a.includes = c.includes
-		a.found = addStored(w.shellFound(strings.Join(c.cmds, "\n"), deep), wholeOf(w.shellFound(text, false)))
+		a.found = addStored(addStored(hard, soft), whole.found)
+		a.gaps = whole.gaps
+		if c.capped || cut1 || cut2 {
+			a.gaps |= gapUnread
+		}
 	default:
 		a.found = addStored(keepFindings(programText(text, lang, w.s.ind, w.raw)), w.shellFound(strings.Join(shellOuts(text, lang), "\n"), deep))
 	}
 	return a
 }
 
-// whole is the reading of the text of t as shell text, for when the
-// text is dropped: the one already made, if the file is read as shell or
-// as a consumer's file, and otherwise one made now.
-func (w *walk) whole(lang, text string, found []stored, kind capKind) ([]stored, gap) {
-	if lang == LangShell || consumed(lang) {
-		return wholeOf(found), 0
+// consumerReadings is the readings of text as the file of each of the
+// five consumers but own, for a file whose text is about to be dropped:
+// what any of them would run from it is then still known.
+func (w *walk) consumerReadings(own, text string) []reading {
+	var out []reading
+	for _, lang := range []string{langCron, langSSH, langUnit, langMake, langDocker} {
+		if lang == own {
+			continue
+		}
+		a := w.analysis(lang, text, false)
+		out = append(out, reading{lang, a.found, a.includes})
 	}
-	a, gaps := w.analyse(LangShell, text, kind, false)
-	return wholeOf(a.found), gaps &^ gapCut
+	return out
 }
 
 // calls reads shell text of a file for the tracked files it runs, and

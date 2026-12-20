@@ -33,25 +33,32 @@ func (w *walk) mkdir(dir, p string) {
 }
 
 // downloadDir records the directory p, read in dir, as filled by a
-// download, when a command of the session made it. A directory that was there,
-// the working directory and the system's own are not downloads because
-// something was unpacked into them. Running a file under it is told once,
-// at low, as for a clone, and at critical when sev says the source was a
-// raw IP address, a paste site or a listed host. seqs are the entries of
-// the download, when it is not this one.
+// download, when a command of the session made it. A directory that was
+// there, the working directory and the system's own are not downloads
+// because something was unpacked into them: running a file under such a
+// one is told once, at low, as for a clone. From a raw IP address, a
+// paste site or a listed host, which sev says by being critical, any
+// directory the download went into is one, and running a file under it
+// is critical. seqs are the entries of the download, when it is not this
+// one.
 func (w *walk) downloadDir(dir, p string, sev Severity, seqs []uint64) {
 	k := fileKey(dir, p)
-	if k == "" || w.inspect || systemPrefixes[k] || k == dir {
+	if k == "" || w.inspect {
 		return
 	}
-	ss := w.session()
-	if ss == nil {
-		return
-	}
-	if old := ss.files[k]; old == nil || !old.made {
-		return
+	if sev < Critical {
+		ss := w.session()
+		if ss == nil || systemPrefixes[k] || k == dir {
+			return
+		}
+		if old := ss.files[k]; old == nil || !old.made {
+			return
+		}
 	}
 	w.cloned(k, sev, seqs)
+	if t := w.ss.files[k]; t != nil && sev == Critical {
+		t.loud = true
+	}
 }
 
 // cloned records the key k as a directory a download made.
@@ -218,8 +225,10 @@ func (w *walk) extract(cs *catState, v *view) {
 		w.downloadDir(cs.cwd, into, from.dlSev, from.seqs)
 		return
 	}
-	// Without a directory named, the archive's own top directory is
-	// taken to be named as the archive is, as it mostly is.
+	// Without a directory named the archive is unpacked where the command
+	// runs, and its own top directory is taken to be named as the archive
+	// is, as it mostly is.
+	w.downloadDir(cs.cwd, ".", from.dlSev, from.seqs)
 	for _, suf := range archiveSuffixes {
 		if stem, ok := strings.CutSuffix(archive, suf); ok {
 			if k := fileKey(cs.cwd, stem); k != "" && !w.inspect && !systemPrefixes[k] {

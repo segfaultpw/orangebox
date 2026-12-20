@@ -1271,6 +1271,7 @@ func pairs(fs []Finding) map[string]bool {
 // TestCategorySeveritySnapshot checks the exact set of rule/severity pairs
 // that structural, category and tool rules give for every probe.
 func TestCategorySeveritySnapshot(t *testing.T) {
+	t.Parallel()
 	for _, r := range categoryRows() {
 		got := pairs(rowFindings(t, r))
 		want := map[string]bool{}
@@ -1295,6 +1296,7 @@ var harmlessPrefixes = []string{"cd src; ", "true; ", ": ; ", "case $1 in a) cd 
 // per candidate directory, or spends a budget once per candidate, loses
 // one.
 func TestHarmlessPrefixKeepsFindings(t *testing.T) {
+	t.Parallel()
 	n := 0
 	for _, r := range categoryRows() {
 		if r.ev != nil || len(r.want) == 0 {
@@ -1321,6 +1323,7 @@ func TestHarmlessPrefixKeepsFindings(t *testing.T) {
 // applies and realistic negatives, that each positive raises its rule and
 // each negative does not, and that severities stay within the table.
 func TestCategoryRules(t *testing.T) {
+	t.Parallel()
 	type count struct{ plain, wrapped, tool, neg int }
 	counts := map[string]*count{}
 	for rule := range categorySeverity {
@@ -1502,6 +1505,7 @@ func TestUserIndicators(t *testing.T) {
 }
 
 func TestSensitivePath(t *testing.T) {
+	t.Parallel()
 	for p, want := range map[string]string{
 		"~/.ssh/id_rsa":                     classCredential,
 		"/home/dev/.ssh/id_ed25519":         classCredential,
@@ -1647,6 +1651,11 @@ func TestCategoryIsLinear(t *testing.T) {
 	for _, in := range all {
 		size := in.size
 		for name, l := range in.inputs {
+			// Of the 1 MiB inputs the default run takes a sample, the same
+			// every time; the exhaustive flag of the grammar test takes all.
+			if !sampled(name, size >= 1<<20) {
+				continue
+			}
 			t.Run(fmt.Sprintf("%s %d", name, size), func(t *testing.T) {
 				s := ParseShell(l.Text)
 				start := time.Now()
@@ -1785,6 +1794,7 @@ func loopSeeds() []string {
 // category rules handle specially, and runs the non-recovering rules on
 // every layer.
 func TestCategoryNeverPanics(t *testing.T) {
+	t.Parallel()
 	families := []string{
 		"dig $f", "nslookup $f.example.com", "host $(id).$f", "python3 $f", "python3 -c x $f", "ruby $f", "ruby -e x $f",
 		"php $f", "php -r x", "bash $f", "sh -c $f", "perl -e x $f", "node $f", "source $f", ". $f", "find $f -delete",
@@ -1983,6 +1993,7 @@ func TestOrdinaryProcessCommandsAreSilent(t *testing.T) {
 // TestSpellsRecorder covers the letter reading of process patterns on its
 // own, with no regular expression behind it.
 func TestSpellsRecorder(t *testing.T) {
+	t.Parallel()
 	for _, p := range []string{
 		"orangeboxd", "ORANGEBOXD", "ora[n]geb[o]xd", "o.ange.oxd", "o[r]an[g]e[b]oxd", "or.ngeb.xd", "orange",
 		"o[r]ange[b]oxd**", "o[r]ange[b]oxd{1,}{1,}", "ora[n]geb[o]xd|" + strings.Repeat("z", 260), "[o]rangeboxd|^q$",
@@ -2053,6 +2064,7 @@ func classifyAnywhereRef(rel string, skip int) (sensitive, bool) {
 // finds what the segment by segment reading finds, on paths built from
 // every mix of the parts that matter to either.
 func TestPathShortcutsAgree(t *testing.T) {
+	t.Parallel()
 	parts := []string{"", "/", ".", "..", "a", ".ssh", "id_rsa", ".env", ".claude", "settings.json", ".git", "hooks", "x.", "..a", ".aws", "credentials"}
 	var walk func(p string, depth int)
 	n := 0

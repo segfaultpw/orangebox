@@ -41,60 +41,88 @@ func consumed(lang string) bool {
 // named by one; none of that says what the file's program would run.
 var wholeDropped = set(ruleCredentialAccess, ruleOversightRead, ruleSudoUse, ruleDynamicCommandName, ruleUnparseable)
 
-// wholeOf is the findings of a text read whole as shell text, given
-// those of its analysis as a shell script.
-func wholeOf(shell []stored) []stored {
+// without is found less the findings of the rules in drop.
+func without(found []stored, drop map[string]bool) []stored {
 	var out []stored
-	for _, f := range shell {
-		if !wholeDropped[f.rule] {
+	for _, f := range found {
+		if !drop[f.rule] {
 			out = append(out, f)
 		}
 	}
 	return out
 }
 
+// softDropped are the rules left out of the reading of a Makefile's
+// variable values and define blocks: they are no commands until a recipe
+// uses them, and a value is often a pattern or a sentence.
+var softDropped = set(ruleDynamicCommandName, ruleUnparseable)
+
 // commands is what a precise reading takes out of a file: the commands
-// its program runs, and the other files it has the program read.
+// its program runs, each to be read on its own; the texts that are no
+// command until something runs them, a Makefile's variable values and
+// define blocks; and the other files it has the program read.
 type commands struct {
-	cmds     []string
-	includes []string
+	cmds, soft []string
+	includes   []string
+	// bytes is the size of what was taken and limit its bound; capped
+	// says something was left out.
+	bytes, limit int
+	capped       bool
 }
 
-// maxIncludes bounds the files one file is read as including, and
-// maxIncludeDepth how far inclusion is followed.
 const (
+	// maxCommands bounds the commands taken out of one file, and their
+	// size together is bounded by the size of the file: nested shell
+	// functions would otherwise give the rest of a line once for each.
+	maxCommands = 4096
+	// maxIncludes bounds the files one file is read as including,
+	// maxIncludeDepth how far inclusion is followed, and maxClosure the
+	// files read for one file with all it includes.
 	maxIncludes     = 8
 	maxIncludeDepth = 4
+	maxClosure      = 256
+	// maxGlobMatches bounds the tracked files one include pattern names.
+	maxGlobMatches = 64
 )
 
-func (c *commands) add(cmd string) {
-	if cmd = strings.TrimSpace(cmd); cmd != "" {
-		c.cmds = append(c.cmds, cmd)
+func (c *commands) put(list *[]string, cmd string) {
+	cmd = strings.TrimSpace(cmd)
+	switch {
+	case cmd == "":
+	case len(c.cmds)+len(c.soft) >= maxCommands || c.bytes+len(cmd) > c.limit:
+		c.capped = true
+	default:
+		c.bytes += len(cmd)
+		*list = append(*list, cmd)
 	}
 }
 
+func (c *commands) add(cmd string)     { c.put(&c.cmds, cmd) }
+func (c *commands) addSoft(cmd string) { c.put(&c.soft, cmd) }
+
 func (c *commands) include(p string) {
 	p = strings.Trim(strings.TrimSpace(p), `"'`)
-	if p != "" && len(p) <= maxPathLen && len(c.includes) < maxIncludes && !strings.ContainsAny(p, "*?[$") {
+	if p != "" && len(p) <= maxPathLen && len(c.includes) < maxIncludes && strings.IndexByte(p, '$') < 0 {
 		c.includes = append(c.includes, strings.Clone(p))
 	}
 }
 
 // commandsOf is the precise reading of text as the file of lang.
 func commandsOf(lang, text string) commands {
+	c := commands{limit: 2*len(text) + 1024}
 	switch lang {
 	case langCron:
-		return cronCommands(text)
+		cronCommands(&c, text)
 	case langSSH:
-		return sshCommands(text)
+		sshCommands(&c, text)
 	case langUnit:
-		return unitCommands(text)
+		unitCommands(&c, text)
 	case langMake:
-		return makeCommands(text)
+		makeCommands(&c, text)
 	case langDocker:
-		return dockerCommands(text)
+		dockerCommands(&c, text)
 	}
-	return commands{}
+	return c
 }
 
 // lines calls fn with each line of text, without its line ending. With
@@ -132,21 +160,45 @@ func cutFields(s string, n int) string {
 	return strings.TrimLeft(s, " \t")
 }
 
+// reservedWords start or continue a compound command: a line that begins
+// with one is not a command complete in itself.
+var reservedWords = set("if", "then", "else", "elif", "fi", "do", "done", "case", "esac", "while", "until", "for", "select", "function", "in", "time", "coproc", "{", "}", "!", "[[", "]]")
+
+// selfContained reports a command that is complete in itself, so that it
+// reads the same with other such commands on the lines around it: no
+// quote, substitution, here-document or compound command left open.
+func selfContained(cmd string) bool {
+	if strings.HasSuffix(cmd, "\\") || strings.Contains(cmd, "<<") {
+		return false
+	}
+	first, _, _ := strings.Cut(strings.TrimLeft(cmd, " \t"), " ")
+	if !strings.ContainsAny(cmd, "'\"`$(){}\\|&;\n#") && !reservedWords[first] {
+		return true
+	}
+	if len(cmd) > maxFileText {
+		return false
+	}
+	_, ok := parseRecovered(cmd)
+	return ok
+}
+
 // cronCommands is the commands of a crontab: each line without its five
 // schedule fields, or without its @reboot kind of word. What follows an
 // unescaped percent sign is the command's standard input, a line for
 // each further one; a shell given it runs it, so it is read as commands
 // too. A system crontab names a user before the command, so the line is
 // also read without that word. Comments and variable assignments are no
-// commands.
-func cronCommands(text string) commands {
-	var out commands
+// commands, but the file a SHELL or BASH_ENV variable names is run.
+func cronCommands(out *commands, text string) {
 	lines(text, 0, func(l string) {
 		l = strings.TrimSpace(l)
 		if l == "" || l[0] == '#' {
 			return
 		}
 		if eq := strings.IndexByte(l, '='); eq > 0 && l[0] != '@' && isAssignment(strings.TrimSpace(l[:eq])+"=") {
+			if name := strings.TrimSpace(l[:eq]); name == "SHELL" || name == "BASH_ENV" || name == "ENV" {
+				out.add(strings.Trim(strings.TrimSpace(l[eq+1:]), `"'`))
+			}
 			return
 		}
 		n := 5
@@ -168,7 +220,8 @@ func cronCommands(text string) commands {
 					sb.Reset()
 					first = false
 				} else {
-					sb.WriteByte('\n')
+					out.add(sb.String())
+					sb.Reset()
 				}
 			default:
 				sb.WriteByte(cmd[i])
@@ -179,15 +232,13 @@ func cronCommands(text string) commands {
 			out.add(cutFields(sb.String(), 1))
 		}
 	})
-	return out
 }
 
 // sshCommands is the commands an ssh configuration has ssh run on this
 // machine: the values of ProxyCommand, LocalCommand and KnownHostsCommand,
 // as written, since ssh hands them to the shell so, and the command of
 // Match exec. Include names other files.
-func sshCommands(text string) commands {
-	var out commands
+func sshCommands(out *commands, text string) {
 	lines(text, 0, func(l string) {
 		l = strings.TrimSpace(l)
 		n := 0
@@ -225,15 +276,13 @@ func sshCommands(text string) commands {
 			}
 		}
 	})
-	return out
 }
 
 // unitCommands is the commands of a systemd unit: the values of its Exec
 // lines, without the prefixes that change how the command is run; after
 // the @ prefix the second word is the name the program is given, not an
 // argument. EnvironmentFile names another file.
-func unitCommands(text string) commands {
-	var out commands
+func unitCommands(out *commands, text string) {
 	lines(text, '\\', func(l string) {
 		key, val, ok := strings.Cut(l, "=")
 		key = strings.TrimSpace(key)
@@ -250,7 +299,6 @@ func unitCommands(text string) commands {
 			out.add(cmd)
 		}
 	})
-	return out
 }
 
 // makeVars turns what make expands before the shell sees a recipe into
@@ -258,43 +306,45 @@ func unitCommands(text string) commands {
 // variable is a word.
 var makeVars = strings.NewReplacer("$$", "$", "$@", "_", "$<", "_", "$^", "_", "$?", "_", "$*", "_", "$+", "_", "$|", "_", "$%", "_")
 
-// makeCommands is what a Makefile has make run: its recipe lines, without
-// the prefixes that change how make runs them, the recipe on a rule's own
-// line, the values of its variables and the lines of its define blocks,
-// either of which a recipe may run, and the commands of its shell
-// functions. include names other files.
-func makeCommands(text string) commands {
-	var out commands
+// makeModifiers come before a variable assignment and change its scope.
+var makeModifiers = set("export", "override", "private", "unexport")
+
+// makeCommands is what a Makefile has make run. Its commands are the
+// recipe lines, without the prefixes that change how make runs them, the
+// recipe on a rule's own line, the commands of its shell functions, and
+// the program SHELL names, which runs every recipe. The values of its
+// other variables and the lines of its define blocks are no commands
+// until a recipe uses them. include names other files.
+func makeCommands(out *commands, text string) {
 	prefix := byte('\t')
 	defining := false
-	recipe := func(cmd string) { out.add(makeVars.Replace(strings.TrimLeft(cmd, "\t @-+"))) }
+	recipe := func(cmd string) string { return makeVars.Replace(strings.TrimLeft(cmd, "\t @-+")) }
 	lines(text, '\\', func(l string) {
-		for rest := l; ; {
-			at := strings.Index(rest, "$(shell ")
-			if at < 0 {
-				break
-			}
-			rest = rest[at+len("$(shell "):]
-			depth, end := 1, 0
-			for ; end < len(rest) && depth > 0; end++ {
-				switch rest[end] {
-				case '(':
-					depth++
-				case ')':
-					depth--
-				}
-			}
-			out.add(makeVars.Replace(strings.TrimSuffix(rest[:end], ")")))
-		}
 		t := strings.TrimSpace(l)
-		switch word, rest, _ := strings.Cut(t, " "); {
-		case t == "":
-		case l[0] == prefix:
-			recipe(l[1:])
-		case defining:
+		if t == "" {
+			return
+		}
+		if l[0] == prefix {
+			out.shellFunctions(l)
+			out.add(recipe(l[1:]))
+			return
+		}
+		if t[0] == '#' {
+			return
+		}
+		out.shellFunctions(l)
+		if defining {
 			if defining = t != "endef"; defining {
-				recipe(l)
+				out.addSoft(makeVars.Replace(l))
 			}
+			return
+		}
+		word, rest, _ := strings.Cut(t, " ")
+		for makeModifiers[word] {
+			t = strings.TrimSpace(rest)
+			word, rest, _ = strings.Cut(t, " ")
+		}
+		switch {
 		case word == "define":
 			defining = true
 		case word == "include" || word == "-include" || word == "sinclude":
@@ -305,30 +355,115 @@ func makeCommands(text string) commands {
 			if _, v, ok := strings.Cut(t, "="); ok && strings.TrimSpace(v) != "" {
 				prefix = strings.TrimSpace(v)[0]
 			}
-		case t[0] == '#':
 		default:
-			// A variable's value, which a recipe may run, or the recipe
-			// that follows a rule on its line.
-			if eq := strings.IndexByte(t, '='); eq > 0 && !strings.ContainsAny(strings.TrimRight(t[:eq], ":?+! "), " \t:") {
-				recipe(t[eq+1:])
-			} else if semi := strings.IndexByte(t, ';'); semi >= 0 && strings.IndexByte(t[:semi], ':') >= 0 {
-				recipe(t[semi+1:])
+			eq := strings.IndexByte(t, '=')
+			semi := strings.IndexByte(t, ';')
+			if eq > 0 && (semi < 0 || eq < semi) {
+				// NAME = value, or a rule that sets one for its target.
+				name := strings.TrimRight(t[:eq], ":?+! \t")
+				name = strings.TrimSpace(name[strings.LastIndexByte(name, ':')+1:])
+				if name != "" && !strings.ContainsAny(name, " \t") {
+					if value := makeVars.Replace(t[eq+1:]); name == "SHELL" {
+						out.add(value)
+					} else {
+						out.addSoft(value)
+					}
+					return
+				}
+			}
+			if semi >= 0 && strings.IndexByte(t[:semi], ':') >= 0 {
+				out.add(recipe(t[semi+1:]))
 			}
 		}
 	})
-	return out
 }
+
+// maxNesting bounds the open parentheses followed on one line.
+const maxNesting = 256
+
+// shellFunctions adds the commands of the shell functions of a Makefile
+// line, $(shell ...) and ${shell ...}, read in one pass over the line.
+func (c *commands) shellFunctions(l string) {
+	if !strings.Contains(l, "shell") && !strings.Contains(l, "$(file ") {
+		return
+	}
+	type open struct {
+		at    int
+		shell bool
+		close byte
+	}
+	var stack []open
+	for i := 0; i < len(l); i++ {
+		switch ch := l[i]; {
+		case ch == '$' && i+1 < len(l) && (l[i+1] == '(' || l[i+1] == '{'):
+			o := open{at: i + 2, close: ')'}
+			if l[i+1] == '{' {
+				o.close = '}'
+			}
+			if rest := l[i+2:]; len(rest) > 5 && rest[:5] == "shell" && (rest[5] == ' ' || rest[5] == '\t') {
+				o.at, o.shell = i+8, true
+			}
+			if len(stack) == maxNesting {
+				c.capped = true
+				return
+			}
+			stack = append(stack, o)
+			i++
+		case ch == '(':
+			if len(stack) == maxNesting {
+				c.capped = true
+				return
+			}
+			stack = append(stack, open{at: i, close: ')'})
+		case (ch == ')' || ch == '}') && len(stack) > 0 && stack[len(stack)-1].close == ch:
+			o := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			switch body := l[min(o.at, i):i]; {
+			case o.shell:
+				c.add(makeVars.Replace(body))
+			case strings.HasPrefix(body, "file "):
+				// $(file >name,text) writes text to a file a recipe may run.
+				if _, text, ok := strings.Cut(body, ","); ok {
+					c.addSoft(makeVars.Replace(text))
+				}
+			}
+		}
+	}
+	// One that is never closed takes the rest of the line.
+	for _, o := range stack {
+		if o.shell {
+			c.add(makeVars.Replace(l[min(o.at, len(l)):]))
+		}
+	}
+}
+
+// maxCopies bounds the files of a Dockerfile's COPY steps remembered.
+const maxCopies = 32
 
 // dockerCommands is the commands of a Dockerfile's RUN steps: the text of
 // the shell form, the words of the exec form, and the lines of a
-// here-document.
-func dockerCommands(text string) commands {
-	var out commands
+// here-document. A step that names a file an earlier COPY or ADD put into
+// the image is also read with the name the file has in the build
+// directory, where it may be a tracked one.
+func dockerCommands(out *commands, text string) {
 	escape := byte('\\')
-	// A first comment may set another escape character.
-	if head, _, _ := strings.Cut(text, "\n"); strings.HasPrefix(strings.ReplaceAll(head, " ", ""), "#escape=") {
-		if v := strings.TrimSpace(head[strings.IndexByte(head, '=')+1:]); v != "" {
-			escape = v[0]
+	// The comments at the top are directives, and one may set another
+	// escape character.
+	for rest, n := text, 0; n < 4 && strings.HasPrefix(rest, "#"); n++ {
+		var head string
+		head, rest, _ = strings.Cut(rest, "\n")
+		if h := strings.ReplaceAll(head, " ", ""); strings.HasPrefix(h, "#escape=") && len(h) > len("#escape=") {
+			escape = h[len("#escape=")]
+		}
+	}
+	type copied struct{ dst, src string }
+	var copies []copied
+	run := func(cmd string) {
+		out.add(cmd)
+		for _, c := range copies {
+			if strings.Contains(cmd, c.dst) {
+				out.add(strings.ReplaceAll(cmd, c.dst, c.src))
+			}
 		}
 	}
 	until := ""
@@ -337,38 +472,60 @@ func dockerCommands(text string) commands {
 			if strings.TrimSpace(l) == until {
 				until = ""
 			} else {
-				out.add(l)
+				run(l)
 			}
 			return
 		}
 		l = strings.TrimSpace(l)
-		if len(l) < 4 || !strings.EqualFold(l[:3], "RUN") || !isSpace(l[3]) {
-			return
-		}
-		cmd := strings.TrimSpace(l[4:])
+		word, rest, _ := strings.Cut(strings.ReplaceAll(l, "\t", " "), " ")
+		cmd := strings.TrimSpace(rest)
 		for strings.HasPrefix(cmd, "--") {
 			cmd = cutFields(cmd, 1)
 		}
-		if escape != '\\' {
-			cmd = strings.ReplaceAll(cmd, string(escape)+"\n", " ")
+		if strings.EqualFold(word, "ONBUILD") {
+			// The step runs when another image is built from this one.
+			word, rest, _ = strings.Cut(cmd, " ")
+			cmd = strings.TrimSpace(rest)
 		}
-		var argv []string
-		switch {
-		case strings.HasPrefix(cmd, "<<"):
-			// The lines up to the delimiter are the commands, whatever
-			// program the rest of this line names for them.
-			word, _, _ := strings.Cut(strings.TrimLeft(cmd, "<-"), " ")
-			until = strings.Trim(word, `"'`)
-			return
-		case strings.HasPrefix(cmd, "[") && json.Unmarshal([]byte(cmd), &argv) == nil:
-			for i, a := range argv {
-				argv[i] = requote(a)
+		switch strings.ToUpper(word) {
+		case "COPY", "ADD":
+			if f := strings.Fields(cmd); len(f) >= 2 && len(copies) < maxCopies && !strings.HasPrefix(cmd, "[") {
+				dst := f[len(f)-1]
+				for _, src := range f[:len(f)-1] {
+					to := dst
+					if strings.HasSuffix(dst, "/") {
+						to = dst + baseName(src)
+					}
+					if len(to) > 1 && len(copies) < maxCopies {
+						copies = append(copies, copied{to, src})
+					}
+				}
 			}
-			cmd = strings.Join(argv, " ")
+		case "RUN":
+			if escape != '\\' {
+				cmd = strings.ReplaceAll(cmd, string(escape)+"\n", " ")
+			}
+			var argv []string
+			switch {
+			case strings.Contains(cmd, "<<"):
+				// A here-document: the lines up to its delimiter are read
+				// as commands, whatever program or file they are for, and
+				// what stands before it as the command it is.
+				at := strings.Index(cmd, "<<")
+				word, _, _ := strings.Cut(strings.TrimLeft(cmd[at:], "<- \t"), " ")
+				if until = strings.Trim(word, `"'`); at > 0 {
+					run(cmd[:at])
+				}
+				return
+			case strings.HasPrefix(cmd, "[") && json.Unmarshal([]byte(cmd), &argv) == nil:
+				for i, a := range argv {
+					argv[i] = requote(a)
+				}
+				cmd = strings.Join(argv, " ")
+			}
+			run(cmd)
 		}
-		out.add(cmd)
 	})
-	return out
 }
 
 // shellCalls are the functions that hand their argument to a shell, or

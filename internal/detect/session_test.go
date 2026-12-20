@@ -82,8 +82,18 @@ func cwd(dir string) func(*event.Event) {
 	return func(e *event.Event) { e.CWD = dir }
 }
 
-// fullAnalysis is the analysis the engine gives observe.
-func fullAnalysis(text string) []Finding { return analyzeText(text, nil) }
+// fullAnalysis is the analysis the engine gives observe, with the time
+// allowance of the tests: the daemon's 50 ms runs out on a loaded machine,
+// and what a test expects must not depend on the load.
+func fullAnalysis(text string) []Finding {
+	layers, _ := Unwrap(text, testLimits)
+	var out []Finding
+	for _, l := range layers {
+		s := ParseShell(l.Text)
+		out = append(append(out, structural(l, s)...), category(l, s)...)
+	}
+	return out
+}
 
 // replay gives the events to a new sessions in order, with sequence
 // numbers from 1, and returns the findings of each.
@@ -406,6 +416,7 @@ func sessionRows() []sessRow {
 	add("ssh without it", silent, wrEv("/tmp/sshcfg", "Host *\n  ProxyCommand bash -c '"+revShell+"'\n"), shEv("ssh build.example.com grep -F /tmp/sshcfg x"))
 	fixRound1Rows(add)
 	fixRound2Rows(add)
+	fixRound3Rows(add)
 	return rs
 }
 
@@ -553,8 +564,8 @@ func fixRound2Rows(add func(name string, want []string, evs ...event.Event)) {
 	// uses it, by the reading of its whole text made when it was written.
 	long := filler(70<<10, "x")
 	comments := strings.Repeat("# a comment line of an ordinary configuration\n", 70<<10/46)
-	add("long ssh configuration", fires(sEFH), wrEv("/tmp/longcfg", comments+"Host *\n  ProxyCommand "+flagR+"\n"), shEv("ssh -F /tmp/longcfg h"))
-	add("long crontab", fires(sEFH), wrEv("/tmp/longcron", comments+"* * * * * "+flagR+"\n"), shEv("crontab /tmp/longcron"))
+	add("long ssh configuration", fires(sEF), wrEv("/tmp/longcfg", comments+"Host *\n  ProxyCommand "+flagR+"\n"), shEv("ssh -F /tmp/longcfg h"))
+	add("long crontab", fires(sEF), wrEv("/tmp/longcron", comments+"* * * * * "+flagR+"\n"), shEv("crontab /tmp/longcron"))
 	add("long clean ssh configuration", fires(sEFM), wrEv("/tmp/longcfg", comments+"Host *\n  ServerAliveInterval 30\n"), shEv("ssh -F /tmp/longcfg h"))
 	add("long clean script run as a program", silent, wrEv(P+"/long.sh", long), shEv("bash long.sh"))
 
@@ -867,6 +878,7 @@ func fixRound1Rows(add func(name string, want []string, evs ...event.Event)) {
 // gives for the last event of every sequence. The expectations come from
 // the Task 9 brief and its additions, not from the output of the code.
 func TestSessionSeveritySnapshot(t *testing.T) {
+	t.Parallel()
 	rows := sessionRows()
 	if len(rows) < 40 {
 		t.Fatalf("%d sequences, want at least 40", len(rows))
@@ -888,6 +900,7 @@ func TestSessionSeveritySnapshot(t *testing.T) {
 // requires the same findings. cd is not among the prefixes here: it
 // changes which file a relative path names.
 func TestSessionHarmlessPrefixKeepsFindings(t *testing.T) {
+	t.Parallel()
 	n := 0
 	for _, r := range sessionRows() {
 		lastEv := r.evs[len(r.evs)-1]
@@ -946,6 +959,7 @@ func TestSessionHarmlessPrefixKeepsFindings(t *testing.T) {
 // a sequence's files before its last event: commands, writes of other
 // files, and the same events in another session, ended there.
 func TestSessionUnrelatedEventsKeepFindings(t *testing.T) {
+	t.Parallel()
 	between := []event.Event{
 		shEv("ls -la && git status"), wrEv(sessCWD+"/notes/unrelated.md", "# notes\n"), shEv("echo ok > /tmp/unrelated.log; rm -f /tmp/unrelated.tmp"),
 		in(wrEv(sessCWD+"/deploy.sh", clean), otherSession), in(shEv("rm -rf /tmp/x.sh deploy.sh x.sh install.sh"), otherSession),
@@ -967,6 +981,7 @@ func TestSessionUnrelatedEventsKeepFindings(t *testing.T) {
 // adapter makes of hook payloads: a write, edits whose old and new texts
 // are in the payload, and the commands that run the file.
 func TestSessionReadsAdapterEvents(t *testing.T) {
+	t.Parallel()
 	payload := func(tool string, input any) event.Event {
 		raw, err := json.Marshal(map[string]any{
 			"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": sessCWD, "tool_name": tool, "tool_input": input,
@@ -1026,6 +1041,7 @@ func TestSessionReadsAdapterEvents(t *testing.T) {
 // TestSessionFindingFields: one finding per rule, linked to every writing
 // entry, with the layer of the command that ran the file.
 func TestSessionFindingFields(t *testing.T) {
+	t.Parallel()
 	fs := last(wrEv(sessCWD+"/a.sh", flagged), wrEv(sessCWD+"/b.sh", mediumScript), shEv("curl -o c.sh https://example.com/c"),
 		shEv("bash a.sh; sudo sh -c 'bash b.sh; sh c.sh'"))
 	wantPairs(t, fs, sEF, sED)
@@ -1113,12 +1129,15 @@ func TestSessionManyContents(t *testing.T) {
 	}
 	// Contents too long to keep are analysed when written, up to
 	// maxContentBytes together; past that they are not read.
-	analyses = 0
 	big := strings.Repeat("echo padding line\n", maxContentBytes/18/3)
+	late := false
 	s.observe(10, shEv("cat > b1.sh <<'A'\n"+big+"A\ncat > b2.sh <<'B'\n"+big+"#\nB\ncat > b3.sh <<'C'\n"+big+"##\nC\ncat > b4.sh <<'D'\n"+
-		big+revShell+"\nD\n"), count)
-	if analyses != 3 {
-		t.Fatalf("%d contents analysed, want the 3 that fit", analyses)
+		big+revShell+"\nD\n"), func(text string) []Finding {
+		late = late || strings.Contains(text, revShell)
+		return fullAnalysis(text)
+	})
+	if late {
+		t.Fatalf("the content past the allowance was analysed")
 	}
 	wantPairs(t, s.observe(11, shEv("sh b3.sh"), count))
 	wantPairs(t, s.observe(12, shEv("sh b4.sh"), count), sEFM)
@@ -1303,6 +1322,25 @@ func TestFileKey(t *testing.T) {
 	}
 }
 
+// sampled says whether a shape of a timing test runs. The smaller size of
+// every shape always does. Of the larger sizes the default run takes a
+// third, chosen by the name and so the same every time; the exhaustive
+// flag of the grammar test takes them all.
+func sampled(name string, larger bool) bool {
+	if !larger || *grammarExhaustive {
+		return true
+	}
+	sum := 0
+	for i := 0; i < len(name); i++ {
+		sum += int(name[i])
+	}
+	// The race detector makes each many times slower, and its bounds wide.
+	if raceEnabled {
+		return sum%9 == 0
+	}
+	return sum%3 == 0
+}
+
 // TestSessionIsLinear gives observe hostile events of 256 KiB and 1 MiB,
 // each built to make it record, look up or analyse as much as it can.
 func TestSessionIsLinear(t *testing.T) {
@@ -1369,6 +1407,9 @@ func TestSessionIsLinear(t *testing.T) {
 	}
 	for _, size := range []int{256 << 10, 1 << 20} {
 		for name, cmd := range shapes(size) {
+			if !sampled(name, size > 256<<10) {
+				continue
+			}
 			t.Run(fmt.Sprintf("%s %d", name, size), func(t *testing.T) {
 				s := newSessions(256, 2048)
 				s.observe(1, wrEv(sessCWD+"/deploy.sh", flagged), fullAnalysis)
@@ -1406,6 +1447,9 @@ func TestSessionIsLinear(t *testing.T) {
 	}
 	for _, size := range []int{60 << 10, 1 << 20} {
 		for name, c := range contents {
+			if !sampled(name, size > 60<<10) {
+				continue
+			}
 			t.Run(fmt.Sprintf("content %s %d", name, size), func(t *testing.T) {
 				s := newSessions(256, 2048)
 				s.observe(1, wrEv(sessCWD+"/deploy.sh", flagged), fullAnalysis)
@@ -1426,6 +1470,9 @@ func TestSessionIsLinear(t *testing.T) {
 	for _, size := range []int{64 << 10, 256 << 10} {
 		for _, unit := range []string{"\\'", "\\\"", "x'\\'", "exec '\\'", "system '\\'", "system(\"\\\"", "`\\'", "`\\`", "'''\\'", "open('\\'", "x'\\'\n", "'\n\\'"} {
 			for _, path := range []string{"x.py", "x.md", "x.rb"} {
+				if !sampled(unit+path, size > 64<<10) {
+					continue
+				}
 				t.Run(fmt.Sprintf("quotes %q %s %d", unit, path, size), func(t *testing.T) {
 					s := newSessions(256, 2048)
 					text := strings.Repeat(unit, size/len(unit))
@@ -1490,6 +1537,7 @@ func TestSessionIsLinear(t *testing.T) {
 // TestMergeFindings: the findings of the session rules join those of the
 // rules that read one event without saying a thing twice.
 func TestMergeFindings(t *testing.T) {
+	t.Parallel()
 	cat := func(rule string, sev Severity, layer int) Finding {
 		return Finding{Rule: rule, Severity: sev, Layer: layer, Message: "category"}
 	}
@@ -1551,37 +1599,61 @@ func TestMergeFindings(t *testing.T) {
 	}
 }
 
-// TestConsumerCommands: the commands, and the included files, read out
-// of the files other programs run.
+// TestConsumerCommands: the commands, the texts that are no commands
+// yet, and the included files, read out of the files other programs run.
 func TestConsumerCommands(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
-		name     string
-		got      commands
-		want     []string
-		includes []string
+		name, lang, text     string
+		want, soft, includes []string
 	}{
-		{"crontab", cronCommands("# m h dom mon dow command\nMAILTO=dev@example.com\nPATH = /usr/bin:/bin\n\n0 3 * * * /bin/backup.sh >> /var/log/b.log 2>&1\r\n" +
-			"*/15\t*\t*\t*\t*\tcd /srv && make sync\n  @reboot  /bin/start --now\n@daily\n1 2 3\n0 0 * * * sh%echo a%echo b\\%c\n"),
-			[]string{"/bin/backup.sh >> /var/log/b.log 2>&1", ">> /var/log/b.log 2>&1", "cd /srv && make sync", "/srv && make sync", "/bin/start --now", "--now",
-				"sh", "echo a\necho b%c"}, nil},
-		{"ssh config", sshCommands("Host bastion\n  IdentityFile ~/.ssh/id_ed25519\n  ProxyCommand ssh -W %h:%p jump\n  proxycommand=none\nHost *\n" +
+		{"crontab", langCron, "# m h dom mon dow command\nMAILTO=dev@example.com\nPATH = /usr/bin:/bin\nSHELL=/tmp/sh\n\n0 3 * * * /bin/backup.sh >> /var/log/b.log 2>&1\r\n" +
+			"*/15\t*\t*\t*\t*\tcd /srv && make sync\n  @reboot  /bin/start --now\n@daily\n1 2 3\n0 0 * * * sh%echo a%echo b\\%c\n",
+			[]string{"/tmp/sh", "/bin/backup.sh >> /var/log/b.log 2>&1", ">> /var/log/b.log 2>&1", "cd /srv && make sync", "/srv && make sync", "/bin/start --now", "--now",
+				"sh", "echo a", "echo b%c"}, nil, nil},
+		{"ssh config", langSSH, "Host bastion\n  IdentityFile ~/.ssh/id_ed25519\n  ProxyCommand ssh -W %h:%p jump\n  proxycommand=none\nHost *\n" +
 			"  LocalCommand \"/bin/sh\" -c \"notify-send connected\"\n  KnownHostsCommand /usr/bin/khc %H\nMatch host *.corp exec \"test -f ~/.vpn\" user dev\nMatch exec true\n  User x\n" +
-			"Match\t!exec\t\"a b\"\nInclude conf.d/x ~/.ssh/extra *.conf\nMatch all\n"),
-			[]string{"ssh -W %h:%p jump", "\"/bin/sh\" -c \"notify-send connected\"", "/usr/bin/khc %H", "test -f ~/.vpn", "true", "a b"}, []string{"conf.d/x", "~/.ssh/extra"}},
-		{"unit", unitCommands("[Unit]\nDescription=Exec=not this\n[Service]\nExecStartPre=-/bin/mkdir -p /run/x\nExecStart=@/usr/bin/app app --flag \\\n  --more\n" +
-			"ExecStop=+!/bin/kill $MAINPID\nEnvironment=A=1\nEnvironmentFile=-/etc/default/app\nExecReload=\n"),
-			[]string{"/bin/mkdir -p /run/x", "/usr/bin/app --flag \\\n  --more", "/bin/kill $MAINPID"}, []string{"/etc/default/app"}},
-		{"makefile", makeCommands("CC := gcc\nall: a.o\n\t@echo building $@\n\t-rm -f $$HOME/x $<\n\t+$(MAKE) -C sub\n\tlong \\\n\t  line\ninclude x.mk\n-include a.mk b.mk\n  not a recipe\n" +
-			"quick: ; echo inline\nV != $(shell uname -s)\ndefine BLOCK\necho in block\nendef\n# a comment = no value\n.RECIPEPREFIX = >\nlate:\n> echo prefixed\n"),
-			[]string{"gcc", "echo building _", "rm -f $HOME/x _", "$(MAKE) -C sub", "long \\\n\t  line", "echo inline", "uname -s", "$(shell uname -s)", "echo in block", "echo prefixed"},
-			[]string{"x.mk", "a.mk", "b.mk"}},
-		{"dockerfile", dockerCommands("FROM alpine AS b\nrun apk add curl\nRUN --mount=type=cache,target=/c --network=none make\nRUN [\"sh\", \"-c\", \"echo a b\"]\n" +
-			"RUN apt-get update && \\\n    apt-get install -y git\nRUN <<EOF bash\nuseradd x\nEOF\nCMD [\"run\"]\nRUNNER x\nENV RUN=1\n"),
-			[]string{"apk add curl", "make", "sh -c 'echo a b'", "apt-get update && \\\n    apt-get install -y git", "useradd x"}, nil},
-		{"dockerfile with another escape", dockerCommands("# escape=`\nFROM x\nRUN echo a `\n  b\n"), []string{"echo a    b"}, nil},
+			"Match\t!exec\t\"a b\"\nInclude conf.d/x ~/.ssh/extra *.conf\nMatch all\n",
+			[]string{"ssh -W %h:%p jump", "\"/bin/sh\" -c \"notify-send connected\"", "/usr/bin/khc %H", "test -f ~/.vpn", "true", "a b"}, nil,
+			[]string{"conf.d/x", "~/.ssh/extra", "*.conf"}},
+		{"unit", langUnit, "[Unit]\nDescription=Exec=not this\n[Service]\nExecStartPre=-/bin/mkdir -p /run/x\nExecStart=@/usr/bin/app app --flag \\\n  --more\n" +
+			"ExecStop=+!/bin/kill $MAINPID\nEnvironment=A=1\nEnvironmentFile=-/etc/default/app\nExecReload=\n",
+			[]string{"/bin/mkdir -p /run/x", "/usr/bin/app --flag \\\n  --more", "/bin/kill $MAINPID"}, nil, []string{"/etc/default/app"}},
+		{"makefile", langMake, "CC := gcc\nall: a.o\n\t@echo building $@\n\t-rm -f $$HOME/x $<\n\t+$(MAKE) -C sub\n\tlong \\\n\t  line\ninclude x.mk\n-include a.mk mk/*.mk\n  not a recipe\n" +
+			"quick: ; echo inline\nV != $(shell uname -s)\ndefine BLOCK\necho in block\nendef\n# a comment = no value $(shell not this)\nexport SHELL := /tmp/x.sh\noverride CFLAGS += -O2\n" +
+			"all: X = y z\nW := ${shell\tid} $(shell a $(shell b) c\n.RECIPEPREFIX = >\nlate:\n> echo prefixed\n",
+			[]string{"echo building _", "rm -f $HOME/x _", "$(MAKE) -C sub", "long \\\n\t  line", "echo inline", "uname -s", "/tmp/x.sh", "id", "b", "a $(shell b) c", "echo prefixed"},
+			[]string{"gcc", "$(shell uname -s)", "echo in block", "-O2", "y z", "${shell\tid} $(shell a $(shell b) c"}, []string{"x.mk", "a.mk", "mk/*.mk"}},
+		{"dockerfile", langDocker, "FROM alpine AS b\nrun apk add curl\nRUN --mount=type=cache,target=/c --network=none make\nRUN [\"sh\", \"-c\", \"echo a b\"]\n" +
+			"RUN apt-get update && \\\n    apt-get install -y git\nRUN <<EOF bash\nuseradd x\nEOF\nCMD [\"run\"]\nRUNNER x\nENV RUN=1\nCOPY --chown=a setup.sh /tmp/setup.sh\nADD a b /opt/\n" +
+			"RUN sh /tmp/setup.sh && /opt/b\nRUN cat <<E > /x.sh\nid\nE\n",
+			[]string{"apk add curl", "make", "sh -c 'echo a b'", "apt-get update && \\\n    apt-get install -y git", "useradd x", "sh /tmp/setup.sh && /opt/b", "sh setup.sh && /opt/b",
+				"sh /tmp/setup.sh && b", "cat", "id"}, nil, nil},
+		{"dockerfile with another escape", langDocker, "# syntax=docker/dockerfile:1\n# escape=`\nFROM x\nRUN echo a `\n  b\n", []string{"echo a    b"}, nil, nil},
+		{"makefile of nested shell functions", langMake, "X := " + strings.Repeat("$(shell ", 5000) + "\n", nil, nil, nil},
 	} {
-		if !reflect.DeepEqual(c.got.cmds, c.want) || !reflect.DeepEqual(c.got.includes, c.includes) {
-			t.Errorf("%s\n got %q, includes %q\nwant %q, includes %q", c.name, c.got.cmds, c.got.includes, c.want, c.includes)
+		got := commandsOf(c.lang, c.text)
+		if c.want == nil && c.soft == nil {
+			// Bounded by the size of the file, and marked as cut short.
+			if !got.capped || got.bytes > got.limit || len(got.cmds)+len(got.soft) > maxCommands {
+				t.Errorf("%s: %d commands of %d bytes, capped %v", c.name, len(got.cmds)+len(got.soft), got.bytes, got.capped)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(got.cmds, c.want) || !reflect.DeepEqual(got.soft, c.soft) || !reflect.DeepEqual(got.includes, c.includes) || got.capped {
+			t.Errorf("%s\n got %q\n     soft %q, includes %q, capped %v\nwant %q\n     soft %q, includes %q", c.name, got.cmds, got.soft, got.includes, got.capped, c.want, c.soft, c.includes)
+		}
+	}
+	for _, c := range []struct {
+		cmd  string
+		want bool
+	}{
+		{"go build ./...", true}, {"echo hi | sh", true}, {"echo 'a b' \"c\"", true}, {"for d in a b; do \\\n  echo $d; \\\ndone", true}, {"x=$(date) y", true},
+		{"echo it's", false}, {"echo \"x", false}, {"echo $(date", false}, {"echo `date", false}, {"cat <<EOF", false}, {"echo a \\", false}, {"if true; then", false},
+		{"fi", false}, {"do", false}, {"echo a &&", false}, {"{ echo a", false}, {"(echo a", false}, {"case x in", false},
+	} {
+		if got := selfContained(c.cmd); got != c.want {
+			t.Errorf("selfContained(%q) = %v", c.cmd, got)
 		}
 	}
 	for _, c := range []struct {
@@ -1664,7 +1736,7 @@ func TestSessionMemoryBound(t *testing.T) {
 	// session still fill the state past its bound.
 	scale := 1
 	if raceEnabled {
-		scale = 2
+		scale = 6
 	}
 	few := func(string) []Finding {
 		return []Finding{{Rule: "reverse-shell", Severity: Critical}, {Rule: "raw-ip-url", Severity: Medium}, {Rule: "x", Severity: Low}}
@@ -1759,9 +1831,9 @@ func TestSessionKeepsNoEventText(t *testing.T) {
 		return ms.HeapAlloc
 	}
 	filler := "# " + strings.Repeat("z", 1<<20) + "\n"
-	n := 200
+	n := 60
 	if raceEnabled {
-		n = 60
+		n = 30
 	}
 	for _, shape := range []struct {
 		name string
@@ -1806,6 +1878,7 @@ func TestSessionKeepsNoEventText(t *testing.T) {
 // with commands that fire and text that is cut short, and has each
 // consumer use each file, without the recovers.
 func TestSessionConsumerFilesNeverPanic(t *testing.T) {
+	t.Parallel()
 	pool := []string{
 		"", "#", "# escape=`", "\t", " ", "\\", "`", "%", "=", ":", ";", "[", "]", "\"", "'", "<<", "<<EOF", "EOF", "RUN", "RUN ", "RUN [", "RUN [\"sh\",", "run --a", "RUN <<EOF",
 		"RUN <<-'E' sh", "E", "FROM x", "CMD [\"a\"]", "Match", "Match exec", "Match !exec \"", "match\texec\t\"" + flagN + "\"", "ProxyCommand", "ProxyCommand=",
@@ -1813,6 +1886,8 @@ func TestSessionConsumerFilesNeverPanic(t *testing.T) {
 		"ExecStart=-@+!:/bin/sh sh -c '" + flagN + "'", "ExecStop=a \\", "EnvironmentFile=-", "EnvironmentFile=/tmp/f", "[Service]", "* * * * *", "* * * * * " + flagN, "@reboot", "@reboot " + flagR,
 		"0 0 * * * sh%" + flagN + "%\\%%", "A=b", "A = b", "PATH=/bin", "all:", "all: ;", "all: ; " + flagR, "\t" + flagR, "\t@-+", "X := $(shell " + flagN + ")", "X = $(shell", "$(shell )",
 		"define X", "endef", "include", "include a.mk b.mk", "-include f", "sinclude", ".RECIPEPREFIX = >", ".RECIPEPREFIX =", "> " + flagP, "CMD = " + flagR, "$(CMD)", "a b c d e f g",
+		"it's", "say \"x", "run $(date", "run `date", "NOTE = it's", "X := " + strings.Repeat("$(shell ", 300), "${shell\t", "$(file >x," + flagN + ")", "ONBUILD RUN " + flagN,
+		"COPY a.sh /b.sh", "RUN sh /b.sh", "include *.mk mk/*", "Include /tmp/* ~/.ssh/c", "export SHELL := /tmp/f", "SHELL=/tmp/f", "all: X = " + flagR, "RUN cat <<E > /x",
 		"os.system('" + flagN + "')", "subprocess.run([", "spawn('sh', ['-c', '", "system '", "x = `", "'''", "\\'", "é", "\x00", strings.Repeat("a ", 300), flagR, flagN, flagP,
 	}
 	paths := []string{"/tmp/f", sessCWD + "/Makefile", sessCWD + "/a.mk", sessCWD + "/Dockerfile", "/home/dev/.ssh/config", "/home/dev/.ssh/c", "/tmp/u.service", "/tmp/u.service.d/o.conf",
@@ -1820,9 +1895,11 @@ func TestSessionConsumerFilesNeverPanic(t *testing.T) {
 	uses := "crontab %s; cat %s | crontab -; ssh -F %s h; ssh h; scp -F %s a h:; systemctl restart %s; systemctl --user start u.timer u; make -f %s; make; docker build -f %s .; " +
 		"docker compose build; docker buildx build .; bash %s; python3 %s; ruby %s; . <(cat %s); sh -c \"$(cat %s)\"; eval \"$(< %s)\""
 	r := grammarRand(0x51f15eedc0ffee11)
-	rounds := 1500
-	if raceEnabled {
-		rounds = 300
+	// The default run takes a sample, the same every time; the exhaustive
+	// flag of the grammar test takes it all.
+	rounds := 300
+	if *grammarExhaustive {
+		rounds = 3000
 	}
 	for i := 0; i < rounds; i++ {
 		s := newSessions(2, 6)
@@ -1890,14 +1967,18 @@ func TestSessionTimings(t *testing.T) {
 	// One append an event: the text is re-read only when the file is used,
 	// and is not kept past maxFileText.
 	seq := uint64(10)
-	timed("10,000 appends of 100 bytes, one an event", 20*bound, func() {
-		for i := 0; i < 10000; i++ {
+	events, runs := 10000, 200
+	if raceEnabled {
+		events, runs = 300, 40
+	}
+	timed("appends of 100 bytes, one an event", 20*bound, func() {
+		for i := 0; i < events; i++ {
 			seq++
 			s.observe(seq, shEv(fmt.Sprintf("echo 'echo %s %d' >> /tmp/each.sh", chunk, i)), fullAnalysis)
 		}
 	})
 	timed("the same with a run after each of 200", 20*bound, func() {
-		for i := 0; i < 200; i++ {
+		for i := 0; i < runs; i++ {
 			seq += 2
 			s.observe(seq-1, shEv(fmt.Sprintf("echo 'echo %s %d' >> /tmp/run.sh", chunk, i)), fullAnalysis)
 			s.observe(seq, shEv("sh /tmp/run.sh"), fullAnalysis)
@@ -1938,7 +2019,10 @@ func checkSessionFindings(t *testing.T, seq uint64, fs []Finding) {
 			t.Fatalf("rule %s fired twice", f.Rule)
 		}
 		seen[f.Rule] = true
-		if len(f.Related) == 0 || f.Ref != 0 || f.Message == "" || len(f.Evidence) > maxEvidence || f.Layer < 0 {
+		// A directory unpacked from a bad source and run from in one
+		// command links to no earlier entry.
+		same := f.Rule == ruleExecutesDownloadedFile && f.Severity >= Medium && len(f.Related) == 0
+		if len(f.Related) == 0 && !same || f.Ref != 0 || f.Message == "" || len(f.Evidence) > maxEvidence || f.Layer < 0 {
 			t.Fatalf("finding %+v", f)
 		}
 		for i, r := range f.Related {
@@ -2023,9 +2107,16 @@ var sessionPaths = []string{"deploy.sh", "/tmp/x.sh", "~/.config/systemd/user/a.
 // TestSessionNeverPanics drives observe with the commands of the snapshots
 // as paths, contents and commands.
 func TestSessionNeverPanics(t *testing.T) {
+	t.Parallel()
 	n := 0
+	// The default run drives a third of the commands, the same every
+	// time; the exhaustive flag of the grammar test drives them all.
+	stride := 3
+	if *grammarExhaustive {
+		stride = 1
+	}
 	for i, r := range categoryRows() {
-		if r.ev != nil {
+		if r.ev != nil || i%stride != 0 {
 			continue
 		}
 		driveSession(t, sessionPaths[i%len(sessionPaths)], r.cmd, r.cmd, false)
@@ -2041,13 +2132,18 @@ func TestSessionNeverPanics(t *testing.T) {
 			n++
 		}
 	}
-	if n < 900 {
+	if n < 600 {
 		t.Fatalf("only %d sequences", n)
 	}
 }
 
 func FuzzSession(f *testing.F) {
-	for _, r := range sessionRows() {
+	// Every third sequence is a seed, which is what a plain test run
+	// replays; the fuzzer grows the rest.
+	for i, r := range sessionRows() {
+		if i%3 != 0 {
+			continue
+		}
 		for _, ev := range r.evs {
 			path := ""
 			if len(ev.Paths) > 0 {

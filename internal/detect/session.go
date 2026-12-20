@@ -57,6 +57,10 @@ const (
 	// maxInspectDepth bounds how far the reading of one file follows the
 	// tracked files it runs.
 	maxInspectDepth = 3
+	// maxEventLines bounds the commands of one event that are analysed
+	// one by one, each being not complete in itself; past it such a
+	// command gets the text rules only, and its file is marked.
+	maxEventLines = 256
 )
 
 // familySession is the rule family of the session rules, see runFamily.
@@ -106,9 +110,9 @@ const (
 	// gapEvicted: the text was dropped to make room; the findings are
 	// those of the readings made then.
 	gapEvicted
-	// gapLong: the text was too long to keep, and the file is used by a
-	// program other than the one its name says: it is read by the reading
-	// of its whole text as shell text made when it was written.
+	// gapLong: the text is not kept, and the file is used by a program
+	// other than the one its name says: it is read by the reading as that
+	// program's file made when the text was dropped.
 	gapLong
 )
 
@@ -132,18 +136,16 @@ type tracked struct {
 	// text is the known content, kept while hasText is set. found are the
 	// findings of its reading as lang, made when the file is written and
 	// there once done is set, and includes the files that reading
-	// includes. readings are its other readings, made when the file is
-	// used. whole, there once hasWhole is set, is the reading of the text
-	// as shell text, see wholeOf: it is made when the text is dropped, and
-	// is then what any other program that uses the file reads.
+	// includes. readings are its other readings: one is made when the
+	// file is first used so, and those of the five consumers are all made
+	// when the text is dropped, so that the file can still be read as any
+	// of them.
 	text     string
 	hasText  bool
 	found    []stored
 	includes []string
 	done     bool
 	readings []reading
-	whole    []stored
-	hasWhole bool
 	// always marks the one content of a Write or Edit, which is analysed
 	// whatever else the event analyses.
 	always bool
@@ -160,6 +162,11 @@ type tracked struct {
 	reported   bool
 	// decoded: decoder output was written to it.
 	decoded bool
+	// loud marks a directory that a download from a raw IP address, a
+	// paste site or a listed host was unpacked or copied into: running a
+	// file under it is raised even by the command that unpacked it, which
+	// no rule that reads one command sees as a download run.
+	loud bool
 	// made marks a directory a command of the session created, and
 	// nothing else: a download into it is a download of the directory.
 	made bool
@@ -172,7 +179,7 @@ type tracked struct {
 }
 
 func (t *tracked) size() int {
-	n := len(t.key) + len(t.alias) + 24*(len(t.found)+len(t.whole)) + fileOverhead
+	n := len(t.key) + len(t.alias) + 24*len(t.found) + fileOverhead
 	for _, inc := range t.includes {
 		n += len(inc) + 16
 	}
@@ -278,7 +285,6 @@ func (t *tracked) copyTo(key string) *tracked {
 	return &tracked{
 		key: key, seqs: append([]uint64(nil), t.seqs...), lang: t.lang, text: t.text, hasText: t.hasText,
 		found: append([]stored(nil), t.found...), includes: t.includes, done: t.done, readings: append([]reading(nil), t.readings...),
-		whole: append([]stored(nil), t.whole...), hasWhole: t.hasWhole,
 		gaps: t.gaps, downloaded: t.downloaded, dlSev: t.dlSev, dir: t.dir, decoded: t.decoded, alias: t.alias,
 	}
 }
@@ -420,9 +426,9 @@ func (s *sessions) drop(ss *session, k string) {
 	t.el, t.textEl = nil, nil
 	delete(ss.files, k)
 	base := baseName(k)
-	without(ss.names, base, t)
+	unlist(ss.names, base, t)
 	if dir := parentKey(k); strings.HasSuffix(dir, ".d") {
-		without(ss.dropins, dir, t)
+		unlist(ss.dropins, dir, t)
 	}
 	if gitHookNames[base] {
 		if dir := parentKey(k); ss.hooks[dir] <= 1 {
@@ -439,8 +445,8 @@ func (s *sessions) drop(ss *session, k string) {
 	s.total -= n
 }
 
-// without takes t out of the list of m at k.
-func without(m map[string][]*tracked, k string, t *tracked) {
+// unlist takes t out of the list of m at k.
+func unlist(m map[string][]*tracked, k string, t *tracked) {
 	list := m[k]
 	if len(list) == 0 {
 		return
@@ -582,7 +588,13 @@ type eventCaps struct {
 	// when a file is used. scans is the number of searches of the
 	// session's file names made for find.
 	written, read, used, usedBytes, scans int
-	failed                                *Finding
+	// lines counts the commands analysed one by one because they are not
+	// complete in themselves, see maxEventLines.
+	lines  int
+	failed *Finding
+	// closures holds, for a file read as a consumer's, the reading of it
+	// with all it includes, for as long as the event changes no file.
+	closures map[closureKey]closure
 	// dirty holds the files the event wrote whose reading is still to be
 	// made: once, when the event has been read, or before if one is used.
 	dirty []*tracked
@@ -628,6 +640,9 @@ type walk struct {
 	// catted holds the files cat printed in the layer so far, which a
 	// group of commands may be passing on.
 	catted []string
+	// gitSSH is the ssh configuration file an exported GIT_SSH_COMMAND of
+	// the layer names.
+	gitSSH string
 	// run bounds the expansion of echo and printf arguments.
 	run     *run
 	hits    map[string]*hit
@@ -693,6 +708,7 @@ func (w *walk) record(t *tracked) {
 		w.ss = w.s.open(w.id)
 	}
 	w.s.put(w.ss, t)
+	w.caps.closures = nil
 	if w.fresh == nil {
 		w.fresh = map[string]bool{}
 	}
@@ -814,7 +830,7 @@ func (w *walk) shell(cmd string) {
 		if !moved[i] {
 			dir = w.start
 		}
-		w.layer, w.moved, w.catted = l, false, nil
+		w.layer, w.moved, w.catted, w.gitSSH = l, false, nil, ""
 		if l.Lang == LangPython {
 			w.pythonWrites(dir, l.Text)
 			continue

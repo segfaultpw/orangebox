@@ -231,7 +231,11 @@ func grammarRun(t *testing.T, cmd string) {
 	// The session rules: the command written to a file as its content, run
 	// as a command, and the file run and moved, with a path the length of
 	// the command picks.
-	driveSession(t, sessionPaths[len(cmd)%len(sessionPaths)], cmd, cmd, true)
+	// In the default run for a third of the commands, chosen by their
+	// length and so the same every time.
+	if *grammarExhaustive || len(cmd)%3 == 0 {
+		driveSession(t, sessionPaths[len(cmd)%len(sessionPaths)], cmd, cmd, true)
+	}
 }
 
 // TestCategoryGrammarNeverPanics runs the rules, without their recovers,
@@ -241,6 +245,7 @@ func grammarRun(t *testing.T, cmd string) {
 // default it takes a fixed sample of both, the same on every run, after
 // grammarRepros; -grammar-exhaustive takes them all.
 func TestCategoryGrammarNeverPanics(t *testing.T) {
+	t.Parallel()
 	stride, walk := 53, 2500
 	if *grammarExhaustive {
 		stride, walk = 1, 120000

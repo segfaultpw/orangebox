@@ -274,6 +274,7 @@ func structuralCases() []structuralCase {
 }
 
 func TestStructuralRules(t *testing.T) {
+	t.Parallel()
 	covered := map[string][2]bool{}
 	for _, tc := range structuralCases() {
 		fs := analyse(t, tc.cmd)
@@ -631,6 +632,7 @@ func FuzzParseShellAndStructural(f *testing.F) {
 // pairs. The expectations follow the rulings, not the output of the code
 // at the time they were written.
 func TestStructuralSeveritySnapshot(t *testing.T) {
+	t.Parallel()
 	const (
 		P  = "pipe-to-shell/high"
 		PM = "pipe-to-shell/medium"

@@ -58,6 +58,7 @@ func readCorpus(t *testing.T, name string, named bool) []corpusLine {
 // full path and requires the named rule among the findings. Every category
 // rule has at least three lines.
 func TestMaliciousCorpusFiresNamedRule(t *testing.T) {
+	t.Parallel()
 	lines := readCorpus(t, "malicious.txt", true)
 	per := map[string]int{}
 	for _, l := range lines {
@@ -92,6 +93,7 @@ func pairsHaveRule(fs []Finding, rule string) bool {
 // TestBenignCorpusHasNothingHighOrAbove runs everyday developer commands
 // through the full path; none may raise a finding at high or above.
 func TestBenignCorpusHasNothingHighOrAbove(t *testing.T) {
+	t.Parallel()
 	lines := readCorpus(t, "benign.txt", false)
 	if len(lines) < 150 {
 		t.Fatalf("benign corpus has %d commands, want at least 150", len(lines))
