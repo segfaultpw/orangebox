@@ -1,9 +1,14 @@
 # Threat model
 
 orangebox keeps a record of what an AI coding agent did, made where the
-agent cannot reach it, and makes any later change to that record
-detectable. It does not block anything: stopping a tool call is the job of
-the harness's own permission system. This document says who orangebox
+agent cannot reach it. An agent running as your user cannot change it at
+all. A process with root, or with the daemon's account, can delete it or
+cut off its newest entries, but cannot change or remove anything in the
+middle of the history without `verify` noticing (unless root recovers an
+old key from the raw disk). Cutting off the newest entries shows only
+against copies of `orangebox head` kept off the machine, and only back to
+the newest copy. orangebox does not block anything: stopping a tool call
+is the job of the harness's own permission system. This document says who orangebox
 defends the record against, what each of them can and cannot do, and which
 limits are accepted.
 
@@ -18,8 +23,8 @@ limits are accepted.
   up to 400 ms for the daemon to confirm the entry. Normally that takes a
   few milliseconds, so a command is on record before it runs, including a
   command that attacks the recorder. Past 400 ms the hook gives up so that
-  the agent is never held up, and the tool runs; the event, if it was sent,
-  is written after the tool may have started. See the accepted limits.
+  the agent is never held up for longer than that, and the tool runs; the
+  event, if it was sent, is written after the tool may have started. See the accepted limits.
 - `orangeboxd` runs as its own system user, `orangebox`. The log lives in
   `/var/lib/orangebox/` (directory `0750`, files `0640`, owner
   `orangebox`), so members of group `orangebox` can read it and only the
@@ -42,8 +47,10 @@ It can:
 - Submit extra events to the intake socket, which accepts any local user.
   Each carries the sender's uid and pid, so a forged event adds noise and
   removes nothing.
-- Delay its own record. By flooding the intake with large messages it can
-  make the daemon take longer than the hook's 400 ms to confirm its next
+- Delay its own record. The daemon reads connections concurrently but
+  writes entries one at a time, so by flooding the intake until entries
+  queue up to be written it can make the daemon take longer than the
+  hook's 400 ms to confirm its next
   event, so that the next command runs before it is on record, or, if the
   hook cannot even send the event in time, is never recorded at all.
 - Flood the intake. Your hooks and the agent share a uid, so the daemon
@@ -160,7 +167,9 @@ later key and none of the earlier ones. The daemon keeps only the key for
 the next entry, and overwrites the key file as soon as an entry is written,
 before it acknowledges the event. (Two exceptions are described in
 [protocol.md](protocol.md#one-connection-one-event): a key file that
-cannot be written, and the moment between a rekey entry and its sync.)
+cannot be written, which leaves the key that sealed an acknowledged entry
+on disk until the next append, and the moment between a rekey entry and
+its sync.)
 
 Whoever takes the key at some moment therefore holds only the key for the
 entry after the newest one. To change an entry already written, they would
@@ -229,11 +238,12 @@ key, because verify cannot know about a key it was never given.
 ## Accepted limits
 
 - **The hook waits at most 400 ms.** Past that it exits 0 and the tool
-  runs, so the agent is never held up. An event already sent is still
-  written, but after the tool may have started; one only partly sent is
-  stored as an unreadable message (harness `unknown`); one that could not
-  be sent at all is lost. The agent can cause this itself by flooding the
-  intake with large messages, which is one reason flooding is made loud:
+  runs, so the agent is never held up for longer than that. An event
+  already sent is still written, but after the tool may have started; one
+  only partly sent is stored as an unreadable message (harness `unknown`);
+  one that could not be sent at all is lost. The agent can cause this
+  itself by flooding the intake until entries queue up to be written,
+  which is one reason flooding is made loud:
   the record of its next command can then come after the command ran, or
   not at all.
 - **Root can cut the tail or replace everything.** The defences are a
@@ -277,11 +287,15 @@ key, because verify cannot know about a key it was never given.
   held, readable by group `orangebox`.
 - **The content of downloaded files is unseen.** The daemon never reads
   your files; it knows only what events tell it.
-- **A failing recorder fails open.** When the daemon is not running, the
-  hook exits 0 silently and the event is lost. Across a restart, systemd
-  keeps the socket open, so an event sent meanwhile waits in its queue and
-  is written once the daemon is back, after the tool has run if that took
-  longer than the hook's 400 ms. A longer outage shows in `verify` as a
+- **A failing recorder fails open.** The intake socket belongs to
+  systemd, and a connection to it starts the daemon if it is not running,
+  so an event sent while the daemon is stopped or restarting waits in the
+  socket's queue and is written once the daemon is up, after the tool has
+  run if that took longer than the hook's 400 ms. The event is lost when
+  the socket unit itself is not listening: stopped, failed, or not yet
+  started because `sudo orangebox init` has not created the key (the unit
+  starts only once `/var/lib/orangebox/seal.key` exists). The hook then
+  exits 0 silently. Time without a running daemon shows in `verify` as a
   gap.
 - **A retention prune by someone holding the current key is
   indistinguishable from a legitimate one.**

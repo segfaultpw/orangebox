@@ -36,9 +36,11 @@ after it has appended the sealed entry to the log file and overwritten the
 key file with the key for the next entry, so a harness that waits for the
 byte before it runs a tool has that tool call on record before it runs.
 Two cases are acknowledged with the entry written but the key file not
-advanced: when writing the key file fails (the daemon logs the error and
-writes the current key again with the next entry), and while a rekey entry
-is not yet synced to disk, during which the key file stays where the rekey
+advanced. When writing the key file fails, the daemon has already advanced
+the key it holds in memory; the error goes to its log, rate limited, and
+the next append writes the key for the entry after that one. Until then
+the key that sealed the acknowledged entry stays on disk. And while a
+rekey entry is not yet synced to disk, the key file stays where the rekey
 entry left it. The log is synced to disk in batches at least every 100 ms;
 a crash of the daemon loses nothing it acknowledged, while a power loss can
 lose up to the last 100 ms.
@@ -61,9 +63,11 @@ agent. The Claude Code hook client, `orangebox hook`, gives reading the
 event from the harness, the connect, the write and the wait for the byte
 400 ms together, so that the process finishes within the 500 ms it promises
 the harness, and on any failure it exits 0 without printing anything.
-Writing the entry usually takes a few milliseconds, but the daemon handles
-messages one at a time, so a burst of large messages from any local
-process can delay the byte past 400 ms. The hook then gives up and the
+Writing the entry usually takes a few milliseconds. The daemon reads
+connections concurrently, so a slow sender does not delay anyone else, but
+a single writer appends the entries one at a time, so a backlog of entries
+to write, from a burst of messages by any local process, can delay the byte
+past 400 ms. The hook then gives up and the
 tool runs: an event already sent is still written, after the tool may have
 started; one only partly sent is stored as a message that is not an
 envelope; one that could not be sent at all is lost. A client that sends

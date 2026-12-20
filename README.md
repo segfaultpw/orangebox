@@ -1,25 +1,28 @@
 # orangebox
 
-A flight recorder for AI coding agents. An aircraft's flight recorder is
-not there to fly the plane; it keeps an account of what happened that
-nobody on board can edit afterwards. orangebox does the same for an agent
-such as Claude Code: every command it runs, every file it writes, every
-prompt and permission decision is written to a local, hash-chained log by a
-daemon running under its own system user. The hook waits up to 400 ms for
-the daemon to confirm the entry, so normally a command is on record before
-it runs; past that the hook gives up, so the agent is never held up, and
-the event, if it was sent, is written after the tool may have started (see
-[Limits](#limits)). The agent works as your user, so it can add to the log
-but cannot change or delete what is in it, and a key that changes with
-every entry makes any later edit detectable, even one made with root,
-unless an old key is recovered from the raw disk (see [Limits](#limits)).
+A flight recorder for AI coding agents. An aircraft's flight recorder is not
+there to fly the plane; it keeps an account of what happened that nobody on
+board can edit afterwards. orangebox does the same for an agent such as
+Claude Code: every command it runs, every file it writes, every prompt and
+permission decision is written to a local, hash-chained log by a daemon
+running under its own system user. The hook waits up to 400 ms for the
+daemon to confirm the entry, so normally a command is on record before it
+runs; past that the hook gives up, so the agent is never held up for longer
+than 400 ms, and the event, if it was sent, is written after the tool may
+have started (see [Limits](#limits)). The agent works as your user, so it
+can add to the log but cannot change or delete what is in it, and a key that
+changes with every entry makes any later edit detectable, even one made with
+root, unless an old key is recovered from the raw disk (see
+[Limits](#limits)).
 
 On top of the record, orangebox looks for dangerous, known-malicious and
 obfuscated activity, decodes what is hidden behind base64, `eval` or nested
 shells, follows a script written in one call and run in a later one, and
 raises alerts on your desktop or through a webhook. It is a paper trail,
-not a gate: it never blocks, slows or changes a tool call. Stopping
-commands stays with the harness's own permission system.
+not a gate: it never denies or alters a tool call, and it holds each call
+only while the hook waits for the daemon, normally a few milliseconds and
+never more than 400 ms. Stopping commands stays with the harness's own
+permission system.
 
 ## What it records
 
@@ -112,12 +115,12 @@ You need it for "orangebox verify". Without it, tampering by a process
 with root cannot be detected. If you lose it, run "sudo orangebox rekey".
 ```
 
-Store the key off the machine now. orangebox does not keep it: the key
-file holds it only until the daemon writes its first entry, and from then
-on holds only keys derived from it, which cannot be turned back into it.
-It is what lets `orangebox verify` tell whether anyone, root included,
-changed the log. Do not keep it in a file the agent can read: with it, someone who
-also gains root could re-sign the whole log.
+Store the key off the machine now. orangebox does not keep it: the key file
+holds it only until the daemon writes its first entry, and from then on
+holds only keys derived from it, which cannot be turned back into it. It is
+what lets `orangebox verify` tell whether anyone, root included, changed the
+log. Do not keep it in a file the agent can read: with it, someone who also
+gains root could re-sign the whole log.
 
 Log out and back in, so your session picks up the group, then check that
 everything is wired:
@@ -227,13 +230,6 @@ checks the whole log: the hash chain, the signatures, and the time gaps. It
 asks for your key without echoing it; `--key-file <path>` reads keys from a
 file instead, one per line, and `--no-key` checks only the hash chain.
 
-Without a terminal: when standard input is not a terminal and neither
-`--key-file` nor `--no-key` is given, `verify` asks for nothing, checks
-only the hash chain, prints `Signatures:  not checked (no key supplied)`
-and exits as a check without a key does: 0 for an intact chain with no
-unclean gaps. A script or cron job must pass
-`--key-file`, or it checks less than it seems to.
-
 ```text
 Hash chain:  OK (38 entries, 2026-12-20 to 2026-12-20)
 History:     starts at seq 1
@@ -242,6 +238,13 @@ Gaps:        none
 Last entry:  38 seconds ago
 ```
 
+Without a terminal: when standard input is not a terminal and neither
+`--key-file` nor `--no-key` is given, `verify` asks for nothing, checks
+only the hash chain, prints `Signatures:  not checked (no key supplied)`
+and exits as a check without a key does: 0 for an intact chain with no
+unclean gaps. A script or cron job must pass `--key-file`, or it checks
+less than it seems to.
+
 The exit status is 0 when the log passed, 1 when it failed, and 2 when it
 passed with warnings: a gap the daemon did not close cleanly (a crash, a
 power loss or a kill), or a rekey that did not take effect. If you have run
@@ -249,7 +252,8 @@ power loss or a kill), or a rekey that did not take effect. If you have run
 every key you hold for the log, in any order. A log cut back to before a
 rekey passes if you leave out the later key, because verify cannot know
 about a key it was never given. When to rekey, and what it does and does
-not protect, is in [docs/threat-model.md](docs/threat-model.md#what-rekey-is-for).
+not protect, is in
+[docs/threat-model.md](docs/threat-model.md#what-rekey-is-for).
 `orangebox verify --dir <copy>` checks a copy of `/var/lib/orangebox` on
 another machine.
 
@@ -348,12 +352,13 @@ each in more depth.
 - **The hook waits at most 400 ms.** Normally the daemon confirms an entry
   within a few milliseconds and the tool runs only after its call is on
   record. Past 400 ms the hook gives up, exits 0 and the tool runs, so the
-  agent is never held up: an event already sent is still written, but after
-  the tool may have started; one only partly sent is stored as an
-  unreadable message; one that could not be sent at all is lost. The agent
-  can cause this itself: flooding the intake with large messages can delay
-  the record of its next command past the time it runs, or keep it out of
-  the log. That is one reason flooding is made loud.
+  agent is never held up for longer than that: an event already sent is
+  still written, but after the tool may have started; one only partly sent
+  is stored as an unreadable message; one that could not be sent at all is
+  lost. The agent can cause this itself: flooding the intake so that
+  entries queue up to be written can delay the record of its next command
+  past the time it runs, or keep it out of the log. That is one reason
+  flooding is made loud.
 - **Root can cut the tail or replace everything.** Replacing the log, or
   cutting it back past a copy of `orangebox head` that already left the
   machine, shows when you compare the copies and run `verify` with every
