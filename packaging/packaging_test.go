@@ -188,8 +188,9 @@ func TestUnitsDeclareRequiredSettings(t *testing.T) {
 			"Group=orangebox",
 			"StateDirectory=orangebox",
 			"StateDirectoryMode=0750",
-			"RuntimeDirectory=orangebox",
-			"RuntimeDirectoryPreserve=yes",
+			"StartLimitIntervalSec=0",
+			"RestartSec=1s",
+			"OOMScoreAdjust=-900",
 			"UMask=0027",
 			"LimitNOFILE=16384",
 			"ProtectSystem=strict",
@@ -748,6 +749,19 @@ func TestArchInstallScriptSaysWhatIsLeft(t *testing.T) {
 	} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("post_remove does not say %q:\n%s", want, out)
+		}
+	}
+	out, err = exec.CommandContext(t.Context(), bash, "-c", "set -e; source arch/orangebox.install; post_upgrade").CombinedOutput()
+	if err != nil {
+		t.Fatalf("post_upgrade: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"sudo systemctl daemon-reload",
+		"sudo systemctl restart orangeboxd.service",
+		"systemctl --user restart orangebox-notify.service",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("post_upgrade does not say %q:\n%s", want, out)
 		}
 	}
 	if !slices.Contains(systemUnits, "orangeboxd.service") || !slices.Equal(userUnits, []string{"orangebox-notify.service"}) {

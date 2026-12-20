@@ -1,8 +1,14 @@
 .PHONY: build test test-load fmt lint check
 
+# -trimpath keeps the builder's paths out of the binaries. They are static
+# and not position independent on purpose: a Go PIE built without cgo asks
+# for the dynamic loader, which reads LD_PRELOAD and LD_LIBRARY_PATH from
+# an environment the agent can set, and the hook and verify run in it.
+BUILD_FLAGS := -trimpath -ldflags "-s -w"
+
 build:
-	CGO_ENABLED=0 go build -o bin/orangebox ./cmd/orangebox
-	CGO_ENABLED=0 go build -o bin/orangeboxd ./cmd/orangeboxd
+	CGO_ENABLED=0 go build $(BUILD_FLAGS) -o bin/orangebox ./cmd/orangebox
+	CGO_ENABLED=0 go build $(BUILD_FLAGS) -o bin/orangeboxd ./cmd/orangeboxd
 
 # go test stops a package after ten minutes unless told otherwise, and
 # internal/detect took nine under the race detector on a GitHub runner.

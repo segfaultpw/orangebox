@@ -35,7 +35,10 @@ prepare() {
 build() {
   cd "$pkgname"
   _goenv
-  local ldflags="-X github.com/segfaultpw/orangebox/internal/version.stamped=$pkgver"
+  # Static and not position independent on purpose, which namcap remarks
+  # on: a Go PIE built without cgo asks for the dynamic loader, which reads
+  # LD_PRELOAD from an environment the agent can set.
+  local ldflags="-s -w -X github.com/segfaultpw/orangebox/internal/version.stamped=$pkgver"
   CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o build/orangebox ./cmd/orangebox
   CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o build/orangeboxd ./cmd/orangeboxd
 }

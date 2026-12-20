@@ -2,6 +2,18 @@ post_install() {
   echo 'Run "sudo orangebox init" to finish setup.'
 }
 
+post_upgrade() {
+  cat <<'MSG'
+pacman restarts no units. The running orangeboxd is still the old one
+until you restart it:
+  sudo systemctl daemon-reload
+  sudo systemctl restart orangeboxd.service
+and, in each desktop session that runs the notifier:
+  systemctl --user daemon-reload
+  systemctl --user restart orangebox-notify.service
+MSG
+}
+
 post_remove() {
   cat <<'MSG'
 pacman stops and disables no units. If orangeboxd ran, stop it and remove

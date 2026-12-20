@@ -6,21 +6,27 @@ After=orangeboxd.socket orangeboxd-alerts.socket
 # Keeps the service from failing in a loop before "sudo orangebox init" has
 # created the key.
 ConditionPathExists=/var/lib/orangebox/seal.key
+# A recorder that stays down records nothing, and the hooks then exit 0
+# without a word. With the default limit, five failed starts in ten
+# seconds, such as while the disk is full, would leave the service and its
+# sockets failed until root acts; without it systemd keeps trying.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
 ExecStart=/usr/bin/orangeboxd
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
+RestartSec=1s
+# Under memory pressure the kernel should pick something else first.
+OOMScoreAdjust=-900
 User=orangebox
 Group=orangebox
 StateDirectory=orangebox
 StateDirectoryMode=0750
-RuntimeDirectory=orangebox
-# The socket units own the socket files in /run/orangebox; removing the
-# directory when the daemon stops would unlink them while the sockets are
-# still listening.
-RuntimeDirectoryPreserve=yes
+# No RuntimeDirectory: /run/orangebox holds only the two sockets, which the
+# socket units create as root and pass in, and it stays root's (see
+# tmpfiles.d/orangebox.conf).
 UMask=0027
 # flood.max_conns_per_uid, 1024 by default, is for each uid: this leaves
 # room for the connections of a dozen uids at their cap, the alert
