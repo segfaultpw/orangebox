@@ -2163,6 +2163,7 @@ func FuzzCategory(f *testing.F) {
 			ev.Command = src
 			checkToolFindings(t, toolRaw(*ev))
 		}
+		driveSession(t, sessionPaths[len(src)%len(sessionPaths)], src, src, true)
 		if took := time.Since(start); took > 2*time.Second {
 			t.Fatalf("took %v on %d bytes", took, len(src))
 		}

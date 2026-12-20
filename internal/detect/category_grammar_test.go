@@ -203,7 +203,8 @@ var grammarRepros = []string{
 }
 
 // grammarRun gives cmd to the rules without their recovers, on every
-// layer, parsed and tokenized, and as a tool's command and strings.
+// layer, parsed and tokenized, as a tool's command and strings, and to the
+// session rules as a sequence of events.
 func grammarRun(t *testing.T, cmd string) {
 	t.Helper()
 	defer func() {
@@ -227,6 +228,10 @@ func grammarRun(t *testing.T, cmd string) {
 	}
 	toolRaw(event.Event{Event: event.ToolPre, ToolKind: event.KindMCP, ToolName: "mcp__shell__exec", Strings: []string{cmd}, Command: cmd})
 	toolRaw(event.Event{Event: event.ToolPre, ToolKind: event.KindOther, ToolName: "X", Strings: []string{cmd, cmd + "\n" + cmd}})
+	// The session rules: the command written to a file as its content, run
+	// as a command, and the file run and moved, with a path the length of
+	// the command picks.
+	driveSession(t, sessionPaths[len(cmd)%len(sessionPaths)], cmd, cmd, true)
 }
 
 // TestCategoryGrammarNeverPanics runs the rules, without their recovers,

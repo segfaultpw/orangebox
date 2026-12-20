@@ -47,6 +47,11 @@ type catState struct {
 	settingsWrite, claudeConfig bool
 	// fail, when set, is told of a rule family that panicked.
 	fail failFunc
+	// sess, when set, is the reading of an event for the session rules:
+	// the commands are then read for the files they run and write, in the
+	// directories this state tracks, and the category rules are not
+	// applied.
+	sess *walk
 }
 
 func newCatState(rs *rules, ind *indicators, n int) *catState {
@@ -288,6 +293,9 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 	for i := range p {
 		views[i] = cs.view(&p[i])
 	}
+	if cs.sess != nil {
+		cs.sess.begin(len(dirs))
+	}
 	start := cs.budgets()
 	left := start
 	for _, d := range dirs {
@@ -299,7 +307,11 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 			cs.command(&views[i])
 			fed = fed || views[i].reads
 		}
-		runFamily(cs.fail, familyPipeline, "", func() { cs.relays(views) })
+		if cs.sess != nil {
+			runFamily(cs.fail, familySession, "", func() { cs.sess.sessionPipeline(cs, views) })
+		} else {
+			runFamily(cs.fail, familyPipeline, "", func() { cs.relays(views) })
+		}
 		now := cs.budgets()
 		left = budgets{globs: min(left.globs, now.globs), patterns: min(left.patterns, now.patterns), expand: min(left.expand, now.expand)}
 	}
@@ -328,6 +340,10 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 func (cs *catState) command(v *view) {
 	if categoryHook != nil {
 		categoryHook(v.base)
+	}
+	if cs.sess != nil {
+		runFamily(cs.fail, familySession, v.base, func() { cs.sess.sessionCommand(cs, v) })
+		return
 	}
 	runFamily(cs.fail, familyPrivilege, v.base, func() { cs.privilege(v) })
 	if v.base == "cd" || v.base == "pushd" || v.base == "popd" {

@@ -283,6 +283,10 @@ func (cs *catState) wget(v *view) {
 // downloaded records a file written by a download and the severity of
 // running it.
 func (cs *catState) downloaded(p string, sev Severity) {
+	if cs.sess != nil {
+		cs.sess.wrote(cs, p, sev, false)
+		return
+	}
 	if p != "" {
 		// Keyed by the resolved path and by the name as written, so that a
 		// run where the directory is unknown still matches by name.
@@ -323,6 +327,10 @@ func (cs *catState) pipedOutputs(p []view) {
 		for _, o := range outs {
 			if fetched {
 				cs.downloaded(o, sev)
+			}
+			if decoding && cs.sess != nil {
+				cs.sess.wrote(cs, o, 0, true)
+				continue
 			}
 			if decoding {
 				cs.decoded[cs.cleanRun(o)] = true

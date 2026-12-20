@@ -179,6 +179,12 @@ func categoryInto(rs *rules, l Layer, s Script, ind *indicators, fail failFunc) 
 	}
 	cs := newCatState(rs, ind, len(l.Text))
 	cs.parents, cs.seeds, cs.fail = s.parents, s.seeds, fail
+	cs.read(s)
+	runFamily(fail, familyHooks, "", func() { rs.hookSwitch(l.Text, cs.settingsWrite || cs.claudeConfig) })
+}
+
+// read gives cs the pipelines of s in order, each placed in its scope.
+func (cs *catState) read(s Script) {
 	loops, joins := s.loops, s.joins
 	placed := len(s.meta) == len(s.Pipelines)
 	for i, p := range s.Pipelines {
@@ -196,7 +202,6 @@ func categoryInto(rs *rules, l Layer, s Script, ind *indicators, fail failFunc) 
 		}
 		cs.pipeline(p, m, placed)
 	}
-	runFamily(fail, familyHooks, "", func() { rs.hookSwitch(l.Text, cs.settingsWrite || cs.claudeConfig) })
 }
 
 // hookSwitch reports the setting that turns off every hook: tamper when
