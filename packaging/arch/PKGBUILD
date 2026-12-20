@@ -43,7 +43,7 @@ build() {
 check() {
   cd "$pkgname"
   _goenv
-  go test ./...
+  go test -short ./...
 }
 
 package() {

@@ -1,4 +1,4 @@
-.PHONY: build test fmt lint check
+.PHONY: build test test-load fmt lint check
 
 build:
 	CGO_ENABLED=0 go build -o bin/orangebox ./cmd/orangebox
@@ -11,9 +11,17 @@ TEST_TIMEOUT ?= 30m
 # The daemon is not built with the race detector, and some tests of
 # internal/detect check the time of the analysis against the daemon's
 # budgets only without it, so that package runs a second time without it.
+#
+# The load tests flood a daemon and write gigabytes to the temporary
+# directory, which is memory where /tmp is a tmpfs. They are skipped by
+# -short, which test passes; test-load runs everything, and wants TMPDIR on
+# a disk.
 test:
+	go test -short -race -timeout $(TEST_TIMEOUT) ./...
+	go test -short -timeout $(TEST_TIMEOUT) ./internal/detect/
+
+test-load:
 	go test -race -timeout $(TEST_TIMEOUT) ./...
-	go test -timeout $(TEST_TIMEOUT) ./internal/detect/
 
 # The directories of the module's packages, which is what go vet, the
 # linter and go test read. gofmt on "." would also walk gitignored scratch
