@@ -106,13 +106,19 @@ func category(l Layer, s Script) []Finding { return categoryWith(l, s, builtinIn
 // The input is attacker-controlled and one faulty rule must not erase what
 // the others found, so each rule family runs under a recover of its own.
 // A panic costs the findings that family had still to make on the command
-// it was reading, and what it would have recorded there for later rules:
-// a download or a decoded file that a later command runs, a settings file
-// written, which the hook setting rule asks about. The other families and
-// the commands after it are still read. One analysis-error finding at high
-// names the first family that failed and carries the panic value. A panic outside the families, in the reading of
-// the commands themselves, is recovered too; it ends the layer and keeps
-// the findings made before it.
+// it was reading, and what it would have recorded there for later rules
+// and other families: a download or a decoded file that a later command
+// runs (cs.downloads, cs.decoded), a socket descriptor a later command
+// duplicates (cs.sockets), a directory made that tells a setgid chmod on
+// a directory from one on a file (cs.mkdirs), a settings file written or
+// settings given to claude, which the hook setting rule asks about
+// (cs.settingsWrite, cs.claudeConfig), and the mark that the command
+// reads a file, which later stages of its pipeline send on (view.reads).
+// The other families and the commands after it are still read. One
+// analysis-error finding at high names the first family that failed and
+// carries the panic value. A panic outside the families, in the reading
+// of the commands themselves, is recovered too; it ends the layer and
+// keeps the findings made before it.
 func categoryWith(l Layer, s Script, ind *indicators) (out []Finding) {
 	rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
 	var failed *Finding

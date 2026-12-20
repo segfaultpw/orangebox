@@ -209,9 +209,64 @@ func addDirs(dst, more []string) []string {
 	return out
 }
 
+// boundDirs keeps the candidate directories of one command within
+// maxPathLen bytes together, the bound on a single one, so that resolving
+// a command's paths costs no more with several candidates than with one.
+// The longest give way first and are read as unknown: nothing watched has
+// a long path.
+func boundDirs(dirs []string) []string {
+	total := 0
+	for _, d := range dirs {
+		total += len(d)
+	}
+	if total <= maxPathLen {
+		return dirs
+	}
+	kept := append([]string(nil), dirs...)
+	for total > maxPathLen {
+		long := 0
+		for i, d := range kept {
+			if len(d) > len(kept[long]) {
+				long = i
+			}
+		}
+		total -= len(kept[long])
+		kept[long] = ""
+	}
+	var out []string
+	unknown := false
+	for _, d := range kept {
+		if d == "" {
+			if unknown {
+				continue
+			}
+			unknown = true
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
+// budgets are the allowances of a layer that reading a command spends.
+type budgets struct {
+	globs, patterns, expand int
+}
+
+func (cs *catState) budgets() budgets {
+	return budgets{globs: cs.globs.left, patterns: cs.patternBytes, expand: cs.expand}
+}
+
+func (cs *catState) setBudgets(b budgets) {
+	cs.globs.left, cs.patternBytes, cs.expand = b.globs, b.patterns, b.expand
+}
+
 // pipeline reads one pipeline placed as m says. The rules that resolve a
 // relative path run once for each directory the pipeline may be in, and
-// the most severe finding of each rule is the one kept.
+// the most severe finding of each rule is the one kept. What is true of
+// the command whatever the directory happens once: its assignments are
+// applied after the last candidate, and the budgets are charged what the
+// most expensive candidate spent, so that a command costs the same
+// allowance however many directories it is tried in.
 func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 	cs.meta = m
 	dirs := unknownDirs
@@ -228,20 +283,29 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 			break
 		}
 	}
+	dirs = boundDirs(dirs)
 	views := make([]view, len(p))
 	for i := range p {
 		views[i] = cs.view(&p[i])
 	}
+	start := cs.budgets()
+	left := start
 	for _, d := range dirs {
+		cs.setBudgets(start)
 		cs.cwd = d
 		fed := false
 		for i := range views {
 			views[i].fed = fed
 			cs.command(&views[i])
-			cs.assign(views[i].c)
 			fed = fed || views[i].reads
 		}
 		runFamily(cs.fail, familyPipeline, "", func() { cs.relays(views) })
+		now := cs.budgets()
+		left = budgets{globs: min(left.globs, now.globs), patterns: min(left.patterns, now.patterns), expand: min(left.expand, now.expand)}
+	}
+	cs.setBudgets(left)
+	for i := range views {
+		cs.assign(views[i].c)
 	}
 	if placed && len(p) == 1 && !m.sub && !m.async {
 		switch views[0].base {
@@ -347,8 +411,8 @@ func (cs *catState) join(j scopeJoin) {
 // list, run in base: a literal absolute or ~ argument sets it, and a
 // relative one is joined to base. From an unknown base that leaves the
 // relative path itself, the known end of the directory, until .. takes it
-// back out. An expansion or "-" makes the directory unknown, as does a
-// path longer than any the rules read.
+// back out; from a home directory .. leaves it. An expansion or "-" makes
+// the directory unknown, as does a path longer than any the rules read.
 func (cs *catState) chdir(v *view, base string) string {
 	_, ops := scanArgs(v.c.Args, optSpec{})
 	var c string
@@ -364,6 +428,11 @@ func (cs *catState) chdir(v *view, base string) string {
 		if c == "." || c == ".." || strings.HasPrefix(c, "../") {
 			return ""
 		}
+	case base[0] == '~':
+		// The home directory is resolved before the path is joined: from
+		// it one .. leads to /home and two to the root. Where the home is
+		// cannot be known, and this is where one usually is.
+		c = canonical(path.Join("/home/u"+base[1:], ops[0]))
 	default:
 		c = canonical(path.Join(base, ops[0]))
 	}

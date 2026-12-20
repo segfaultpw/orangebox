@@ -714,6 +714,7 @@ func spellsRecorder(p string) bool {
 		// closed turns false at a bracket that is never closed: nothing
 		// after it is one either, and looking again would cost a scan each.
 		closed := brackets
+		var ps patternScan
 		for i := 0; i <= len(p); i++ {
 			if i == len(p) || p[i] == '|' {
 				if ok && n >= minSpelled {
@@ -727,13 +728,13 @@ func spellsRecorder(p string) bool {
 				if !closed {
 					break
 				}
-				if end := bracketEnd(p, i); end > i {
+				if end := ps.bracketEnd(p, i); end > i {
 					i = end - 1
 					continue
 				}
 				closed = false
 			case '(':
-				if end := flagGroupEnd(p, i); end > i {
+				if end := ps.flagGroupEnd(p, i); end > i {
 					i = end - 1
 					continue
 				}
@@ -768,11 +769,27 @@ func spellsRecorder(p string) bool {
 	return false
 }
 
+// patternScan is what one left to right reading of a process pattern has
+// learned about the closers ahead. A search that found none is not made
+// again from a later place: without this every bracket holding an open
+// class, and every group opening a name, would search to the end of the
+// pattern, a quadratic reading.
+type patternScan struct {
+	// noClass[k] is set once no closer of the class kind classKinds[k], as
+	// in ":]", is left ahead; noName once no > is.
+	noClass [len(classKinds)]bool
+	noName  bool
+}
+
+// classKinds are the characters that open a class inside a bracket
+// expression, as in [:alpha:], [.a.] and [=a=].
+const classKinds = ":.="
+
 // bracketEnd returns the index past the bracket expression that opens at
 // p[i], or i when it is never closed. A ] right after the opening, or
 // after its ^, is a member, a backslash takes the next character with it,
 // and a class such as [:alpha:] has a ] of its own.
-func bracketEnd(p string, i int) int {
+func (ps *patternScan) bracketEnd(p string, i int) int {
 	j := i + 1
 	if j < len(p) && p[j] == '^' {
 		j++
@@ -780,20 +797,21 @@ func bracketEnd(p string, i int) int {
 	if j < len(p) && p[j] == ']' {
 		j++
 	}
-	// classes turns false at a class that is never closed, for the same
-	// reason as closed in spellsRecorder.
-	classes := true
 	for j < len(p) {
 		switch {
 		case p[j] == ']':
 			return j + 1
 		case p[j] == '\\':
 			j++
-		case classes && p[j] == '[' && j+1 < len(p) && strings.IndexByte(":.=", p[j+1]) >= 0:
+		case p[j] == '[' && j+1 < len(p):
+			kind := strings.IndexByte(classKinds, p[j+1])
+			if kind < 0 || ps.noClass[kind] {
+				break
+			}
 			if k := strings.Index(p[j+2:], p[j+1:j+2]+"]"); k >= 0 {
 				j += k + 3
 			} else {
-				classes = false
+				ps.noClass[kind] = true
 			}
 		}
 		j++
@@ -804,7 +822,7 @@ func bracketEnd(p string, i int) int {
 // flagGroupEnd returns the index past a group opening at p[i] that sets
 // flags and matches nothing, such as (?i), or past the flags of one that
 // goes on, such as (?i: or (?P<name>; i when p[i] opens any other group.
-func flagGroupEnd(p string, i int) int {
+func (ps *patternScan) flagGroupEnd(p string, i int) int {
 	j := i + 1
 	if j >= len(p) || p[j] != '?' {
 		return i
@@ -814,9 +832,13 @@ func flagGroupEnd(p string, i int) int {
 		j++
 	}
 	if j < len(p) && p[j] == '<' {
+		if ps.noName {
+			return i
+		}
 		if k := strings.IndexByte(p[j:], '>'); k >= 0 {
 			return j + k + 1
 		}
+		ps.noName = true
 		return i
 	}
 	for j < len(p) && (p[j] == '-' || p[j]|0x20 >= 'a' && p[j]|0x20 <= 'z') {

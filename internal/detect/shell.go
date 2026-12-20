@@ -452,11 +452,21 @@ func (b *builder) opaque(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 	return append(p, cmd)
 }
 
-// nested adds the statements found anywhere inside n as pipelines.
+// nested adds the statements found anywhere inside n as pipelines. Those
+// of a substitution in a word that belongs to n itself, such as the word
+// of a case or the list of a for loop, run in a subshell and get a scope of
+// their own, as substitutions in a command's words do.
 func (b *builder) nested(n syntax.Node) {
 	syntax.Walk(n, func(x syntax.Node) bool {
-		if st, ok := x.(*syntax.Stmt); ok {
-			b.stmt(st)
+		switch y := x.(type) {
+		case *syntax.Stmt:
+			b.stmt(y)
+			return false
+		case *syntax.CmdSubst:
+			b.substitution(y.Stmts)
+			return false
+		case *syntax.ProcSubst:
+			b.substitution(y.Stmts)
 			return false
 		}
 		return true

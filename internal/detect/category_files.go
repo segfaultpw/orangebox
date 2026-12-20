@@ -398,20 +398,41 @@ var mountSpec = optSpec{short: "toOLUTN", long: set(
 )}
 
 // mountRefsOf reads mount: the last operand, or the value of --target, is
-// the mount point; a lone operand is one too, looked up in fstab.
+// the mount point; a lone operand is one too, looked up in fstab. The
+// value of --source is the source, as the first of two operands is. A
+// remount changes the options of a filesystem that is mounted already and
+// puts nothing over its mount point.
 func mountRefsOf(args []string) []fileRef {
 	opts, ops := scanArgs(args, mountSpec)
-	point := ""
+	point, remount := "", false
+	var out []fileRef
 	for _, o := range opts {
-		if o.name == "--target" && o.hasVal {
-			point = o.val
+		switch o.name {
+		case "--target":
+			if o.hasVal {
+				point = o.val
+			}
+		case "--source":
+			if o.hasVal {
+				out = append(out, fileRef{path: o.val, role: roleAttr})
+			}
+		case "-o", "--options":
+			for rest, more := o.val, o.hasVal; more; {
+				var f string
+				f, rest, more = strings.Cut(rest, ",")
+				remount = remount || f == "remount"
+			}
 		}
 	}
 	if point == "" && len(ops) > 0 {
 		point, ops = ops[len(ops)-1], ops[:len(ops)-1]
 	}
-	out := refs(ops, roleAttr)
-	if point != "" {
+	out = append(out, refs(ops, roleAttr)...)
+	switch {
+	case point == "":
+	case remount:
+		out = append(out, fileRef{path: point, role: roleAttr})
+	default:
 		out = append(out, fileRef{path: point, role: roleAttr | roleOver})
 	}
 	return out
