@@ -417,6 +417,7 @@ func BuiltinRules() []RuleInfo {
 		{"log-corrupt", Critical, "At start the last entry of the log could not be used."},
 		{"torn-tail", Low, "At start the log ended in an incomplete line, as a crash leaves it."},
 		{"key-recovered", Low, "At start the key file was one entry behind the log, as a crash leaves it, and was advanced."},
+		{"alert-subscribers-full", High, "A subscriber to the alert stream was refused because its uid, or the stream, had no slot left; the desktop notifier may be shut out."},
 	}
 }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"os"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -20,15 +22,26 @@ const (
 	prepareForSleep = logindManager + ".PrepareForSleep"
 	sleepRetryMin   = time.Second
 	sleepRetryMax   = 60 * time.Second
-	busCallTimeout  = 5 * time.Second
+	// sleepStable is how long a subscription must last for the backoff to
+	// start again from sleepRetryMin, so a bus that accepts and drops at
+	// once is not tried every second.
+	sleepStable    = 30 * time.Second
+	busCallTimeout = 5 * time.Second
+	// suspendSyncLimit bounds the wait for the suspend entry to be on disk
+	// before the delay lock is let go.
+	suspendSyncLimit = 2 * time.Second
 )
 
-// sleepSource delivers logind's PrepareForSleep signals: true before the
-// machine sleeps, false after it wakes.
+// sleepSource is logind as the daemon uses it.
 type sleepSource interface {
-	// subscribe connects and returns the signals. The channel is closed
-	// when the connection ends or ctx is done.
+	// subscribe connects and returns the PrepareForSleep signals: true
+	// before the machine sleeps, false after it wakes. The channel is
+	// closed when the connection ends or ctx is done.
 	subscribe(ctx context.Context) (<-chan bool, error)
+	// inhibit takes a delay lock on sleep, which logind waits for, up to
+	// its InhibitDelayMaxSec, before the machine sleeps; closing it lets
+	// the machine go.
+	inhibit(ctx context.Context) (io.Closer, error)
 }
 
 // logindSource is the sleepSource of the system bus.
@@ -97,6 +110,29 @@ func nameOwner(ctx context.Context, conn *dbus.Conn) (string, error) {
 	return owner, nil
 }
 
+func (logindSource) inhibit(ctx context.Context) (io.Closer, error) {
+	conn, err := dbus.ConnectSystemBus(dbus.WithContext(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("connect to the system bus: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if !conn.SupportsUnixFDs() {
+		return nil, errors.New("the system bus connection cannot pass file descriptors")
+	}
+	ctx, cancel := context.WithTimeout(ctx, busCallTimeout)
+	defer cancel()
+	var fd dbus.UnixFD
+	err = conn.Object(logindName, logindPath).CallWithContext(ctx, logindManager+".Inhibit", 0,
+		"sleep", "orangebox", "record the suspend marker", "delay").Store(&fd)
+	if err != nil {
+		return nil, fmt.Errorf("take a delay lock on sleep: %w", err)
+	}
+	if fd < 0 {
+		return nil, errors.New("take a delay lock on sleep: logind gave no file descriptor")
+	}
+	return os.NewFile(uintptr(fd), "logind-delay-lock"), nil
+}
+
 // sleepValue reads a PrepareForSleep signal from owner.
 func sleepValue(s *dbus.Signal, owner string) (sleeping, ok bool) {
 	if s.Sender != owner || s.Path != logindPath || s.Name != prepareForSleep || len(s.Body) != 1 {
@@ -106,31 +142,36 @@ func sleepValue(s *dbus.Signal, owner string) (sleeping, ok bool) {
 	return sleeping, ok
 }
 
-// watchSleep appends a suspend entry before the machine sleeps and a
-// resume entry after it wakes, until ctx is done. When logind cannot be
-// reached it says so once and tries again with a backoff from retry up to
-// sleepRetryMax; recording does not depend on it.
-func watchSleep(ctx context.Context, src sleepSource, out chan<- store.Draft, retry time.Duration, logger *log.Logger) {
-	wait := retry
+// sleepWatch appends a suspend entry before the machine sleeps and a
+// resume entry after it wakes. It holds a delay lock on sleep while the
+// machine is awake, and lets it go once the suspend entry is on disk. When
+// logind cannot be reached, or the lock cannot be had, it says so once and
+// carries on; recording does not depend on it.
+type sleepWatch struct {
+	src           sleepSource
+	out           chan<- sideDraft
+	log           *log.Logger
+	retry, stable time.Duration
+
+	lock       io.Closer
+	lockFailed bool
+}
+
+func (w *sleepWatch) run(ctx context.Context) {
+	defer w.release()
+	wait := w.retry
 	down := false
 	for {
-		ch, err := src.subscribe(ctx)
+		ch, err := w.src.subscribe(ctx)
 		if err == nil {
-			if down {
-				logger.Printf("watching logind for suspend and resume again")
-				down = false
+			start := time.Now()
+			w.hold(ctx)
+			if !w.follow(ctx, ch) {
+				return
 			}
-			wait = retry
-			for sleeping := range ch {
-				k := entry.KindResume
-				if sleeping {
-					k = entry.KindSuspend
-				}
-				select {
-				case out <- store.Draft{Kind: k}:
-				case <-ctx.Done():
-					return
-				}
+			w.release()
+			if time.Since(start) >= w.stable {
+				down, wait = false, w.retry
 			}
 			err = errors.New("the connection to the system bus closed")
 		}
@@ -138,7 +179,7 @@ func watchSleep(ctx context.Context, src sleepSource, out chan<- store.Draft, re
 			return
 		}
 		if !down {
-			logger.Printf("cannot watch logind for suspend and resume, trying again: %v", err)
+			w.log.Printf("cannot watch logind for suspend and resume, trying again: %v", err)
 			down = true
 		}
 		t := time.NewTimer(wait)
@@ -149,6 +190,79 @@ func watchSleep(ctx context.Context, src sleepSource, out chan<- store.Draft, re
 		case <-t.C:
 		}
 		wait = nextSleepRetry(wait)
+	}
+}
+
+// follow records the signals of one subscription until it ends, and
+// reports false if ctx ended it.
+func (w *sleepWatch) follow(ctx context.Context, ch <-chan bool) bool {
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case sleeping, ok := <-ch:
+			switch {
+			case !ok:
+				return true
+			case sleeping:
+				w.record(ctx, entry.KindSuspend, true)
+				w.release()
+			default:
+				w.record(ctx, entry.KindResume, false)
+				w.hold(ctx)
+			}
+		}
+	}
+}
+
+// hold takes the delay lock unless it is held.
+func (w *sleepWatch) hold(ctx context.Context) {
+	if w.lock != nil {
+		return
+	}
+	lock, err := w.src.inhibit(ctx)
+	if err != nil {
+		if !w.lockFailed && ctx.Err() == nil {
+			w.log.Printf("cannot delay sleep to record the suspend marker, recording it without: %v", err)
+			w.lockFailed = true
+		}
+		return
+	}
+	w.lock = lock
+}
+
+func (w *sleepWatch) release() {
+	if w.lock != nil {
+		_ = w.lock.Close()
+		w.lock = nil
+	}
+}
+
+// record hands the entry of kind k to the pipeline and, with synced set,
+// waits until it is appended and on disk, for at most suspendSyncLimit.
+func (w *sleepWatch) record(ctx context.Context, k entry.Kind, synced bool) {
+	sd := sideDraft{Draft: store.Draft{Kind: k}}
+	if synced {
+		sd.synced = make(chan error, 1)
+	}
+	select {
+	case w.out <- sd:
+	case <-ctx.Done():
+		return
+	}
+	if !synced {
+		return
+	}
+	t := time.NewTimer(suspendSyncLimit)
+	defer t.Stop()
+	select {
+	case err := <-sd.synced:
+		if err != nil {
+			w.log.Printf("the %s entry may not be on disk before the machine sleeps: %v", k, err)
+		}
+	case <-t.C:
+		w.log.Printf("the %s entry was not on disk within %v; letting the machine sleep", k, suspendSyncLimit)
+	case <-ctx.Done():
 	}
 }
 

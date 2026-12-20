@@ -71,7 +71,7 @@ func TestAlertReachesSubscriberAndWebhook(t *testing.T) {
 	if p := conn.Body.Peer; p == nil || p.PID != int32(os.Getpid()) || p.UID != uint32(os.Getuid()) {
 		t.Fatalf("notifier_connect peer %+v", p)
 	}
-	if r := i.CLI("status"); !strings.Contains(r.Stdout, "ok    notifier    attached since ") {
+	if r := i.CLI("status"); !strings.Contains(r.Stdout, "ok    notifier    1 notifier attached, as of ") {
 		t.Fatalf("status:\n%s", r.Stdout)
 	}
 
@@ -204,5 +204,125 @@ func TestNotifyExitsCleanlyWithoutDaemon(t *testing.T) {
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("orangebox notify after SIGINT: %v\n%s", err, stderr.String())
+	}
+}
+
+// TestRefusedSubscriberIsReported: a process of the user that takes every
+// subscription its uid may have shuts the real notifier out, and that is a
+// finding streamed to those attached, posted to the webhook and listed by
+// orangebox alerts; orangebox notify says why it is refused, and status
+// tells how many are attached for the uid.
+func TestRefusedSubscriberIsReported(t *testing.T) {
+	var mu sync.Mutex
+	var posted []notify.Alert
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var a notify.Alert
+		if err := json.NewDecoder(r.Body).Decode(&a); err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		posted = append(posted, a)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	i := Prepare(t, fmt.Sprintf("[webhook]\nurl = %q\n", srv.URL))
+	i.Restart()
+	alertsSock := filepath.Join(i.RunDir, "alerts.sock")
+	var squat []*net.UnixConn
+	for range 4 {
+		c, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: alertsSock, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		squat = append(squat, c)
+	}
+	i.WaitFor("notifier_connect", func() bool { return len(ofKind(i.Log(), entry.KindNotifierConnect)) == 1 })
+
+	notifier := exec.CommandContext(context.Background(), OrangeboxBin, "notify", "--config", i.ConfigPath) //nolint:gosec // the binary TestMain built
+	notifier.Env = append(notifier.Environ(), "DBUS_SESSION_BUS_ADDRESS=unix:path="+filepath.Join(i.RunDir, "no-session-bus"))
+	var notifierErr syncBuffer
+	notifier.Stdout, notifier.Stderr = &notifierErr, &notifierErr
+	if err := notifier.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- notifier.Wait() }()
+	t.Cleanup(func() {
+		_ = notifier.Process.Kill()
+		if err := <-exited; err != nil {
+			t.Logf("orangebox notify: %v", err)
+		}
+	})
+	i.WaitFor("the notifier to be refused", func() bool {
+		return strings.Contains(notifierErr.String(), "the daemon refused the connection to "+alertsSock+": too many alert subscribers are attached; check orangebox status")
+	})
+	if strings.Contains(notifierErr.String(), "connected to") || strings.Contains(notifierErr.String(), "lost the connection") {
+		t.Fatalf("a refused connection was told as a made one: %q", notifierErr.String())
+	}
+	var found []store.Record
+	i.WaitFor("the finding", func() bool {
+		found = nil
+		for _, r := range ofKind(i.Log(), entry.KindFinding) {
+			if strings.Contains(string(r.Body.Data), `"rule":"alert-subscribers-full"`) {
+				found = append(found, r)
+			}
+		}
+		return len(found) == 1
+	})
+	want := fmt.Sprintf("(uid %d, pid %d) was refused: its uid holds 4 of the 4 subscriptions one uid may have", os.Getuid(), notifier.Process.Pid)
+	if !strings.Contains(string(found[0].Body.Data), want) || !strings.Contains(string(found[0].Body.Data), `"severity":"high"`) {
+		t.Fatalf("finding %s, want %q", found[0].Body.Data, want)
+	}
+
+	// Those attached are told, and so is the webhook.
+	if err := squat[0].SetReadDeadline(time.Now().Add(readyTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(squat[0]).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read the alert stream: %v", err)
+	}
+	var streamed notify.Alert
+	if err := json.Unmarshal(line, &streamed); err != nil || streamed.Finding.Rule != "alert-subscribers-full" || streamed.Seq != found[0].Body.Seq {
+		t.Fatalf("streamed %s (%v)", line, err)
+	}
+	i.WaitFor("the webhook", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(posted) == 1 && posted[0].Finding.Rule == "alert-subscribers-full"
+	})
+	if r := i.CLI("alerts"); r.Code != 0 || !strings.Contains(r.Stdout, "alert-subscribers-full") {
+		t.Fatalf("alerts: %d\n%s%s", r.Code, r.Stdout, r.Stderr)
+	}
+
+	// The connects held back are on record once their window ends, and
+	// status points at the uid that holds four.
+	deadline := time.Now().Add(3 * readyTimeout)
+	var status string
+	for {
+		status = i.CLI("status").Stdout
+		if strings.Contains(status, "ok    notifier    4 notifiers attached, as of ") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status:\n%s", status)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !strings.Contains(status, fmt.Sprintf("; 4 notifiers attached for uid %d, one may be something other than orangebox notify", os.Getuid())) {
+		t.Fatalf("status:\n%s", status)
+	}
+	if err := notifier.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-exited; err != nil {
+		t.Fatalf("orangebox notify: %v\n%s", err, notifierErr.String())
+	}
+	exited <- nil
+	i.Stop()
+	if rep := i.Verify(); !rep.OK() {
+		t.Fatalf("verify: %+v", rep)
 	}
 }

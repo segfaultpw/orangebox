@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -169,7 +170,94 @@ type chainItem struct {
 type logScan struct {
 	window   []chainItem
 	last     *store.Record
-	notifier *store.Record // the newest notifier_connect, notifier_disconnect or daemon_start
+	notifier notifierScan
+}
+
+// notifierScan is what the notifier check reads: the newest of
+// notifier_connect, notifier_disconnect and daemon_start, and for each uid
+// the number of its subscribers attached by its newest notifier entry
+// since the newest daemon_start.
+type notifierScan struct {
+	newest *store.Record
+	byUID  map[uint32]int
+	// done says nothing older can change the above: a daemon_start was
+	// read, or the uids found account for everything attached.
+	done bool
+}
+
+// notifierData is the data the daemon writes with each notifier_connect and
+// notifier_disconnect: the subscribers of the entry's uid and of all uids
+// attached after its event. Entries written before these fields existed
+// have neither.
+type notifierData struct {
+	Attached      *int `json:"attached"`
+	AttachedTotal *int `json:"attached_total"`
+}
+
+func readNotifierData(rec *store.Record) (notifierData, bool) {
+	var d notifierData
+	if json.Unmarshal(rec.Body.Data, &d) != nil || d.Attached == nil || d.AttachedTotal == nil {
+		return notifierData{}, false
+	}
+	return d, true
+}
+
+// segmentNotifiers is the notifier part of one segment, read forwards.
+type segmentNotifiers struct {
+	newest   *store.Record
+	byUID    map[uint32]int
+	sawStart bool
+}
+
+func (sn *segmentNotifiers) add(r *store.Record) {
+	switch r.Body.Kind {
+	case entry.KindDaemonStart:
+		sn.newest, sn.byUID, sn.sawStart = r, map[uint32]int{}, true
+	case entry.KindNotifierConnect, entry.KindNotifierDisconnect:
+		sn.newest = r
+		if d, ok := readNotifierData(r); ok && r.Body.Peer != nil {
+			if sn.byUID == nil {
+				sn.byUID = map[uint32]int{}
+			}
+			sn.byUID[r.Body.Peer.UID] = *d.Attached
+		}
+	}
+}
+
+// merge takes in an older segment's part, as segments are read newest
+// first.
+func (n *notifierScan) merge(sn segmentNotifiers) {
+	if n.done {
+		return
+	}
+	if n.newest == nil {
+		n.newest = sn.newest
+	}
+	for uid, a := range sn.byUID {
+		if _, ok := n.byUID[uid]; !ok {
+			if n.byUID == nil {
+				n.byUID = map[uint32]int{}
+			}
+			n.byUID[uid] = a
+		}
+	}
+	switch {
+	case sn.sawStart:
+		n.done = true
+	case n.newest != nil && n.newest.Body.Kind == entry.KindDaemonStart:
+		n.done = true
+	case n.newest != nil:
+		d, ok := readNotifierData(n.newest)
+		if !ok {
+			n.done = true
+			break
+		}
+		sum := 0
+		for _, a := range n.byUID {
+			sum += a
+		}
+		n.done = sum >= *d.AttachedTotal
+	}
 }
 
 // checkLog returns the log, notifier, last entry and chain checks. It reads
@@ -195,9 +283,9 @@ func scanLog(dir string) (logScan, error) {
 	}
 	for i := len(segs) - 1; i >= 0; i-- {
 		var (
-			ring     []chainItem
-			last     *store.Record
-			notifier *store.Record
+			ring      []chainItem
+			last      *store.Record
+			notifiers segmentNotifiers
 		)
 		keep := func(it chainItem) {
 			ring = append(ring, it)
@@ -212,10 +300,7 @@ func scanLog(dir string) (logScan, error) {
 				r := rec
 				r.Line.Body, r.Body.Norm, r.Body.Raw = nil, nil, nil
 				last = &r
-				switch rec.Body.Kind {
-				case entry.KindNotifierConnect, entry.KindNotifierDisconnect, entry.KindDaemonStart:
-					notifier = &r
-				}
+				notifiers.add(&r)
 			}
 			keep(it)
 			return true
@@ -234,10 +319,8 @@ func scanLog(dir string) (logScan, error) {
 		if sc.last == nil {
 			sc.last = last
 		}
-		if sc.notifier == nil {
-			sc.notifier = notifier
-		}
-		if sc.notifier != nil && len(sc.window) >= chainWindow {
+		sc.notifier.merge(notifiers)
+		if sc.notifier.done && len(sc.window) >= chainWindow {
 			break
 		}
 	}
@@ -246,21 +329,42 @@ func scanLog(dir string) (logScan, error) {
 
 // notifierCheck reads the newest of notifier_connect, notifier_disconnect
 // and daemon_start. A connection does not outlive the daemon, so a connect
-// before the newest daemon_start no longer counts.
-func notifierCheck(rec *store.Record) check {
+// before the newest daemon_start no longer counts. The newest notifier
+// entry tells how many subscribers are attached in all; a uid with more
+// than one is pointed out, since the second may not be orangebox notify
+// but something that holds a slot.
+func notifierCheck(n notifierScan) check {
 	ch := check{name: "notifier"}
+	rec := n.newest
 	if rec == nil {
 		ch.text = "no notifier has connected"
 		return ch
 	}
 	at := fmt.Sprintf("%s (seq %s)", localTime(rec.Body.TS), thousands(rec.Body.Seq))
-	switch rec.Body.Kind {
-	case entry.KindNotifierConnect:
-		ch.ok, ch.text = true, "attached since "+at
-	case entry.KindNotifierDisconnect:
-		ch.text = "the notifier disconnected at " + at
-	default:
+	if rec.Body.Kind == entry.KindDaemonStart {
 		ch.text = "no notifier has connected since the daemon started at " + at
+		return ch
+	}
+	d, ok := readNotifierData(rec)
+	switch {
+	case !ok && rec.Body.Kind == entry.KindNotifierConnect:
+		ch.ok, ch.text = true, "attached since "+at
+		return ch
+	case !ok || *d.AttachedTotal <= 0:
+		ch.text = "the notifier disconnected at " + at
+		return ch
+	}
+	ch.ok = true
+	ch.text = count(uint64(*d.AttachedTotal), "notifier", "notifiers") + " attached, as of " + at
+	uids := make([]uint32, 0, len(n.byUID))
+	for uid, a := range n.byUID {
+		if a > 1 {
+			uids = append(uids, uid)
+		}
+	}
+	slices.Sort(uids)
+	for _, uid := range uids {
+		ch.text += fmt.Sprintf("; %d notifiers attached for uid %d, one may be something other than orangebox notify", n.byUID[uid], uid)
 	}
 	return ch
 }

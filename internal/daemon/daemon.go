@@ -254,8 +254,8 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 			d.process(r)
 		case drafts := <-d.obsOut:
 			d.appendAll(drafts)
-		case dr := <-d.side:
-			d.append(dr)
+		case sd := <-d.side:
+			d.appendSide(sd)
 		case <-skipT.C:
 			telling = false
 		case <-hb.C:
@@ -319,8 +319,8 @@ func (d *Daemon) drain() {
 			d.process(r)
 		case drafts := <-d.obsOut:
 			d.appendAll(drafts)
-		case dr := <-d.side:
-			d.append(dr)
+		case sd := <-d.side:
+			d.appendSide(sd)
 		case <-done:
 			return
 		}

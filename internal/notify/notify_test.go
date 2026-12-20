@@ -221,44 +221,74 @@ func TestNotifyFiltersAndFormats(t *testing.T) {
 		t.Fatalf("notifications = %+v", got[2:])
 	}
 	waitFor(t, "the summaries", func() bool { return len(s.shown()) == 7 })
+	// A summary repeats the first alert of its group, the one already
+	// shown, with the count in the title.
 	got = s.shown()[5:]
-	var summaries []string
-	for _, n := range got {
-		summaries = append(summaries, n.title+" | "+n.body[strings.LastIndexByte(n.body, '\n')+1:])
+	wantSummaries := []shown{
+		{title: "orangebox: high pipe-to-shell (x3)", body: want[0].body},
+		{title: "orangebox: critical oversight-tamper (x2)", body: "again", critical: true},
 	}
-	if !reflect.DeepEqual(summaries, []string{
-		"orangebox: high pipe-to-shell | Raised 3 times within 0.4 seconds.",
-		"orangebox: critical oversight-tamper | Raised 2 times within 0.4 seconds.",
-	}) {
-		t.Fatalf("summaries = %q", summaries)
-	}
-	if !got[1].critical {
-		t.Fatal("the summary of critical alerts is not critical")
+	if !reflect.DeepEqual(got, wantSummaries) {
+		t.Fatalf("summaries = %+v\nwant %+v", got, wantSummaries)
 	}
 }
 
 func TestFormatBoundsTitleAndBody(t *testing.T) {
 	long := strings.Repeat("<&>\u00e9", 400)
 	title, body := format(Alert{
-		SessionID: "s", CWD: long, Summary: long,
+		SessionID: "s", CWD: "/home/dev/proj", Summary: long, Count: 12,
 		Finding: detect.Finding{Rule: "rule<&>" + long, Severity: detect.Critical, Message: long},
-	}, time.Minute)
+	})
 	if len(title) > titleMax || !utf8.ValidString(title) || strings.ContainsAny(title, "<&>") {
 		t.Fatalf("title %d bytes: %q", len(title), title)
 	}
-	if !strings.HasPrefix(title, "orangebox: critical rule") {
-		t.Fatalf("title = %q", title)
+	if !strings.HasPrefix(title, "orangebox: critical rule") || !strings.HasSuffix(title, " (x12)") {
+		t.Fatalf("title = %q, want the count kept at its end", title)
 	}
 	if len(body) > bodyMax || !utf8.ValidString(body) || strings.ContainsAny(body, "<>") {
 		t.Fatalf("body %d bytes: %q", len(body), body)
 	}
-	if i := strings.LastIndexByte(body, '&'); i >= 0 && !strings.Contains(body[i:], ";") {
-		t.Fatalf("body ends in a cut entity: %q", body[i:])
+	parts := strings.Split(body, "\n")
+	// A long message and a long summary leave the directory its place.
+	if len(parts) != 3 || parts[2] != "/home/dev/proj" {
+		t.Fatalf("body parts %q", parts)
+	}
+	for _, p := range parts {
+		if len(p) > bodyPartMax {
+			t.Fatalf("part of %d bytes", len(p))
+		}
+		if i := strings.LastIndexByte(p, '&'); i >= 0 && !strings.Contains(p[i:], ";") {
+			t.Fatalf("part ends in a cut entity: %q", p[i:])
+		}
 	}
 	for _, r := range body {
 		if r != '\n' && (r < 0x20 || r == 0x7f) {
 			t.Fatalf("body holds a control character %q", r)
 		}
+	}
+}
+
+func TestFormatNeutralisesHostileRuleText(t *testing.T) {
+	for _, rule := range []string{
+		`<a href="https://evil.example/">click</a>`,
+		`<img src="file:///etc/passwd">`,
+		"\x1b]8;;https://evil.example/\x1b\\link\x1b]8;;\x1b\\",
+		"x\x07\x9b2J\u202ey",
+	} {
+		title, body := format(Alert{Finding: detect.Finding{Rule: rule, Severity: detect.High, Message: rule}})
+		if strings.ContainsAny(title, "<>&\x1b\x07\u202e") || strings.ContainsRune(title, 0x9b) {
+			t.Errorf("%q: title %q", rule, title)
+		}
+		if strings.ContainsAny(body, "<>\x1b\x07\u202e") || strings.ContainsRune(body, 0x9b) {
+			t.Errorf("%q: body %q", rule, body)
+		}
+		if !strings.HasPrefix(title, "orangebox: high ") {
+			t.Errorf("%q: title %q", rule, title)
+		}
+	}
+	title, _ := format(Alert{Finding: detect.Finding{Rule: "\x1b]8;;https://evil.example/\x1b\\link", Severity: detect.High}})
+	if title != `orangebox: high \u001b]8;;https://evil.example/\u001b\link` {
+		t.Fatalf("title = %q", title)
 	}
 }
 
@@ -386,5 +416,41 @@ func TestRetryingSender(t *testing.T) {
 	}
 	if calls != 3 || len(inner.shown()) != 2 {
 		t.Fatalf("connect called %d times, %d shown", calls, len(inner.shown()))
+	}
+}
+
+func TestNotifyReconnectsAfterAnOverlongLine(t *testing.T) {
+	path := socketPath(t)
+	fd := listenAt(t, path)
+	s := &fakeSender{}
+	r := startRun(t, Options{Socket: path, Min: detect.High, Sender: s})
+	c := fd.accept()
+	go func() { _, _ = c.Write(append([]byte(strings.Repeat("x", lineMax+10)), '\n')) }()
+	// The notifier closes the connection that sent it, and connects again.
+	c2 := fd.accept()
+	sendAlert(t, c2, Alert{Seq: 2, Finding: detect.Finding{Rule: "r", Severity: detect.High, Message: "after"}})
+	waitFor(t, "the alert on the new connection", func() bool { return len(s.shown()) == 1 })
+	if !strings.Contains(r.logs.String(), "lost the connection to "+path+": bufio.Scanner: token too long") {
+		t.Fatalf("log = %q", r.logs.String())
+	}
+}
+
+func TestNotifySaysWhenTheDaemonRefusesIt(t *testing.T) {
+	path := socketPath(t)
+	fd := listenAt(t, path)
+	r := startRun(t, Options{Socket: path, Min: detect.High, Sender: &fakeSender{}})
+	// Two refusals, then a connection that is kept.
+	for range 2 {
+		_ = fd.accept().Close()
+	}
+	c := fd.accept()
+	sendAlert(t, c, Alert{Seq: 1, Finding: detect.Finding{Rule: "r", Severity: detect.Info}})
+	waitFor(t, "the connection to be announced", func() bool { return strings.Contains(r.logs.String(), "connected to ") })
+	logs := r.logs.String()
+	if n := strings.Count(logs, "the daemon refused the connection to "+path+": too many alert subscribers are attached; check orangebox status"); n != 1 {
+		t.Fatalf("%d refusal lines, want one for the streak: %q", n, logs)
+	}
+	if strings.Contains(logs, "lost the connection") || strings.Count(logs, "connected to ") != 1 {
+		t.Fatalf("a refused connection was told as a lost one: %q", logs)
 	}
 }

@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -34,9 +36,15 @@ const (
 	retryMax     = 30 * time.Second
 	// lineMax bounds one line of the stream; the daemon's alerts are far
 	// smaller, see Alert.Bounded.
-	lineMax     = 1 << 20
-	titleMax    = 120
-	bodyMax     = 600
+	lineMax  = 1 << 20
+	titleMax = 120
+	bodyMax  = 600
+	// bodyPartMax is the share of each of the three parts of the body,
+	// with the two line breaks between them.
+	bodyPartMax = (bodyMax - 2) / 3
+	// acceptGrace is how long a connection must stay open, with no data,
+	// to count as accepted by the daemon.
+	acceptGrace = time.Second
 	dedupGroups = 4096
 )
 
@@ -108,22 +116,40 @@ type notifier struct {
 // connects again when the connection ends, until ctx is done.
 func (n *notifier) follow(ctx context.Context, alerts chan<- Alert) {
 	wait := retryMin
-	down := false
+	down, refused := false, false
 	for {
 		var dl net.Dialer
 		c, err := dl.DialContext(ctx, "unix", n.o.Socket)
 		if err == nil {
-			n.o.Log.Printf("connected to %s", n.o.Socket)
-			down = false
 			start := time.Now()
-			n.read(ctx, c, alerts)
+			var accepted atomic.Bool
+			announce := func() {
+				if !accepted.Swap(true) {
+					n.o.Log.Printf("connected to %s", n.o.Socket)
+				}
+			}
+			// The daemon closes a connection it refuses at once, so the
+			// connection counts as made once data comes or it stays open.
+			grace := time.AfterFunc(acceptGrace, announce)
+			err := n.read(ctx, c, alerts, announce)
+			grace.Stop()
 			if ctx.Err() != nil {
 				return
 			}
-			n.o.Log.Printf("lost the connection to %s", n.o.Socket)
+			switch {
+			case accepted.Load():
+				down, refused = false, false
+				if err != nil {
+					n.o.Log.Printf("lost the connection to %s: %v", n.o.Socket, err)
+				} else {
+					n.o.Log.Printf("lost the connection to %s", n.o.Socket)
+				}
+			case !refused:
+				n.o.Log.Printf("the daemon refused the connection to %s: too many alert subscribers are attached; check orangebox status", n.o.Socket)
+				refused = true
+			}
 			// A daemon that restarts under socket activation is reachable
-			// again at once. One that keeps closing the connection, as it
-			// does when too many subscribers are connected, gets the
+			// again at once. One that keeps closing the connection gets the
 			// backoff instead of a busy loop.
 			if time.Since(start) >= retryMax {
 				wait = retryMin
@@ -149,12 +175,14 @@ func (n *notifier) follow(ctx context.Context, alerts chan<- Alert) {
 	}
 }
 
-// read decodes the alerts of one connection until it ends.
-func (n *notifier) read(ctx context.Context, c net.Conn, alerts chan<- Alert) {
+// read decodes the alerts of one connection until it ends, and calls
+// announce when the first data arrives. It returns why the stream ended,
+// nil for an orderly close.
+func (n *notifier) read(ctx context.Context, c net.Conn, alerts chan<- Alert, announce func()) error {
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()
 	defer func() { _ = c.Close() }()
-	sc := bufio.NewScanner(c)
+	sc := bufio.NewScanner(firstData{r: c, announce: announce})
 	sc.Buffer(make([]byte, 0, 4096), lineMax)
 	ignored := false
 	for sc.Scan() {
@@ -169,9 +197,24 @@ func (n *notifier) read(ctx context.Context, c net.Conn, alerts chan<- Alert) {
 		select {
 		case alerts <- a:
 		case <-ctx.Done():
-			return
+			return nil
 		}
 	}
+	return sc.Err()
+}
+
+// firstData calls announce when its reader first gives data.
+type firstData struct {
+	r        io.Reader
+	announce func()
+}
+
+func (f firstData) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if n > 0 {
+		f.announce()
+	}
+	return n, err
 }
 
 func (n *notifier) take(a Alert, now time.Time) {
@@ -184,7 +227,7 @@ func (n *notifier) take(a Alert, now time.Time) {
 }
 
 func (n *notifier) show(a Alert) {
-	title, body := format(a, n.o.Dedup)
+	title, body := format(a)
 	err := n.o.Sender.Notify(title, body, a.Finding.Severity >= detect.Critical)
 	switch {
 	case err != nil && !n.failing:
@@ -202,36 +245,37 @@ var markup = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 // plain first, because an agent controls most of it. Notification servers
 // may read the body as markup, so its markup characters are escaped; the
 // title is plain text by the specification, so they are dropped from it.
-func format(a Alert, window time.Duration) (title, body string) {
+// The count of a summary is in the title, and each part of the body has
+// its own share of bodyMax, so no part can push another out.
+func format(a Alert) (title, body string) {
+	suffix := ""
+	if a.Count > 1 {
+		suffix = " (x" + strconv.Itoa(a.Count) + ")"
+	}
 	title = "orangebox: " + a.Finding.Severity.String() + " " + a.Finding.Rule
 	title = Truncate(strings.Map(func(r rune) rune {
 		if r == '<' || r == '>' || r == '&' {
 			return -1
 		}
 		return r
-	}, plain(title)), titleMax)
-	var lines []string
+	}, plain(title)), titleMax-len(suffix)) + suffix
+	var parts []string
 	for _, s := range []string{a.Finding.Message, a.Summary, a.CWD} {
 		if s != "" {
-			lines = append(lines, plain(s))
+			parts = append(parts, cutEscaped(markup.Replace(plain(s)), bodyPartMax))
 		}
 	}
-	if a.Count > 1 {
-		lines = append(lines, fmt.Sprintf("Raised %d times within %s.", a.Count, seconds(window)))
-	}
-	body = Truncate(markup.Replace(strings.Join(lines, "\n")), bodyMax)
-	// Every & left is the start of an entity, which the cut may have split.
-	if i := strings.LastIndexByte(body, '&'); i >= 0 && !strings.Contains(body[i:], ";") {
-		body = body[:i]
-	}
-	return title, body
+	return title, strings.Join(parts, "\n")
 }
 
-func seconds(d time.Duration) string {
-	if d == time.Second {
-		return "1 second"
+// cutEscaped cuts s, whose only & are the starts of entities, to at most n
+// bytes without splitting a character or an entity.
+func cutEscaped(s string, n int) string {
+	s = Truncate(s, n)
+	if i := strings.LastIndexByte(s, '&'); i >= 0 && !strings.Contains(s[i:], ";") {
+		s = s[:i]
 	}
-	return strconv.FormatFloat(d.Seconds(), 'f', -1, 64) + " seconds"
+	return s
 }
 
 // plain makes s safe to show on one line, as the orangebox command line

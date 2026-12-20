@@ -49,6 +49,10 @@ type webhook struct {
 	client *http.Client
 	waits  []time.Duration
 	pause  time.Duration
+	// proxy is the client's choice of proxy; proxyTold is the scheme and
+	// host it was last told for.
+	proxy     func(*http.Request) (*url.URL, error)
+	proxyTold string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -75,12 +79,17 @@ type queuedAlert struct {
 	a     Alert
 }
 
-func newWebhook(logger *log.Logger) *webhook {
+// newWebhook returns a webhook whose requests go through the proxy that
+// proxy picks, as http.ProxyFromEnvironment does for an operator behind a
+// proxy.
+func newWebhook(logger *log.Logger, proxy func(*http.Request) (*url.URL, error)) *webhook {
 	ctx, cancel := context.WithCancel(context.Background())
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxResponseHeaderBytes = responseMax
+	tr.Proxy = proxy
 	return &webhook{
-		log: logger,
+		log:   logger,
+		proxy: proxy,
 		client: &http.Client{
 			Transport: tr,
 			Timeout:   webhookTimeout,
@@ -144,6 +153,7 @@ func (w *webhook) run() {
 		w.mu.Unlock()
 		w.reportDrops()
 		if ok {
+			w.tellProxy(q.url)
 			w.deliver(q.url, q.a)
 			continue
 		}
@@ -170,10 +180,32 @@ func (w *webhook) stop(limit time.Duration) {
 		w.log.Printf("webhook: the sender did not stop within %v", limit)
 	}
 	w.mu.Lock()
-	n := w.queue.len()
+	n := w.queue.len() + w.dedup.Pending()
 	w.mu.Unlock()
 	if n > 0 {
-		w.log.Printf("webhook: %d queued alerts were not sent because the daemon is stopping", n)
+		w.log.Printf("webhook: %d alerts, queued or held as summaries of repeats, were not sent because the daemon is stopping", n)
+	}
+}
+
+// tellProxy says once for each webhook host which proxy its requests go
+// through, if any, so that a proxy set in the environment is no surprise.
+// It is called before the worker runs and then by the worker only.
+func (w *webhook) tellProxy(rawURL string) {
+	u, err := url.Parse(rawURL)
+	if rawURL == "" || err != nil || u.Host == "" {
+		return
+	}
+	host := u.Scheme + "://" + u.Host
+	if host == w.proxyTold {
+		return
+	}
+	w.proxyTold = host
+	p, err := w.proxy(&http.Request{URL: u})
+	switch {
+	case err != nil:
+		w.log.Printf("webhook: the proxy settings of the environment do not apply to %s: %v", host, err)
+	case p != nil:
+		w.log.Printf("webhook: requests to %s go through the proxy %s, set in the environment", host, redactURL(p.String()))
 	}
 }
 

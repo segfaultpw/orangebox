@@ -6,7 +6,9 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -67,7 +69,7 @@ type webhookUnderTest struct {
 func startWebhook(t *testing.T) *webhookUnderTest {
 	t.Helper()
 	logs := &syncBuffer{}
-	w := newWebhook(log.New(logs, "", 0))
+	w := newWebhook(log.New(logs, "", 0), http.ProxyFromEnvironment)
 	w.waits = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
 	w.pause = 10 * time.Millisecond
 	go w.run()
@@ -135,8 +137,8 @@ func TestWebhookDedupCollapsesWithCount(t *testing.T) {
 	waitUntil(t, "the summary", func() bool { return len(srv.requests()) == 4 })
 	time.Sleep(window + 100*time.Millisecond)
 	got = srv.requests()
-	if len(got) != 4 || got[3].alert.Seq != 21 || got[3].alert.Count != 4 {
-		t.Fatalf("requests = %+v, want one summary of the session s1 with count 4", got)
+	if len(got) != 4 || got[3].alert.Seq != 10 || got[3].alert.Finding.Severity != detect.High || got[3].alert.Count != 4 {
+		t.Fatalf("requests = %+v, want one summary of the session s1: its first alert with count 4", got)
 	}
 }
 
@@ -291,11 +293,14 @@ func TestWebhookStopIsBounded(t *testing.T) {
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { close(release) })
 	logs := &syncBuffer{}
-	w := newWebhook(log.New(logs, "", 0))
+	w := newWebhook(log.New(logs, "", 0), http.ProxyFromEnvironment)
 	go w.run()
-	for i := range 5 {
+	for i := range 3 {
 		w.offer(hookAlert(uint64(10+i), "r", "s", detect.High), srv.URL, detect.High, 0)
 	}
+	// Two repeats held for a summary count among those not sent.
+	w.offer(hookAlert(20, "q", "s", detect.High), srv.URL, detect.High, time.Hour)
+	w.offer(hookAlert(21, "q", "s", detect.High), srv.URL, detect.High, time.Hour)
 	waitUntil(t, "the first request", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -306,7 +311,7 @@ func TestWebhookStopIsBounded(t *testing.T) {
 	if took := time.Since(start); took > alertsStopLimit {
 		t.Fatalf("stop took %v", took)
 	}
-	if got := logs.String(); !strings.Contains(got, "webhook: 4 queued alerts were not sent because the daemon is stopping") || strings.Contains(got, "not delivered") {
+	if got := logs.String(); !strings.Contains(got, "webhook: 4 alerts, queued or held as summaries of repeats, were not sent because the daemon is stopping") || strings.Contains(got, "not delivered") {
 		t.Fatalf("log = %q", got)
 	}
 }
@@ -365,5 +370,45 @@ func TestRedactURL(t *testing.T) {
 		if got := redactURL(in); got != want {
 			t.Errorf("redactURL(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestWebhookTellsTheProxyOnce(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.URL.String())
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(proxy.Close)
+	proxyURL, err := url.Parse(strings.Replace(proxy.URL, "http://", "http://ops:hunter4@", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuffer{}
+	w := newWebhook(log.New(logs, "", 0), http.ProxyURL(proxyURL))
+	w.tellProxy("http://hooks.invalid/x?token=t")
+	go w.run()
+	t.Cleanup(func() { w.stop(alertsStopLimit) })
+	for i := range 2 {
+		w.offer(hookAlert(uint64(10+i), "r"+strconv.Itoa(i), "s", detect.High), "http://hooks.invalid/x?token=t", detect.High, 0)
+	}
+	waitUntil(t, "both alerts at the proxy", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(seen) == 2
+	})
+	mu.Lock()
+	first := seen[0]
+	mu.Unlock()
+	if first != "POST http://hooks.invalid/x?token=t" {
+		t.Fatalf("the proxy saw %q", first)
+	}
+	got := logs.String()
+	want := "webhook: requests to http://hooks.invalid go through the proxy " + proxy.URL + ", set in the environment\n"
+	if got != want {
+		t.Fatalf("log = %q, want %q", got, want)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -163,6 +164,34 @@ func TestAlertForUsesTheTriggeringEvent(t *testing.T) {
 	}
 }
 
+// notifierCounts adds up, from the notifier entries of recs, the connects
+// and disconnects of each kind, folded ones included, and returns the data
+// of the newest.
+func notifierCounts(t *testing.T, recs []store.Record) (connects, disconnects int, newest notifierData, n int) {
+	t.Helper()
+	for _, rec := range recs {
+		if rec.Body.Kind != entry.KindNotifierConnect && rec.Body.Kind != entry.KindNotifierDisconnect {
+			continue
+		}
+		var d notifierData
+		dec := json.NewDecoder(bytes.NewReader(rec.Body.Data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&d); err != nil {
+			t.Fatalf("%s entry %d data %s: %v", rec.Body.Kind, rec.Body.Seq, rec.Body.Data, err)
+		}
+		if rec.Body.Kind == entry.KindNotifierConnect {
+			connects++
+		} else {
+			disconnects++
+		}
+		connects += d.FoldedConnects
+		disconnects += d.FoldedDisconnects
+		newest = d
+		n++
+	}
+	return connects, disconnects, newest, n
+}
+
 func TestConnectAndDisconnectAreLogged(t *testing.T) {
 	e := newEnv(t)
 	e.setup = func(d *Daemon) { d.noticeEvery = 2 * time.Second }
@@ -170,18 +199,28 @@ func TestConnectAndDisconnectAreLogged(t *testing.T) {
 	me := entry.Peer{UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), PID: int32(os.Getpid())}
 	c, _ := r.subscribe()
 	conn := lastOfKind(t, r.records(), entry.KindNotifierConnect)
-	if conn.Body.Peer == nil || *conn.Body.Peer != me || len(conn.Body.Data) != 0 {
-		t.Fatalf("notifier_connect peer %+v data %s, want %+v", conn.Body.Peer, conn.Body.Data, me)
+	if conn.Body.Peer == nil || *conn.Body.Peer != me {
+		t.Fatalf("notifier_connect peer %+v, want %+v", conn.Body.Peer, me)
+	}
+	if got := dataMap(t, conn); !reflect.DeepEqual(got, map[string]any{
+		"attached": float64(1), "attached_total": float64(1), "folded_connects": float64(0), "folded_disconnects": float64(0),
+	}) {
+		t.Fatalf("notifier_connect data %v", got)
 	}
 	_ = c.Close()
 	r.waitFor("notifier_disconnect", func() bool { return countKind(r.records(), entry.KindNotifierDisconnect) == 1 })
-	if disc := lastOfKind(t, r.records(), entry.KindNotifierDisconnect); disc.Body.Peer == nil || *disc.Body.Peer != me {
+	disc := lastOfKind(t, r.records(), entry.KindNotifierDisconnect)
+	if disc.Body.Peer == nil || *disc.Body.Peer != me {
 		t.Fatalf("notifier_disconnect peer %+v", disc.Body.Peer)
 	}
+	if _, _, d, _ := notifierCounts(t, []store.Record{disc}); d.Attached != 0 || d.AttachedTotal != 0 {
+		t.Fatalf("notifier_disconnect data %+v", d)
+	}
 
-	// Connecting again and again within one window records one more entry
-	// when the window ends, for the newest connection's state, with the
-	// rest folded into its count.
+	// Connecting again and again within one window: a few entries at once,
+	// the rest folded, and the newest state recorded when the window ends.
+	// Every connect and disconnect can be counted from the log, and the
+	// newest entry says nothing is attached.
 	time.Sleep(2100 * time.Millisecond)
 	before := len(r.records())
 	for range 5 {
@@ -191,15 +230,16 @@ func TestConnectAndDisconnectAreLogged(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 		_ = c.Close()
+		time.Sleep(20 * time.Millisecond)
 	}
-	r.waitFor("the folded entry", func() bool { return len(r.records()) >= before+3 })
+	r.waitFor("every connect and disconnect on record", func() bool {
+		cs, ds, _, _ := notifierCounts(t, r.records()[before:])
+		return cs == 5 && ds == 5
+	})
 	time.Sleep(300 * time.Millisecond)
-	got := r.records()[before:]
-	if k := kinds(got); !reflect.DeepEqual(k, []entry.Kind{entry.KindNotifierConnect, entry.KindNotifierDisconnect, entry.KindNotifierDisconnect}) {
-		t.Fatalf("kinds = %v", k)
-	}
-	if len(got[0].Body.Data) != 0 || len(got[1].Body.Data) != 0 || !reflect.DeepEqual(dataMap(t, got[2]), map[string]any{"folded": float64(7)}) {
-		t.Fatalf("data %s, %s, %s", got[0].Body.Data, got[1].Body.Data, got[2].Body.Data)
+	cs, ds, newest, n := notifierCounts(t, r.records()[before:])
+	if cs != 5 || ds != 5 || n > noticeBurst+1 || newest.Attached != 0 || newest.AttachedTotal != 0 {
+		t.Fatalf("%d connects and %d disconnects in %d entries, newest %+v; kinds %v", cs, ds, n, newest, kinds(r.records()[before:]))
 	}
 
 	// A subscriber still connected when the daemon stops is recorded as
@@ -211,84 +251,208 @@ func TestConnectAndDisconnectAreLogged(t *testing.T) {
 	if k := kinds(recs[len(recs)-2:]); !reflect.DeepEqual(k, []entry.Kind{entry.KindNotifierDisconnect, entry.KindDaemonStop}) {
 		t.Fatalf("last kinds = %v", k)
 	}
+	if _, _, d, _ := notifierCounts(t, recs[len(recs)-2:len(recs)-1]); d.AttachedTotal != 0 {
+		t.Fatalf("last notifier entry %+v", d)
+	}
+}
+
+func decodeNotice(t *testing.T, dr store.Draft) notifierData {
+	t.Helper()
+	var d notifierData
+	if err := json.Unmarshal(dr.Data, &d); err != nil {
+		t.Fatalf("data %s: %v", dr.Data, err)
+	}
+	return d
 }
 
 func TestNoticeLimiter(t *testing.T) {
 	l := noticeLimiter{every: 10 * time.Second}
 	t0 := time.Unix(1000, 0)
 	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
-	user := &entry.Peer{UID: 1000, GID: 1000, PID: 1}
+	peer := func(uid uint32, pid int32) *entry.Peer { return &entry.Peer{UID: uid, GID: uid, PID: pid} }
 	type step struct {
 		kind entry.Kind
 		peer *entry.Peer
 		sec  int
-		rec  bool
+		// want is the data of the entry recorded at once, nil for none.
+		want *notifierData
 	}
-	other := &entry.Peer{UID: 1001, GID: 1001, PID: 9}
+	c, d := entry.KindNotifierConnect, entry.KindNotifierDisconnect
 	for i, s := range []step{
-		{entry.KindNotifierConnect, user, 0, true},
-		{entry.KindNotifierDisconnect, user, 1, true},
-		{entry.KindNotifierConnect, user, 2, false},
-		{entry.KindNotifierConnect, other, 2, true},
-		{entry.KindNotifierDisconnect, user, 3, false},
-		{entry.KindNotifierConnect, &entry.Peer{UID: 1000, GID: 1000, PID: 2}, 4, false},
+		// Two subscribers of one uid, interleaved.
+		{c, peer(1000, 1), 0, &notifierData{1, 1, 0, 0}},
+		{c, peer(1000, 2), 1, nil},
+		{d, peer(1000, 1), 2, &notifierData{1, 1, 1, 0}},
+		{d, peer(1000, 2), 3, &notifierData{0, 0, 0, 0}},
+		{c, peer(1000, 3), 4, &notifierData{1, 1, 0, 0}},
+		// The burst is used up: even a change between none and some waits.
+		{d, peer(1000, 3), 5, nil},
+		{c, peer(1000, 4), 6, nil},
+		{c, peer(1001, 9), 6, &notifierData{1, 2, 0, 0}},
 	} {
 		dr, ok := l.note(s.kind, s.peer, at(s.sec))
-		if ok != s.rec {
-			t.Fatalf("step %d: recorded %v, want %v", i, ok, s.rec)
+		if ok != (s.want != nil) {
+			t.Fatalf("step %d: recorded %v", i, ok)
 		}
-		if ok && (dr.Kind != s.kind || dr.Peer != s.peer || len(dr.Data) != 0) {
-			t.Fatalf("step %d: draft %+v", i, dr)
+		if ok && (dr.Kind != s.kind || dr.Peer != s.peer || decodeNotice(t, dr) != *s.want) {
+			t.Fatalf("step %d: draft %s %+v %s, want %+v", i, dr.Kind, dr.Peer, dr.Data, *s.want)
 		}
+	}
+	if n := l.attachedOf(peer(1000, 0)); n != 1 {
+		t.Fatalf("attachedOf(1000) = %d", n)
 	}
 	if drafts, next := l.due(at(9), false); len(drafts) != 0 || !next.Equal(at(10)) {
 		t.Fatalf("due before the window ends: %+v %v", drafts, next)
 	}
 	drafts, next := l.due(at(10), false)
-	if len(drafts) != 1 || drafts[0].Kind != entry.KindNotifierConnect || drafts[0].Peer.PID != 2 || string(drafts[0].Data) != `{"folded":2}` || !next.IsZero() {
+	if len(drafts) != 1 || drafts[0].Kind != c || drafts[0].Peer.PID != 4 || !next.IsZero() ||
+		decodeNotice(t, drafts[0]) != (notifierData{Attached: 1, AttachedTotal: 2, FoldedDisconnects: 1}) {
 		t.Fatalf("due at the end of the window: %+v %v", drafts, next)
 	}
-	// The entry at the end of the window opened a new one, with the
-	// connect already used.
-	if _, ok := l.note(entry.KindNotifierConnect, user, at(11)); ok {
-		t.Fatal("a second connect within the new window was recorded")
-	}
-	if dr, ok := l.note(entry.KindNotifierDisconnect, user, at(12)); !ok || string(dr.Data) != `{"folded":1}` {
+	// The last subscriber of uid 1000 goes: recorded at once in the new
+	// window.
+	if dr, ok := l.note(d, peer(1000, 4), at(11)); !ok || decodeNotice(t, dr) != (notifierData{0, 1, 0, 0}) {
 		t.Fatalf("disconnect in the new window: %+v %v", dr, ok)
 	}
-	// A shutdown takes everything that is pending.
-	if _, ok := l.note(entry.KindNotifierConnect, other, at(13)); !ok {
-		t.Fatal("a connect in a new window of another user was not recorded")
-	}
-	l.note(entry.KindNotifierConnect, other, at(13))
-	if drafts, _ := l.due(at(13), true); len(drafts) != 1 || drafts[0].Peer != other {
+	// A shutdown takes everything that is held back.
+	l.note(c, peer(1001, 10), at(12))
+	if drafts, _ := l.due(at(12), true); len(drafts) != 1 || drafts[0].Peer.PID != 10 || decodeNotice(t, drafts[0]) != (notifierData{2, 2, 0, 0}) {
 		t.Fatalf("due at shutdown: %+v", drafts)
 	}
-	// Idle users are forgotten.
+	// Idle users are forgotten; attached counts are kept while attached.
+	l.note(d, peer(1001, 9), at(13))
+	l.note(d, peer(1001, 10), at(13))
 	l.due(at(100), false)
-	if len(l.byUID) != 0 {
-		t.Fatalf("%d users remembered", len(l.byUID))
+	if len(l.byUID) != 0 || len(l.attached) != 0 || l.total != 0 {
+		t.Fatalf("byUID %v attached %v total %d", l.byUID, l.attached, l.total)
 	}
-	// A peer that could not be read is limited as one.
-	if _, ok := l.note(entry.KindNotifierConnect, nil, at(200)); !ok {
+	// A peer that could not be read is counted as one uid.
+	if _, ok := l.note(c, nil, at(200)); !ok {
 		t.Fatal("unknown peer not recorded")
 	}
-	if _, ok := l.note(entry.KindNotifierConnect, nil, at(201)); ok {
-		t.Fatal("unknown peers not limited")
+	if _, ok := l.note(c, nil, at(201)); ok || l.attachedOf(nil) != 2 {
+		t.Fatalf("unknown peers: attached %d", l.attachedOf(nil))
+	}
+}
+
+// TestNoticeLimiterTotalsAreRecoverable: whatever the order of connects
+// and disconnects, the log adds up to every one of them, and its newest
+// entries tell what is attached.
+func TestNoticeLimiterTotalsAreRecoverable(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	for round := range 200 {
+		l := noticeLimiter{every: 10 * time.Second}
+		now := time.Unix(1000, 0)
+		attached := map[uint32]int{}
+		wantC, wantD := map[uint32]int{}, map[uint32]int{}
+		var out []store.Draft
+		for range 60 {
+			uid := uint32(1000 + rng.IntN(2))
+			k := entry.KindNotifierConnect
+			if attached[uid] > 0 && (attached[uid] >= 3 || rng.IntN(2) == 0) {
+				k = entry.KindNotifierDisconnect
+			}
+			if k == entry.KindNotifierConnect {
+				attached[uid]++
+				wantC[uid]++
+			} else {
+				attached[uid]--
+				wantD[uid]++
+			}
+			now = now.Add(time.Duration(rng.IntN(3000)) * time.Millisecond)
+			if dr, ok := l.note(k, &entry.Peer{UID: uid}, now); ok {
+				out = append(out, dr)
+			}
+			drafts, _ := l.due(now, false)
+			out = append(out, drafts...)
+		}
+		drafts, _ := l.due(now, true)
+		out = append(out, drafts...)
+		gotC, gotD := map[uint32]int{}, map[uint32]int{}
+		newest := map[uint32]notifierData{}
+		for _, dr := range out {
+			d := decodeNotice(t, dr)
+			if dr.Kind == entry.KindNotifierConnect {
+				gotC[dr.Peer.UID]++
+			} else {
+				gotD[dr.Peer.UID]++
+			}
+			gotC[dr.Peer.UID] += d.FoldedConnects
+			gotD[dr.Peer.UID] += d.FoldedDisconnects
+			newest[dr.Peer.UID] = d
+		}
+		total := 0
+		for uid, n := range attached {
+			total += n
+			if newest[uid].Attached != n {
+				t.Fatalf("round %d: uid %d has %d attached, its newest entry says %+v", round, uid, n, newest[uid])
+			}
+		}
+		if !reflect.DeepEqual(gotC, wantC) || !reflect.DeepEqual(gotD, wantD) {
+			t.Fatalf("round %d: connects %v disconnects %v, want %v %v", round, gotC, gotD, wantC, wantD)
+		}
+		if last := decodeNotice(t, out[len(out)-1]); last.AttachedTotal != total {
+			t.Fatalf("round %d: newest entry %+v, %d attached in all", round, last, total)
+		}
+	}
+}
+
+func TestRefusalLimiter(t *testing.T) {
+	l := refusalLimiter{every: 60 * time.Second}
+	t0 := time.Unix(1000, 0)
+	at := func(s int) time.Time { return t0.Add(time.Duration(s) * time.Second) }
+	user := &entry.Peer{UID: 1000, GID: 1000, PID: 42}
+	message := func(dr store.Draft) string {
+		t.Helper()
+		var f detect.Finding
+		if err := json.Unmarshal(dr.Data, &f); err != nil || dr.Kind != entry.KindFinding || f.Rule != ruleSubscribersFull || f.Severity != detect.High {
+			t.Fatalf("draft %s %s: %v", dr.Kind, dr.Data, err)
+		}
+		return f.Message
+	}
+	dr, ok := l.refuse(user, 4, 6, at(0))
+	if !ok || message(dr) != "a subscriber to the alert stream (uid 1000, pid 42) was refused: its uid holds 4 of the 4 subscriptions one uid may have, and 6 of 16 are in use; the desktop notifier may be shut out" {
+		t.Fatalf("first refusal: %v %q", ok, dr.Data)
+	}
+	for s := 1; s <= 2; s++ {
+		if _, ok := l.refuse(&entry.Peer{UID: 1000, PID: int32(42 + s)}, 4, 6, at(s)); ok {
+			t.Fatal("a second finding within 60 s")
+		}
+	}
+	// Another uid has its own count.
+	if _, ok := l.refuse(&entry.Peer{UID: 1001, PID: 7}, 0, 16, at(3)); !ok {
+		t.Fatal("the first refusal of another uid was held back")
+	}
+	if found, next := l.due(at(30)); len(found) != 0 || !next.Equal(at(60)) {
+		t.Fatalf("due at 30 s: %v %v", found, next)
+	}
+	found, _ := l.due(at(60))
+	if len(found) != 1 || !strings.Contains(message(found[0]), "(uid 1000, pid 44)") ||
+		!strings.HasSuffix(message(found[0]), "; 2 subscribers of this uid were refused since the last such finding, this was the newest") {
+		t.Fatalf("due at 60 s: %d findings %v", len(found), found)
+	}
+	l.refuse(nil, 0, 16, at(61))
+	l.refuse(nil, 0, 16, at(62))
+	if found := l.flush(); len(found) != 1 || !strings.Contains(message(found[0]), "(uid unknown, pid unknown)") {
+		t.Fatalf("flush: %v", found)
+	}
+	l.due(at(1000))
+	if len(l.byUID) != 0 {
+		t.Fatalf("%d uids remembered", len(l.byUID))
 	}
 }
 
 // hubUnderTest runs a hub with drafts going to a buffered channel.
 type hubUnderTest struct {
 	*hub
-	out  chan store.Draft
+	out  chan sideDraft
 	logs *syncBuffer
 }
 
 func startHub(t *testing.T) *hubUnderTest {
 	t.Helper()
 	logs := &syncBuffer{}
-	out := make(chan store.Draft, 256)
+	out := make(chan sideDraft, 256)
 	h := newHub(log.New(logs, "", 0), out, time.Hour)
 	go h.run()
 	hu := &hubUnderTest{hub: h, out: out, logs: logs}
@@ -299,8 +463,8 @@ func startHub(t *testing.T) *hubUnderTest {
 func (h *hubUnderTest) draft(t *testing.T) store.Draft {
 	t.Helper()
 	select {
-	case dr := <-h.out:
-		return dr
+	case sd := <-h.out:
+		return sd.Draft
 	case <-time.After(waitLimit):
 		t.Fatal("no draft from the hub")
 		return store.Draft{}
@@ -310,8 +474,8 @@ func (h *hubUnderTest) draft(t *testing.T) store.Draft {
 func (h *hubUnderTest) noDraft(t *testing.T) {
 	t.Helper()
 	select {
-	case dr := <-h.out:
-		t.Fatalf("unexpected draft %+v", dr)
+	case sd := <-h.out:
+		t.Fatalf("unexpected draft %+v", sd.Draft)
 	case <-time.After(100 * time.Millisecond):
 	}
 }
@@ -400,6 +564,10 @@ func TestSubscribersAreCapped(t *testing.T) {
 	hc, extra := net.Pipe()
 	h.add(hc, &entry.Peer{UID: 999, PID: 999})
 	waitClosed(t, extra)
+	if dr := h.draft(t); dr.Kind != entry.KindFinding || !strings.Contains(string(dr.Data), "(uid 999, pid 999) was refused: its uid holds 0 of the 4") ||
+		!strings.Contains(string(dr.Data), "16 of 16 are in use") {
+		t.Fatalf("draft %s %s, want the refusal finding", dr.Kind, dr.Data)
+	}
 	h.noDraft(t)
 	if !strings.Contains(h.logs.String(), "refused a subscriber (pid 999)") {
 		t.Fatalf("log = %q", h.logs.String())
@@ -419,6 +587,56 @@ func TestSubscribersAreCapped(t *testing.T) {
 	}
 }
 
+func TestSubscribersOfOneUIDAreCapped(t *testing.T) {
+	h := startHub(t)
+	var clients []net.Conn
+	defer func() {
+		for _, c := range clients {
+			_ = c.Close()
+		}
+	}()
+	for i := range maxSubscribersPerUID {
+		hc, c := net.Pipe()
+		clients = append(clients, c)
+		h.add(hc, &entry.Peer{UID: 7, PID: int32(i + 1)})
+	}
+	// The first connect is recorded at once, the next ones of the window
+	// are held back.
+	if dr := h.draft(t); dr.Kind != entry.KindNotifierConnect {
+		t.Fatalf("draft %+v", dr)
+	}
+	for pid := int32(10); pid < 12; pid++ {
+		hc, extra := net.Pipe()
+		h.add(hc, &entry.Peer{UID: 7, PID: pid})
+		waitClosed(t, extra)
+	}
+	dr := h.draft(t)
+	var f detect.Finding
+	if err := json.Unmarshal(dr.Data, &f); err != nil || dr.Kind != entry.KindFinding || f.Rule != ruleSubscribersFull || f.Severity != detect.High ||
+		!strings.HasPrefix(f.Message, "a subscriber to the alert stream (uid 7, pid 10) was refused: its uid holds 4 of the 4 subscriptions one uid may have, and 4 of 16 are in use") {
+		t.Fatalf("draft %s %s (%v)", dr.Kind, dr.Data, err)
+	}
+	// The second refusal waits for the next finding; another uid is let in.
+	hc, other := net.Pipe()
+	clients = append(clients, other)
+	h.add(hc, &entry.Peer{UID: 8, PID: 20})
+	if dr := h.draft(t); dr.Kind != entry.KindNotifierConnect || dr.Peer.UID != 8 {
+		t.Fatalf("draft %s %+v", dr.Kind, dr.Peer)
+	}
+	h.noDraft(t)
+	// At the stop, the held-back refusal is told.
+	final := h.stop(alertsStopLimit)
+	found := 0
+	for _, dr := range final {
+		if dr.Kind == entry.KindFinding && strings.Contains(string(dr.Data), "(uid 7, pid 11)") {
+			found++
+		}
+	}
+	if found != 1 {
+		t.Fatalf("final drafts %v", final)
+	}
+}
+
 func TestSubscriberThatSendsIsDropped(t *testing.T) {
 	h := startHub(t)
 	hc, c := net.Pipe()
@@ -433,7 +651,7 @@ func TestSubscriberThatSendsIsDropped(t *testing.T) {
 
 func TestHubStopIsBoundedAndRecordsWhoWasConnected(t *testing.T) {
 	logs := &syncBuffer{}
-	out := make(chan store.Draft, 64)
+	out := make(chan sideDraft, 64)
 	h := newHub(log.New(logs, "", 0), out, time.Hour)
 	go h.run()
 	var clients []net.Conn
@@ -471,7 +689,7 @@ func TestHubStopIsBoundedAndRecordsWhoWasConnected(t *testing.T) {
 
 func TestPublishNeverBlocks(t *testing.T) {
 	logs := &syncBuffer{}
-	h := newHub(log.New(logs, "", 0), make(chan store.Draft, 8), time.Hour)
+	h := newHub(log.New(logs, "", 0), make(chan sideDraft, 8), time.Hour)
 	start := time.Now()
 	for i := range hubQueue + 100 {
 		h.publish(Alert{Seq: uint64(i)})
@@ -528,7 +746,7 @@ func TestAlertingDoesNotDelayAck(t *testing.T) {
 	if took := time.Since(start); took > 3*time.Second {
 		t.Fatalf("shutdown took %v", took)
 	}
-	if !strings.Contains(r.logs.String(), "queued alerts were not sent because the daemon is stopping") {
+	if !strings.Contains(r.logs.String(), "were not sent because the daemon is stopping") {
 		t.Fatalf("log = %q", r.logs.String())
 	}
 }

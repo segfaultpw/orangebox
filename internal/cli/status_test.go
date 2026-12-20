@@ -2,10 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -128,6 +131,91 @@ func TestStatusNotifier(t *testing.T) {
 				t.Fatalf("%+v, want ok %v and %q", ch, tc.ok, tc.want)
 			}
 		})
+	}
+}
+
+// notice appends a notifier entry of uid with the data the daemon writes.
+func (l *testLog) notice(k entry.Kind, uid uint32, attached, total int) uint64 {
+	l.t.Helper()
+	data := fmt.Sprintf(`{"attached":%d,"attached_total":%d,"folded_connects":0,"folded_disconnects":0}`, attached, total)
+	return l.appendDraft(store.Draft{Kind: k, Peer: &entry.Peer{UID: uid, GID: uid, PID: 7}, Data: json.RawMessage(data)})
+}
+
+func TestStatusNotifierCountsWhatIsAttached(t *testing.T) {
+	c, d := entry.KindNotifierConnect, entry.KindNotifierDisconnect
+	type notice struct {
+		kind            entry.Kind
+		uid             uint32
+		attached, total int
+	}
+	for _, tc := range []struct {
+		name    string
+		before  []notice // before the newest daemon_start, when start is set
+		start   bool
+		notices []notice
+		ok      bool
+		want    string
+	}{
+		{"one", nil, true, []notice{{c, 1000, 1, 1}}, true, "1 notifier attached, as of "},
+		{"two of one uid", nil, true, []notice{{c, 1000, 1, 1}, {c, 1000, 2, 2}}, true,
+			"2 notifiers attached, as of .*; 2 notifiers attached for uid 1000, one may be something other than orangebox notify$"},
+		{"one of two gone", nil, true, []notice{{c, 1000, 1, 1}, {c, 1000, 2, 2}, {d, 1000, 1, 1}}, true, "1 notifier attached, as of [^;]*$"},
+		{"all gone", nil, true, []notice{{c, 1000, 1, 1}, {c, 1000, 2, 2}, {d, 1000, 1, 1}, {d, 1000, 0, 0}}, false, "the notifier disconnected at "},
+		{"other uids", nil, true, []notice{{c, 1000, 1, 1}, {c, 1000, 2, 2}, {c, 0, 1, 3}, {c, 1001, 1, 4}}, true,
+			"4 notifiers attached, as of .*; 2 notifiers attached for uid 1000, one may be"},
+		{"before a restart", []notice{{c, 1000, 1, 1}, {c, 1000, 2, 2}}, true, []notice{{c, 1000, 1, 1}}, true, "1 notifier attached, as of [^;]*$"},
+		{"none since a restart", []notice{{c, 1000, 1, 1}}, true, nil, false, "no notifier has connected since the daemon started at "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newTestLog(t)
+			l.kind(entry.KindDaemonStart, "")
+			for _, n := range tc.before {
+				l.notice(n.kind, n.uid, n.attached, n.total)
+			}
+			if tc.start {
+				l.kind(entry.KindDaemonStart, "")
+			}
+			for _, n := range tc.notices {
+				l.notice(n.kind, n.uid, n.attached, n.total)
+			}
+			l.event(event.Event{Event: event.Stop}, "")
+			l.close()
+			sc, err := scanLog(l.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch := notifierCheck(sc.notifier)
+			if ch.ok != tc.ok || !regexp.MustCompile("^"+tc.want).MatchString(ch.text) {
+				t.Fatalf("%+v, want ok %v and %q", ch, tc.ok, tc.want)
+			}
+		})
+	}
+}
+
+// TestStatusNotifierReadsBackToTheStart: the uids attached are found in
+// older segments, as far back as the newest daemon_start and no further.
+func TestStatusNotifierReadsBackToTheStart(t *testing.T) {
+	l := newTestLogSized(t, 4096)
+	l.kind(entry.KindDaemonStart, "")
+	l.notice(entry.KindNotifierConnect, 5, 9, 9)
+	l.kind(entry.KindDaemonStart, "")
+	l.notice(entry.KindNotifierConnect, 1000, 1, 1)
+	l.notice(entry.KindNotifierConnect, 1000, 2, 2)
+	for range 200 {
+		l.event(event.Event{SessionID: "s", Event: event.Stop}, "")
+	}
+	l.notice(entry.KindNotifierConnect, 1001, 1, 3)
+	l.close()
+	if segs, err := store.ListSegments(l.dir); err != nil || len(segs) < 3 {
+		t.Fatalf("want several segments, got %d: %v", len(segs), err)
+	}
+	sc, err := scanLog(l.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := notifierCheck(sc.notifier)
+	if !ch.ok || !strings.HasPrefix(ch.text, "3 notifiers attached, as of ") || !strings.Contains(ch.text, "; 2 notifiers attached for uid 1000,") || strings.Contains(ch.text, "uid 5") {
+		t.Fatalf("%+v", ch)
 	}
 }
 
