@@ -16,12 +16,17 @@ type catState struct {
 	vars map[string]string
 	// loops holds the word lists of the for loops seen so far.
 	loops map[string]loopWords
+	// eithers holds, for a variable that the last stage of a pipeline set,
+	// what else it may be: the shell that reads the command is not known,
+	// see either.
+	eithers map[string][]altValue
 	// shells holds the subshells the pipeline being read stands in, the
 	// outermost first, each with what it has set over vars and loops:
 	// that is put back when it ends, see enter. owners and ends are the
 	// Script's.
 	shells       []shellVars
 	owners, ends []int
+	tails        []bool
 	// expand is how many more bytes variable expansion may produce; it
 	// keeps expansion linear in the layer.
 	expand int
@@ -165,7 +170,21 @@ func echoSubst(a string) (string, bool) {
 // them.
 type shellVars struct {
 	scope int
-	undo  []varUndo
+	// tail marks the last stage of a pipeline, see Script.tails: what it
+	// set is not put back when it ends but kept as one of two readings.
+	tail bool
+	undo []varUndo
+}
+
+// maxEither bounds the other values a variable is read as having after
+// last pipeline stages set it; the most recent are kept.
+const maxEither = 3
+
+// altValue is a value a variable may have instead of the one in vars; set
+// is false for a variable that may have none.
+type altValue struct {
+	val string
+	set bool
 }
 
 // varUndo is the value a variable, or with loop a loop variable, had
@@ -176,6 +195,9 @@ type varUndo struct {
 	had   bool
 	val   string
 	words loopWords
+	// either marks the other values of the variable, alts, as they were.
+	either bool
+	alts   []altValue
 }
 
 // late reports that the time of the event is up, see clock; the caller
@@ -190,7 +212,7 @@ func (cs *catState) late() bool {
 
 // place gives cs the scopes of s, which its pipelines are then read in.
 func (cs *catState) place(s Script) {
-	cs.parents, cs.seeds, cs.owners, cs.ends = s.parents, s.seeds, s.owners, s.ends
+	cs.parents, cs.seeds, cs.owners, cs.ends, cs.tails = s.parents, s.seeds, s.owners, s.ends, s.tails
 }
 
 // enter brings cs.shells in line with the scope of the pipeline about to
@@ -209,9 +231,19 @@ func (cs *catState) enter(scope int) {
 		if top.scope <= scope && scope <= cs.ends[top.scope] {
 			break
 		}
-		for i := len(top.undo) - 1; i >= 0; i-- {
-			u := &top.undo[i]
+		ended := *top
+		cs.shells = cs.shells[:n-1]
+		if ended.tail {
+			cs.endTail(ended.undo)
+			continue
+		}
+		for i := len(ended.undo) - 1; i >= 0; i-- {
+			u := &ended.undo[i]
 			switch {
+			case u.either && u.had:
+				cs.eithers[u.name] = u.alts
+			case u.either:
+				delete(cs.eithers, u.name)
 			case u.loop && u.had:
 				cs.loops[u.name] = u.words
 			case u.loop:
@@ -222,7 +254,6 @@ func (cs *catState) enter(scope int) {
 				delete(cs.vars, u.name)
 			}
 		}
-		cs.shells = cs.shells[:n-1]
 	}
 	top := 0
 	if n := len(cs.shells); n > 0 {
@@ -233,7 +264,7 @@ func (cs *catState) enter(scope int) {
 	// parent's is lower, so this ends.
 	at := len(cs.shells)
 	for o := cs.owners[scope]; o > top && o < len(cs.parents); {
-		cs.shells = append(cs.shells, shellVars{scope: o})
+		cs.shells = append(cs.shells, shellVars{scope: o, tail: o < len(cs.tails) && cs.tails[o]})
 		up := cs.parents[o]
 		if up < 0 || up >= o {
 			break
@@ -242,6 +273,146 @@ func (cs *catState) enter(scope int) {
 	}
 	for i, j := at, len(cs.shells)-1; i < j; i, j = i+1, j-1 {
 		cs.shells[i], cs.shells[j] = cs.shells[j], cs.shells[i]
+	}
+}
+
+// endTail ends a last pipeline stage that set variables, undo holding the
+// values they had before, in the order they were set. Zsh ran the stage
+// in the shell itself, so the values it set stay; bash ran it in a
+// subshell, so each variable may also still be what it was before.
+func (cs *catState) endTail(undo []varUndo) {
+	var seen map[string]bool
+	for i := range undo {
+		u := &undo[i]
+		if u.loop || u.either || seen[u.name] {
+			continue
+		}
+		if seen == nil {
+			seen = map[string]bool{}
+		}
+		seen[u.name] = true
+		cs.either(u.name, u.val, u.had)
+	}
+}
+
+// either records that the variable name, just set by the last stage of a
+// pipeline, may also still be what it was before: old if had says it had
+// a value, and none otherwise. A pipeline that refers to the variable is
+// then read once with each of its values, see pipeline, and the rules keep
+// the most severe of what they find.
+func (cs *catState) either(name, old string, had bool) {
+	if cur, set := cs.vars[name]; set == had && cur == old {
+		return
+	}
+	prev := cs.eithers[name]
+	alt := altValue{val: old, set: had}
+	for _, a := range prev {
+		if a == alt {
+			return
+		}
+	}
+	alts := append(append([]altValue(nil), prev...), alt)
+	if len(alts) > maxEither {
+		alts = alts[len(alts)-maxEither:]
+	}
+	cs.saveEither(name)
+	if cs.eithers == nil {
+		cs.eithers = map[string][]altValue{}
+	}
+	cs.eithers[name] = alts
+}
+
+// saveEither notes the other values of the variable name in the innermost
+// subshell being read, before they are changed there.
+func (cs *catState) saveEither(name string) {
+	if n := len(cs.shells); n > 0 {
+		alts, had := cs.eithers[name]
+		cs.shells[n-1].undo = append(cs.shells[n-1].undo, varUndo{name: name, either: true, had: had, alts: alts})
+	}
+}
+
+// refers reports that a word of the pipeline p refers to the variable
+// name.
+func refers(p []Cmd, name string) bool {
+	in := func(w string) bool {
+		for from := 0; ; {
+			i := strings.IndexByte(w[from:], '$')
+			if i < 0 {
+				return false
+			}
+			from += i
+			if ref, n := varRef(w[from:]); n > 0 && ref == name {
+				return true
+			}
+			from++
+		}
+	}
+	for i := range p {
+		c := &p[i]
+		if in(c.Name) {
+			return true
+		}
+		for _, a := range c.Args {
+			if in(a) {
+				return true
+			}
+		}
+		for _, r := range c.Redirects {
+			if in(r.Target) {
+				return true
+			}
+		}
+		for _, a := range c.Assigns {
+			if in(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// readings is the number of times the pipeline p is read: once, and once
+// more for each other value of the variables it refers to that the last
+// stage of a pipeline set, the most any of them has. names are those
+// variables.
+func (cs *catState) readings(p []Cmd) (n int, names []string) {
+	n = 1
+	for name, alts := range cs.eithers {
+		if refers(p, name) {
+			names = append(names, name)
+			n = max(n, 1+len(alts))
+		}
+	}
+	return n, names
+}
+
+// reading puts the variables names into the state of reading k of a
+// pipeline, 0 being the values they have, and returns what puts them back.
+// A variable with fewer other values than there are readings keeps its
+// last one.
+func (cs *catState) reading(k int, names []string) (restore func()) {
+	if k == 0 || len(names) == 0 {
+		return func() {}
+	}
+	saved := make([]altValue, len(names))
+	for i, name := range names {
+		val, set := cs.vars[name]
+		saved[i] = altValue{val, set}
+		alts := cs.eithers[name]
+		if a := alts[min(k, len(alts))-1]; a.set {
+			cs.vars[name] = a.val
+		} else {
+			delete(cs.vars, name)
+		}
+	}
+	return func() {
+		for i, name := range names {
+			if saved[i].set {
+				cs.vars[name] = saved[i].val
+			} else {
+				delete(cs.vars, name)
+			}
+		}
 	}
 }
 
@@ -414,40 +585,51 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 		}
 	}
 	dirs = boundDirs(dirs)
-	views := make([]view, len(p))
-	for i := range p {
-		views[i] = cs.view(&p[i])
-	}
+	// The pipeline is read once for each value a variable it refers to may
+	// have, see either, in each directory: the candidates of one reading
+	// of it.
+	readings, names := cs.readings(p)
 	if cs.sess != nil {
-		cs.sess.begin(len(dirs))
+		cs.sess.begin(len(dirs) * readings)
 	}
 	start := cs.budgets()
 	left := start
-	for _, d := range dirs {
-		if cs.late() {
-			break
-		}
+	views := make([]view, len(p))
+	for k := 0; k < readings; k++ {
 		cs.setBudgets(start)
-		cs.cwd = d
-		fed := false
-		for i := range views {
-			views[i].fed = fed
-			cs.command(&views[i])
-			fed = fed || views[i].reads
+		restore := cs.reading(k, names)
+		for i := range p {
+			views[i] = cs.view(&p[i])
 		}
-		if cs.sess != nil {
-			runFamily(cs.fail, familySession, "", func() { cs.sess.sessionPipeline(cs, views) })
-		} else {
-			runFamily(cs.fail, familyPipeline, "", func() { cs.relays(views) })
+		expanded := cs.budgets()
+		for _, d := range dirs {
+			if cs.late() {
+				break
+			}
+			cs.setBudgets(expanded)
+			cs.cwd = d
+			fed := false
+			for i := range views {
+				views[i].fed = fed
+				cs.command(&views[i])
+				fed = fed || views[i].reads
+			}
+			if cs.sess != nil {
+				runFamily(cs.fail, familySession, "", func() { cs.sess.sessionPipeline(cs, views) })
+			} else {
+				runFamily(cs.fail, familyPipeline, "", func() { cs.relays(views) })
+			}
+			now := cs.budgets()
+			left = budgets{globs: min(left.globs, now.globs), patterns: min(left.patterns, now.patterns), expand: min(left.expand, now.expand)}
 		}
-		now := cs.budgets()
-		left = budgets{globs: min(left.globs, now.globs), patterns: min(left.patterns, now.patterns), expand: min(left.expand, now.expand)}
+		restore()
 	}
 	cs.setBudgets(left)
 	for i := range views {
-		// What a command run in a subshell of its own assigns ends with it.
-		if !views[i].c.sub {
-			cs.assign(views[i].c)
+		// What a command run in a subshell of its own assigns ends with
+		// it; what the last stage of a pipeline assigns is there or not.
+		if c := views[i].c; !c.sub {
+			cs.assign(c, c.tail)
 		}
 	}
 	if placed && len(p) == 1 && !m.sub && !m.async {
@@ -621,8 +803,11 @@ func (cs *catState) resolve(p string) string {
 
 // assign records the plain assignments of c: a statement that is only
 // assignments, or a declaration builtin. A prefix assignment such as
-// X=1 cmd reaches only that command's environment.
-func (cs *catState) assign(c *Cmd) {
+// X=1 cmd reaches only that command's environment. With either set the
+// command is the last stage of a pipeline, and each variable is afterwards
+// read as the value it had as well, see either. Any other assignment makes
+// the variable that one value again.
+func (cs *catState) assign(c *Cmd, either bool) {
 	if c.Name != "" && !declarations[baseName(c.Name)] {
 		return
 	}
@@ -631,12 +816,19 @@ func (cs *catState) assign(c *Cmd) {
 		if !ok || strings.HasSuffix(name, "+") {
 			continue
 		}
+		old, had := cs.vars[name]
 		cs.saveVar(name)
 		if strings.Contains(val, "$(") || strings.IndexByte(val, '`') >= 0 || len(val) > maxPathLen {
 			delete(cs.vars, name)
-			continue
+		} else {
+			cs.vars[name] = cs.expandWord(val)
 		}
-		cs.vars[name] = cs.expandWord(val)
+		if either {
+			cs.either(name, old, had)
+		} else if _, ok := cs.eithers[name]; ok {
+			cs.saveEither(name)
+			delete(cs.eithers, name)
+		}
 	}
 }
 

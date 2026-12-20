@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -41,16 +42,18 @@ const (
 	// syncDelay matches the store's sync batching, so the newest entries
 	// reach the disk this soon after an append even when no more follow.
 	syncDelay = 100 * time.Millisecond
-	// observeQueue bounds the events waiting for observers; when it is full
-	// the pipeline waits, so detection is never skipped.
-	observeQueue = 4096
+	// softMemoryLimit is the heap size past which the collector works to
+	// give memory back instead of letting the heap double: the queue's
+	// observeQueueBytes, the texts being stored and analysed, and room.
+	softMemoryLimit = 256 << 20
 	// logEvery limits repeated failure messages on stderr.
 	logEvery = 10 * time.Second
 )
 
 // Observer sees every stored event after the client has been acked.
 type Observer interface {
-	// OnEntry returns drafts to append after the triggering entry.
+	// OnEntry returns drafts to append after the triggering entry. b is
+	// the entry without its norm, which ev is the whole of.
 	OnEntry(b entry.Body, ev *event.Event) []store.Draft
 }
 
@@ -62,12 +65,6 @@ type appender interface {
 	Close() error
 }
 
-// observed is one stored event waiting for the observers.
-type observed struct {
-	b  entry.Body
-	ev event.Event
-}
-
 // Daemon is one run of orangeboxd.
 type Daemon struct {
 	cfg        config.Config
@@ -75,9 +72,10 @@ type Daemon struct {
 	observers  []Observer
 	// det, when set, is the detection engine's observer, and rules the
 	// rule set in force, see EnableDetection.
-	det   *detector
-	rules detect.RuleSet
-	log   *log.Logger
+	det      *detector
+	rules    detect.RuleSet
+	rulesSum [32]byte
+	log      *log.Logger
 	// wrap, when set, replaces the opened store; tests use it.
 	wrap func(*store.Store) appender
 
@@ -89,10 +87,18 @@ type Daemon struct {
 	refusals   throttle
 	syncErrs   throttle
 
-	reqs   chan *request
-	conns  sync.WaitGroup
-	obsQ   chan observed
-	obsOut chan []store.Draft
+	reqs  chan *request
+	conns sync.WaitGroup
+	// obsQ holds the stored events waiting for the observers, obsOut
+	// carries their drafts back to the pipeline, and obsQuit is closed when
+	// a shutdown stops waiting for them. drainLimit is how long it waits.
+	obsQ       *obsQueue
+	obsOut     chan []store.Draft
+	obsQuit    chan struct{}
+	drainLimit time.Duration
+	// skips counts, by session, the events stored and not analysed that no
+	// finding has told of yet, see skipped.
+	skips map[string]*skips
 }
 
 // throttle lets a repeated message through once per logEvery and counts
@@ -118,8 +124,10 @@ func New(cfg config.Config, configPath string) *Daemon {
 		configPath: configPath,
 		log:        log.New(os.Stderr, "orangeboxd: ", 0),
 		reqs:       make(chan *request),
-		obsQ:       make(chan observed, observeQueue),
+		obsQ:       newObsQueue(observeQueue, observeQueueBytes),
 		obsOut:     make(chan []store.Draft),
+		obsQuit:    make(chan struct{}),
+		drainLimit: shutdownDrain,
 	}
 	d.msgMax.Store(int64(cfg.MessageMaxBytes))
 	return d
@@ -135,6 +143,12 @@ func (d *Daemon) AddObserver(o Observer) {
 // and SIGHUP reloads it. Every stored event is analysed by the detection
 // engine, with the rules of cfg.RulesDir.
 func Run(ctx context.Context, cfg config.Config, configPath string) error {
+	// The collector otherwise lets the heap grow to twice what is live,
+	// which with a full detection queue is twice observeQueueBytes and
+	// the texts in hand. GOMEMLIMIT, when set, is the operator's choice.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(softMemoryLimit)
+	}
 	d := New(cfg, configPath)
 	d.EnableDetection()
 	return d.Run(ctx)
@@ -181,10 +195,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	ls.close()
 	d.drain()
-	close(d.obsQ)
-	for drafts := range d.obsOut {
-		d.appendAll(drafts)
-	}
+	d.finishObservers(d.drainLimit)
+	d.tellSkips(time.Now(), true)
 	d.appendData(entry.KindDaemonStop, struct {
 		Reason string `json:"reason"`
 	}{reason})
@@ -225,12 +237,20 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 	syncT.Stop()
 	defer syncT.Stop()
 	armed := false
+	// skipT is armed while events that were not analysed wait to be told,
+	// see skipped.
+	skipT := time.NewTimer(skipEvery)
+	skipT.Stop()
+	defer skipT.Stop()
+	telling := false
 	for {
 		select {
 		case r := <-d.reqs:
 			d.process(r)
 		case drafts := <-d.obsOut:
 			d.appendAll(drafts)
+		case <-skipT.C:
+			telling = false
 		case <-hb.C:
 			if d.untilHeartbeat() <= 0 {
 				// The attempt counts even when the store refuses it, so a
@@ -260,6 +280,10 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 		if d.unsynced && !armed {
 			syncT.Reset(syncDelay)
 			armed = true
+		}
+		if len(d.skips) > 0 && d.tellSkips(time.Now(), false) && !telling {
+			skipT.Reset(skipEvery / 4)
+			telling = true
 		}
 	}
 }
@@ -307,7 +331,7 @@ func (d *Daemon) startEntries(notes []store.RecoveryNote) {
 	}
 	d.configLoad(false)
 	if d.det != nil {
-		d.rulesLoad(false)
+		d.rulesLoad()
 	}
 }
 
@@ -347,7 +371,7 @@ func (d *Daemon) configLoad(reload bool) (cfg config.Config, ok bool) {
 func (d *Daemon) reload() {
 	d.reloadConfig()
 	if d.det != nil {
-		d.rulesLoad(true)
+		d.rulesLoad()
 	}
 }
 

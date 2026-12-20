@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -50,6 +51,7 @@ func (d *Daemon) EnableDetection() {
 		return
 	}
 	d.det = &detector{engine: detect.New(detect.RuleSet{})}
+	d.rulesSum = sha256.Sum256(nil)
 	d.AddObserver(d.det)
 }
 
@@ -102,46 +104,51 @@ func findingDraft(f detect.Finding) store.Draft {
 // rule set to the detector. A file or an entry that was left out is one
 // rules-load-error finding, linked to the config_load entry.
 //
-// At start the files that load are in force. On a reload a file that was
-// left out whole means the rules in force stay as they are, all of them:
-// the last rule set that loaded is one the owner has seen work, and half
-// of a new one is not.
-func (d *Daemon) rulesLoad(reload bool) {
+// A reload gives what a start with the same files gives: the files that
+// load are in force and a file that does not is left out, so that the
+// hash and the counts the load records are those of the rules in force,
+// and skipped names the files that are not among them. Only when the
+// directory itself cannot be read, so that nothing is known of the rules
+// in it, do the rules in force stay as they were; at start that is none.
+func (d *Daemon) rulesLoad() {
 	data := struct {
-		File         string `json:"file"`
-		SHA256       string `json:"sha256,omitempty"`
-		Missing      bool   `json:"missing,omitempty"`
-		Kept         bool   `json:"kept,omitempty"`
-		Error        string `json:"error,omitempty"`
-		Rules        int    `json:"rules"`
-		Suppressions int    `json:"suppressions"`
-		Indicators   int    `json:"indicators"`
+		File         string   `json:"file"`
+		SHA256       string   `json:"sha256"`
+		Rules        int      `json:"rules"`
+		Suppressions int      `json:"suppressions"`
+		Indicators   int      `json:"indicators"`
+		Skipped      []string `json:"skipped,omitempty"`
+		Error        string   `json:"error,omitempty"`
 	}{File: rulesFile}
 	rs, sum, err := detect.LoadRules(d.cfg.RulesDir)
 	var le *detect.LoadError
+	kept := false
 	switch {
-	case errors.As(err, &le):
+	case errors.As(err, &le) && !le.Dir:
 		data.Error = err.Error()
-		data.Kept = reload && le.Skipped()
-		d.log.Printf("load rules: %v", err)
+		for _, p := range le.Problems {
+			if p.Skipped {
+				data.Skipped = append(data.Skipped, p.File)
+			}
+		}
 	case err != nil:
-		// LoadRules has no other kind of error; were there one, nothing of
-		// what it returned would be used.
-		data.Error, data.Kept = err.Error(), true
-		d.log.Printf("load rules: %v", err)
+		kept = true
+		rs, sum = d.rules, d.rulesSum
+		data.Error = err.Error() + "; the rules in force stay as they were"
 	}
-	if data.Kept {
-		rs = d.rules
+	if err != nil {
+		d.log.Printf("load rules: %s", data.Error)
 	}
-	switch {
-	case sum != [32]byte{}:
-		data.SHA256 = hex.EncodeToString(sum[:])
-	case err == nil:
-		data.Missing = true
-	}
+	data.SHA256 = hex.EncodeToString(sum[:])
 	data.Rules, data.Suppressions, data.Indicators = len(rs.Rules), len(rs.Suppressions), len(rs.Indicators)
 	b, _ := d.appendData(entry.KindConfigLoad, data)
-	if le != nil {
+	switch {
+	case kept:
+		d.append(findingDraft(detect.Finding{
+			Rule: detect.RuleRulesLoadError, Severity: detect.High, Evidence: rulesFile, Ref: b.Seq,
+			Message: "the rules directory could not be read, the rules in force stay as they were: " + err.Error(),
+		}))
+	case le != nil:
 		for _, p := range le.Problems {
 			what := "an entry of the rules file " + p.File + " was left out: "
 			if p.Skipped {
@@ -152,8 +159,8 @@ func (d *Daemon) rulesLoad(reload bool) {
 			}))
 		}
 	}
-	if !data.Kept {
-		d.rules = rs
+	if !kept {
+		d.rules, d.rulesSum = rs, sum
 		d.det.use(b.Seq, rs)
 	}
 }

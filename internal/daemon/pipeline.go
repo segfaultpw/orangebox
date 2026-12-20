@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
@@ -16,44 +17,48 @@ import (
 // envelope.
 const unknownHarness = "unknown"
 
-// process stores one request, acks it, then hands the stored event to the
-// observer goroutine, so detection never delays this ack or the next one.
+// process stores one request, acks it, then queues the stored event for
+// the observer goroutine, so detection never delays this ack or the next
+// one. An event the queue has no room for is not analysed, and a finding
+// says so, see skipped: the pipeline does not wait for the observers.
 func (d *Daemon) process(r *request) {
-	dr, ev := d.draft(r)
+	dr, ev, wrapped := d.draft(r)
 	b, ok := d.append(dr)
 	close(r.done)
-	if ok && len(d.observers) > 0 {
-		d.enqueue(observed{b: b, ev: ev})
+	if !ok || len(d.observers) == 0 {
+		return
 	}
-}
-
-// enqueue queues a stored event for the observers. While the queue is full
-// it keeps appending the drafts observers send back, since the observer
-// goroutine may itself be waiting to hand those over.
-func (d *Daemon) enqueue(o observed) {
-	for {
-		select {
-		case d.obsQ <- o:
-			return
-		case drafts := <-d.obsOut:
-			d.appendAll(drafts)
-		}
+	// The norm repeats the command and the paths, which the observers get
+	// from the event.
+	b.Norm = nil
+	if !d.obsQ.push(observed{b: b, unparsed: wrapped}) {
+		d.skipped(ev.Harness+"\x00"+ev.SessionID, b.Seq, time.Now())
 	}
 }
 
 // runObservers runs every observer on each queued event, in append order,
 // and sends their drafts to the pipeline goroutine, which owns the store.
-// It closes obsOut once obsQ is closed and empty.
+// It closes obsOut once the queue is closed and empty, or given up.
 func (d *Daemon) runObservers() {
 	defer close(d.obsOut)
-	for o := range d.obsQ {
+	for {
+		o, ok := d.obsQ.pop()
+		if !ok {
+			return
+		}
+		ev := eventOf(&o)
 		var drafts []store.Draft
 		for _, obs := range d.observers {
-			drafts = append(drafts, d.runObserver(obs, o.b, &o.ev)...)
+			drafts = append(drafts, d.runObserver(obs, o.b, &ev)...)
 		}
 		if len(drafts) > 0 {
-			d.obsOut <- drafts
+			select {
+			case d.obsOut <- drafts:
+			case <-d.obsQuit:
+				return
+			}
 		}
+		d.obsQ.done()
 	}
 }
 
@@ -71,20 +76,25 @@ func (d *Daemon) runObserver(o Observer, b entry.Body, ev *event.Event) (drafts 
 
 // draft builds the event entry for a request. Nothing is dropped: a message
 // that cannot be used as an envelope is stored base64-encoded as raw.
-func (d *Daemon) draft(r *request) (store.Draft, event.Event) {
+//
+// The event is returned for what the pipeline needs of it; the observers
+// get theirs from the stored entry, see eventOf, and wrapped says its raw
+// is the wrapper of such a message.
+func (d *Daemon) draft(r *request) (dr store.Draft, ev event.Event, wrapped bool) {
 	if !r.cut {
 		if harness, raw, ok := parseEnvelope(r.msg); ok {
-			return d.eventDraft(r.peer, harness, raw)
+			dr, ev = d.eventDraft(r.peer, harness, raw)
+			return dr, ev, false
 		}
 	}
-	ev := event.Fallback(unknownHarness, r.msg)
+	ev = event.Fallback(unknownHarness, r.msg)
 	return store.Draft{
 		Kind:    entry.KindEvent,
 		Peer:    r.peer,
 		Harness: unknownHarness,
 		Norm:    normJSON(ev),
 		Raw:     unparsed(r.msg, r.cut),
-	}, ev
+	}, ev, true
 }
 
 func (d *Daemon) eventDraft(peer *entry.Peer, harness string, raw json.RawMessage) (store.Draft, event.Event) {

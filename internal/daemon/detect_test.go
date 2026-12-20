@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -215,7 +216,8 @@ func TestRulesLoadIsRecorded(t *testing.T) {
 	// No rules directory: no rules, and the load is on record all the same.
 	r := e.startDetecting()
 	loads := rulesLoads(t, r.records())
-	want := map[string]any{"file": "rules.d", "missing": true, "rules": float64(0), "suppressions": float64(0), "indicators": float64(0)}
+	empty := sha256.Sum256(nil)
+	want := map[string]any{"file": "rules.d", "sha256": hex.EncodeToString(empty[:]), "rules": float64(0), "suppressions": float64(0), "indicators": float64(0)}
 	if got := dataMap(t, loads[0]); len(loads) != 1 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("config_load data = %v, want %v", got, want)
 	}
@@ -272,7 +274,11 @@ command_regex = "^sudo apt "
 	}
 }
 
-func TestBrokenRulesFileKeepsLastGoodRules(t *testing.T) {
+// TestBrokenRulesFileIsSkippedOnReload: a reload gives the rule set a
+// start with the same files would: the files that load are in force, a
+// file that does not is left out and reported, and the load records the
+// hash and the counts of what is in force.
+func TestBrokenRulesFileIsSkippedOnReload(t *testing.T) {
 	e := newEnv(t)
 	good := `
 [[rule]]
@@ -286,15 +292,24 @@ regex = "terraform destroy"
 	if n := len(findings(t, r.records())); n != 0 {
 		t.Fatalf("%d findings at a clean start", n)
 	}
+	first := dataMap(t, rulesLoads(t, r.records())[0])
 
-	// A second file that does not parse: reported, and nothing changes,
-	// not even for the good file that came with it.
+	// A second file that does not parse and a third that does: the broken
+	// one is reported, the other two are in force.
 	e.writeRule("20-broken.toml", "[[rule]]\nid = \"x\"\nseverity = \"urgent\"\nfield = \"command\"\nregex = \"x\"\n")
 	e.writeRule("30-more.toml", "[[rule]]\nid = \"no-apply\"\nseverity = \"low\"\nfield = \"command\"\nregex = \"terraform apply\"\n")
 	load := r.reload()
 	got := dataMap(t, load)
-	if got["kept"] != true || got["rules"] != float64(1) || !strings.Contains(fmt.Sprint(got["error"]), "20-broken.toml") || got["sha256"] == nil {
-		t.Fatalf("config_load data = %v", got)
+	_, sum, err := detect.LoadRules(e.cfg.RulesDir)
+	if err == nil {
+		t.Fatal("test setup: the directory loads")
+	}
+	want := map[string]any{
+		"file": "rules.d", "sha256": hex.EncodeToString(sum[:]), "rules": float64(2), "suppressions": float64(0), "indicators": float64(0),
+		"skipped": []any{"20-broken.toml"}, "error": got["error"],
+	}
+	if !reflect.DeepEqual(got, want) || !strings.Contains(fmt.Sprint(got["error"]), "20-broken.toml") || got["sha256"] == first["sha256"] {
+		t.Fatalf("config_load data = %v, want %v", got, want)
 	}
 	fs, recs := r.findingsFor(load.Body.Seq, 1)
 	if fs[0].Rule != detect.RuleRulesLoadError || fs[0].Severity != detect.High || fs[0].Evidence != "20-broken.toml" ||
@@ -305,46 +320,57 @@ regex = "terraform destroy"
 		t.Fatalf("the finding %d does not follow its config_load %d", recs[0].Body.Seq, load.Body.Seq)
 	}
 	destroy := r.sendEvent(bashHook(t, "terraform destroy"))
-	fs, _ = r.findingsFor(destroy, 1)
-	if fs[0].Rule != "no-destroy" {
-		t.Fatalf("the last good rule is gone: %+v", fs)
+	if fs, _ = r.findingsFor(destroy, 1); fs[0].Rule != "no-destroy" {
+		t.Fatalf("findings = %+v", fs)
 	}
 	apply := r.sendEvent(bashHook(t, "terraform apply"))
+	if fs, _ = r.findingsFor(apply, 1); fs[0].Rule != "no-apply" {
+		t.Fatalf("the good file that came with the broken one is not in force: %+v", fs)
+	}
 
-	// The good file broken too: the last good rules still hold.
+	// The first file broken too: its rule is gone, as after a restart, and
+	// the third file's stays.
 	e.writeRule("10-team.toml", "not toml at all [")
 	load = r.reload()
+	got = dataMap(t, load)
+	if !reflect.DeepEqual(got["skipped"], []any{"10-team.toml", "20-broken.toml"}) || got["rules"] != float64(1) {
+		t.Fatalf("config_load data = %v", got)
+	}
 	fs, _ = r.findingsFor(load.Body.Seq, 2)
 	if !strings.Contains(fs[0].Message, "10-team.toml") || !strings.Contains(fs[1].Message, "20-broken.toml") {
 		t.Fatalf("findings = %+v", fs)
 	}
-	destroy = r.sendEvent(bashHook(t, "terraform destroy"))
-	if fs, _ = r.findingsFor(destroy, 1); fs[0].Rule != "no-destroy" {
-		t.Fatalf("the last good rule is gone: %+v", fs)
+	gone := r.sendEvent(bashHook(t, "terraform destroy"))
+	apply = r.sendEvent(bashHook(t, "terraform apply"))
+	if fs, _ = r.findingsFor(apply, 1); fs[0].Rule != "no-apply" {
+		t.Fatalf("findings = %+v", fs)
+	}
+	for _, f := range findings(t, r.records()) {
+		if f.Ref == gone {
+			t.Fatalf("the rule of a file that no longer loads fired: %+v", f)
+		}
+	}
+	// The same files give the same rule set at a start.
+	r.stop()
+	r = e.startDetecting()
+	loads := rulesLoads(t, e.records())
+	if again := dataMap(t, loads[len(loads)-1]); !reflect.DeepEqual(again, got) {
+		t.Fatalf("config_load at start = %v, after the reload = %v", again, got)
 	}
 
 	// Repaired: the whole directory loads.
 	e.writeRule("10-team.toml", good)
 	e.writeRule("20-broken.toml", "# repaired\n")
 	load = r.reload()
-	if got := dataMap(t, load); got["kept"] != nil || got["error"] != nil || got["rules"] != float64(2) {
+	if got := dataMap(t, load); got["skipped"] != nil || got["error"] != nil || got["rules"] != float64(2) {
 		t.Fatalf("config_load data = %v", got)
-	}
-	again := r.sendEvent(bashHook(t, "terraform apply"))
-	if fs, _ = r.findingsFor(again, 1); fs[0].Rule != "no-apply" {
-		t.Fatalf("findings = %+v", fs)
-	}
-	for _, f := range findings(t, r.records()) {
-		if f.Ref == apply {
-			t.Fatalf("the rule of a load that was not applied fired: %+v", f)
-		}
 	}
 
 	// A suppression that cannot be: reported, and the rest of its file and
 	// the load are in force.
 	e.writeRule("40-quiet.toml", "[[suppress]]\nrule = \"oversight-tamper\"\n\n[[suppress]]\nrule = \"no-apply\"\n")
 	load = r.reload()
-	if got := dataMap(t, load); got["kept"] != nil || got["suppressions"] != float64(1) || !strings.Contains(fmt.Sprint(got["error"]), "cannot be suppressed") {
+	if got := dataMap(t, load); got["skipped"] != nil || got["suppressions"] != float64(1) || !strings.Contains(fmt.Sprint(got["error"]), "cannot be suppressed") {
 		t.Fatalf("config_load data = %v", got)
 	}
 	fs, _ = r.findingsFor(load.Body.Seq, 1)
@@ -361,6 +387,30 @@ regex = "terraform destroy"
 			t.Fatalf("a suppressed finding was stored: %+v", f)
 		}
 	}
+
+	// The directory itself cannot be read: the rules in force stay, and
+	// the load says so with their hash and counts.
+	before := dataMap(t, load)
+	if err := os.Rename(e.cfg.RulesDir, e.cfg.RulesDir+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.cfg.RulesDir, []byte("a file where the directory was"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load = r.reload()
+	got = dataMap(t, load)
+	if got["sha256"] != before["sha256"] || got["rules"] != float64(2) || got["suppressions"] != float64(1) ||
+		!strings.Contains(fmt.Sprint(got["error"]), "the rules in force stay as they were") || got["skipped"] != nil {
+		t.Fatalf("config_load data = %v", got)
+	}
+	fs, _ = r.findingsFor(load.Body.Seq, 1)
+	if fs[0].Rule != detect.RuleRulesLoadError || !strings.Contains(fs[0].Message, "the rules directory could not be read") {
+		t.Fatalf("finding = %+v", fs[0])
+	}
+	destroy = r.sendEvent(bashHook(t, "terraform destroy"))
+	if fs, _ = r.findingsFor(destroy, 1); fs[0].Rule != "no-destroy" {
+		t.Fatalf("the rules in force are gone: %+v", fs)
+	}
 }
 
 // TestBrokenRulesFileAtStart: with no last good rule set to keep, the
@@ -371,7 +421,7 @@ func TestBrokenRulesFileAtStart(t *testing.T) {
 	e.writeRule("20-broken.toml", "[[rule")
 	r := e.startDetecting()
 	load := rulesLoads(t, r.records())[0]
-	if got := dataMap(t, load); got["kept"] != nil || got["rules"] != float64(1) || !strings.Contains(fmt.Sprint(got["error"]), "20-broken.toml") {
+	if got := dataMap(t, load); !reflect.DeepEqual(got["skipped"], []any{"20-broken.toml"}) || got["rules"] != float64(1) || !strings.Contains(fmt.Sprint(got["error"]), "20-broken.toml") {
 		t.Fatalf("config_load data = %v", got)
 	}
 	fs, _ := r.findingsFor(load.Body.Seq, 1)

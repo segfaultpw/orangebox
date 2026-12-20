@@ -181,6 +181,9 @@ type pass struct {
 	raw bool
 	// clk, when set, is the clock of the event the text belongs to.
 	clk *clock
+	// lim are the limits Unwrap gets; fields that are not positive take
+	// their DefaultLimits value.
+	lim Limits
 
 	// text is the text shell was given, layers its layers, and scripts the
 	// parsed form of each that is shell code and was reached before the
@@ -207,22 +210,31 @@ func (p *pass) shell(cmd string, out *[]Finding) {
 	if ind == nil {
 		ind = builtinIndicators
 	}
-	lim := DefaultLimits()
+	lim := p.lim.orDefault()
 	if left, ok := p.clk.left(); ok {
 		lim.Budget = min(lim.Budget, max(left, time.Millisecond))
 	}
 	p.text = cmd
+	var stop unwrapStop
 	if p.raw {
 		r := newRun(lim)
 		p.layers, _ = unwrap(cmd, r)
-		p.limits = r.stopped()
+		stop = r.stopped()
 	} else {
 		var failed any
-		if p.layers, p.limits, failed = unwrapWhy(cmd, lim); failed != nil {
+		if p.layers, stop, failed = unwrapWhy(cmd, lim); failed != nil {
 			*out = append(*out, analysisError("unwrapping", failed, origLayer(cmd)))
 		}
 	}
 	p.scripts, p.parsed = make([]Script, len(p.layers)), make([]bool, len(p.layers))
+	skipped := p.clk.skips()
+	// Whatever returns from here on, a limit that left something out is
+	// kept for the caller.
+	defer func() {
+		if !p.nothingSkipped(stop, skipped) {
+			p.limits = stop.phrases()
+		}
+	}()
 	for i, l := range p.layers {
 		if p.clk.expired(cutLayers) {
 			return
@@ -245,6 +257,54 @@ func (p *pass) shell(cmd string, out *[]Finding) {
 		}
 	}
 }
+
+// nothingSkipped reports an Unwrap that ran out of time, and of nothing
+// else, without having left a layer out: the command is its one layer,
+// the shell parser read it, the clock of the event cut nothing of its
+// analysis (skipped is what it had cut before), and it holds nothing a
+// layer could have come from. Its time runs out on a large ordinary
+// command when the machine is busy, and that is no finding.
+func (p *pass) nothingSkipped(stop unwrapStop, skipped int) bool {
+	if !stop.any() {
+		return true
+	}
+	if stop.full || stop.deep || len(p.layers) != 1 || !p.parsed[0] || !p.scripts[0].Parsed || p.clk.skips() != skipped {
+		return false
+	}
+	return !mayHoldLayers(p.text, p.scripts[0])
+}
+
+// mayHoldLayers reports a command that Unwrap could find a layer in: one
+// that names a shell, an interpreter, a decoder or a program that runs the
+// commands it is given, as its program or as any word, whose program is
+// decided when it runs, or whose text has escapes that are decoded in
+// place.
+func mayHoldLayers(text string, s Script) bool {
+	if strings.Contains(text, "$'") || strings.Contains(text, `\x`) || strings.Contains(text, `\u`) || strings.Contains(text, `\0`) {
+		return true
+	}
+	holds := func(w string) bool {
+		b := baseName(w)
+		return isInterpreter(b) || isOtherInterpreter(b) || isVersioned(b, "php") || runners[b] || stdinRunners[b] || b == "eval" || b == "exec"
+	}
+	for _, pl := range s.Pipelines {
+		for i := range pl {
+			c := &pl[i]
+			if c.Dynamic || holds(c.Name) || isDecoder(*c) || decoderNames[baseName(c.Name)] {
+				return true
+			}
+			for _, a := range c.Args {
+				if holds(a) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// decoderNames are the programs whose output Unwrap decodes into a layer.
+var decoderNames = set("base64", "base32", "basenc", "xxd", "openssl", "rev")
 
 // script is the parsed form of layer i of the text cmd, when p read that
 // text and parsed the layer.

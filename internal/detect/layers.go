@@ -143,6 +143,22 @@ func DefaultLimits() Limits {
 	return Limits{MaxDepth: 5, MaxBytes: 4 << 20, Budget: 50 * time.Millisecond}
 }
 
+// orDefault is lim with the DefaultLimits value in every field that is
+// not positive.
+func (lim Limits) orDefault() Limits {
+	def := DefaultLimits()
+	if lim.MaxDepth <= 0 {
+		lim.MaxDepth = def.MaxDepth
+	}
+	if lim.MaxBytes <= 0 {
+		lim.MaxBytes = def.MaxBytes
+	}
+	if lim.Budget <= 0 {
+		lim.Budget = def.Budget
+	}
+	return lim
+}
+
 // Unwrap returns cmd as layer 0 followed by every layer found inside it,
 // breadth first: all layers of one depth come before the next depth, and
 // within a depth they follow the order of their parents and then the order
@@ -161,33 +177,46 @@ func Unwrap(cmd string, lim Limits) (layers []Layer, exhausted bool) {
 // a panic is recovered: the result is layer 0 only, exhausted is true, and
 // err carries the panic value (without a stack) for the engine to report.
 func UnwrapChecked(cmd string, lim Limits) (layers []Layer, exhausted bool, err error) {
-	layers, why, failed := unwrapWhy(cmd, lim)
+	layers, stop, failed := unwrapWhy(cmd, lim)
 	if failed != nil {
 		return layers, true, fmt.Errorf("unwrap panicked: %v", failed)
 	}
-	return layers, len(why) > 0, nil
+	return layers, stop.any(), nil
 }
 
-// unwrapWhy is Unwrap that says which limits stopped the work, one phrase
-// for each, and returns the value of a panic, with layer 0 only, in
-// failed.
-func unwrapWhy(cmd string, lim Limits) (layers []Layer, why []string, failed any) {
+// unwrapStop says which limits stopped an Unwrap: its time, the size of
+// the layers, or their depth.
+type unwrapStop struct {
+	late, full, deep bool
+	lim              Limits
+}
+
+func (s unwrapStop) any() bool { return s.late || s.full || s.deep }
+
+// phrases names the limits that stopped the work, one phrase for each.
+func (s unwrapStop) phrases() []string {
+	var why []string
+	if s.late {
+		why = append(why, "the "+s.lim.Budget.String()+" allowed for decoding ran out")
+	}
+	if s.full {
+		why = append(why, "the decoded layers are larger than "+strconv.Itoa(s.lim.MaxBytes)+" bytes together")
+	}
+	if s.deep {
+		why = append(why, "layers are nested deeper than "+strconv.Itoa(s.lim.MaxDepth))
+	}
+	return why
+}
+
+// unwrapWhy is Unwrap that says which limits stopped the work, and returns
+// the value of a panic, with layer 0 only, in failed.
+func unwrapWhy(cmd string, lim Limits) (layers []Layer, stop unwrapStop, failed any) {
 	defer func() {
 		if p := recover(); p != nil {
-			layers, why, failed = []Layer{origLayer(cmd)}, nil, p
+			layers, stop, failed = []Layer{origLayer(cmd)}, unwrapStop{}, p
 		}
 	}()
-	def := DefaultLimits()
-	if lim.MaxDepth <= 0 {
-		lim.MaxDepth = def.MaxDepth
-	}
-	if lim.MaxBytes <= 0 {
-		lim.MaxBytes = def.MaxBytes
-	}
-	if lim.Budget <= 0 {
-		lim.Budget = def.Budget
-	}
-	r := newRun(lim)
+	r := newRun(lim.orDefault())
 	layers, _ = unwrap(cmd, r)
 	return layers, r.stopped(), nil
 }
@@ -313,19 +342,9 @@ type run struct {
 	stopAt uint
 }
 
-// stopped says which limits stopped the run, one phrase for each.
-func (r *run) stopped() []string {
-	var why []string
-	if r.late {
-		why = append(why, "the "+r.lim.Budget.String()+" allowed for decoding ran out")
-	}
-	if r.full {
-		why = append(why, "the decoded layers are larger than "+strconv.Itoa(r.lim.MaxBytes)+" bytes together")
-	}
-	if r.deep {
-		why = append(why, "layers are nested deeper than "+strconv.Itoa(r.lim.MaxDepth))
-	}
-	return why
+// stopped says which limits stopped the run.
+func (r *run) stopped() unwrapStop {
+	return unwrapStop{late: r.late, full: r.full, deep: r.deep, lim: r.lim}
 }
 
 func newRun(lim Limits) *run {

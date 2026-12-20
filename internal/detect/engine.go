@@ -9,10 +9,11 @@ import (
 
 // Rule ids of the engine itself.
 const (
-	// ruleAnalysisLimit reports that the analysis of an event stopped at a
+	// RuleAnalysisLimit reports that the analysis of an event stopped at a
 	// limit, so findings may be missing. Running into one is itself a way
-	// to hide a command, and ordinary commands never do, so it is high.
-	ruleAnalysisLimit = "analysis-limit"
+	// to hide a command, and ordinary commands never do, so it is high. The
+	// daemon raises it too, for a stored event it could not analyse.
+	RuleAnalysisLimit = "analysis-limit"
 	// RuleRulesLoadError reports a rules file, or an entry of one, that
 	// was not loaded. The daemon raises it.
 	RuleRulesLoadError      = "rules-load-error"
@@ -26,6 +27,11 @@ const (
 	// clock is read between the pipelines and texts the steps read, so the
 	// analysis ends within the budget and the cost of the one in hand.
 	eventBudget = 500 * time.Millisecond
+	// userRuleShare is the part of eventBudget kept for the user's rules,
+	// which run after the rules that read the event: when there are user
+	// rules those stop at eventBudget less this, so that a command made to
+	// use up the time does not also switch the user's rules off.
+	userRuleShare = 100 * time.Millisecond
 	// engineSessions and engineFiles are the sessions the engine keeps and
 	// the files of each, see sessions.
 	engineSessions = 256
@@ -40,7 +46,6 @@ const (
 	cutTool       = "the tool rules"
 	cutIndicators = "the indicator rules"
 	cutSession    = "the session correlation"
-	cutUserRules  = "the user rules"
 )
 
 // clock is the deadline of one event. The steps of an analysis ask it
@@ -48,9 +53,11 @@ const (
 // it keeps what they named, for the analysis-limit finding. A nil clock
 // never runs out.
 type clock struct {
-	deadline time.Time
-	late     bool
-	ticks    uint
+	// deadline is when the time is up for the step that asks; end is the
+	// end of the event's time, which grant moves the deadline to.
+	deadline, end time.Time
+	late          bool
+	ticks         uint
 	// skipped counts the pieces of work left out, and cut names them, each
 	// once.
 	skipped int
@@ -58,7 +65,21 @@ type clock struct {
 }
 
 func newClock(budget time.Duration) *clock {
-	return &clock{deadline: time.Now().Add(budget)}
+	end := time.Now().Add(budget)
+	return &clock{deadline: end, end: end}
+}
+
+// grant gives the steps from here on the time up to the end of the
+// event's, whatever ran out before. What was cut stays noted.
+func (c *clock) grant() {
+	if c != nil {
+		c.deadline, c.late = c.end, false
+	}
+}
+
+// over reports that the time is up, without noting anything as cut.
+func (c *clock) over() bool {
+	return c != nil && (c.late || !time.Now().Before(c.deadline))
 }
 
 // expired reports that the time is up, in which case the caller leaves
@@ -117,7 +138,7 @@ func (c *clock) skips() int {
 // stopped for the reasons in why.
 func limitFinding(text string, why []string) Finding {
 	return Finding{
-		Rule: ruleAnalysisLimit, Severity: High, Evidence: evidence(text),
+		Rule: RuleAnalysisLimit, Severity: High, Evidence: evidence(text),
 		Message: "the analysis stopped at a limit, so findings may be missing: " + strings.Join(why, "; "),
 	}
 }
@@ -175,15 +196,25 @@ func (e *Engine) SetRules(rs RuleSet) {
 // analysis-error finding, and the steps after it still run; a panic
 // outside the steps is recovered too, and keeps what was found.
 func (e *Engine) Analyze(seq uint64, ev event.Event) (out []Finding) {
-	a := &analysis{e: e, seq: seq, clk: newClock(eventBudget)}
+	a := &analysis{e: e, seq: seq, clk: e.clock()}
 	defer func() {
 		if p := recover(); p != nil {
-			a.found = mergeFindings(a.found, append(a.errs, analysisError("analysis", p, origLayer(ev.Command))))
+			a.errs = append(a.errs, analysisError("analysis", p, origLayer(ev.Command)))
+			a.finish(ev)
 			out = a.sealed()
 		}
 	}()
 	a.run(ev)
 	return a.sealed()
+}
+
+// clock is the clock of an event that starts now.
+func (e *Engine) clock() *clock {
+	c := newClock(eventBudget)
+	if len(e.rules) > 0 {
+		c.deadline = c.end.Add(-userRuleShare)
+	}
+	return c
 }
 
 // analysis is the state of one Analyze call.
@@ -194,8 +225,11 @@ type analysis struct {
 	// found holds the findings of the steps done so far, and errs the
 	// steps that panicked.
 	found, errs []Finding
-	// why holds the limits the steps ran into, the clock's aside.
-	why []string
+	// pass is the shell analysis of the event's command, which keeps the
+	// limits it ran into; why holds those of the other steps. What the
+	// clock cut is the clock's to say.
+	pass *pass
+	why  []string
 }
 
 // sealed is the findings with the entry they belong to.
@@ -255,10 +289,25 @@ func (a *analysis) run(ev event.Event) {
 		}
 		a.found = append(a.found, Finding{Rule: ruleHarnessConfigChange, Severity: Medium, Evidence: evidence(shown), Message: msg})
 	}
+	if engineHook != nil {
+		engineHook("end")
+	}
+	a.step("suppressions", origLayer(ev.Command), func() { a.found = a.e.suppress(ev, a.found, a.clk) })
+	a.finish(ev)
+}
+
+// finish adds what is said about the analysis itself: the steps that
+// panicked, and one finding for every limit the steps ran into and for
+// what the clock cut. No suppression drops these. It runs once, at the
+// end of run or when a panic ended run early.
+func (a *analysis) finish(ev event.Event) {
 	a.found = mergeFindings(a.found, a.errs)
-	// One finding for every limit the steps ran into and for what the
-	// clock cut.
-	why := a.why
+	a.errs = nil
+	var why []string
+	if a.pass != nil {
+		why = append(why, a.pass.limits...)
+	}
+	why = append(why, a.why...)
 	if len(a.clk.cut) > 0 {
 		why = append(why, "the "+eventBudget.String()+" allowed for one event ran out before these were finished: "+strings.Join(a.clk.cut, ", "))
 	}
@@ -284,6 +333,7 @@ func (a *analysis) indicators(texts ...string) {
 func (a *analysis) toolPre(ev event.Event) {
 	e := a.e
 	p := &pass{ind: e.ind, clk: a.clk}
+	a.pass = p
 	orig := origLayer(ev.Command)
 	var single []Finding
 	if ev.ToolKind == event.KindShell {
@@ -297,12 +347,13 @@ func (a *analysis) toolPre(ev event.Event) {
 		linked = e.sess.observeTimed(a.seq, ev, func(text string) []Finding { return analyzeBounded(text, e.ind, a.clk) }, a.clk, p)
 	})
 	a.found = mergeFindings(a.found, linked)
-	var custom []Finding
-	var cut []string
-	a.step("user rules", orig, func() { custom, cut = e.userRules(ev, p.layers, a.clk) })
-	a.found = mergeFindings(a.found, custom)
-	a.why = append(p.limits, cut...)
-	a.step("suppressions", orig, func() { a.found = e.suppress(ev, a.found) })
+	// From here on the time is the user rules' as well.
+	a.clk.grant()
+	a.step("user rules", orig, func() {
+		custom, cut := e.userRules(ev, p.layers, a.clk)
+		a.found = mergeFindings(a.found, custom)
+		a.why = append(a.why, cut...)
+	})
 }
 
 // RuleInfo describes one rule for the documentation and the listings.
@@ -358,7 +409,7 @@ func BuiltinRules() []RuleInfo {
 		{ruleExecutesFlaggedFile, Critical, "A file written earlier in the session, whose content raised findings or is not known in full, is run."},
 		{ruleExecutesDownloadedFile, Critical, "A file or a directory downloaded earlier in the session is run."},
 		{ruleAnalysisError, High, "A step of the analysis stopped on an internal error; its findings may be missing. Cannot be suppressed."},
-		{ruleAnalysisLimit, High, "The analysis stopped at a limit of size, depth or time; findings may be missing. Cannot be suppressed."},
+		{RuleAnalysisLimit, High, "The analysis stopped at a limit of size, depth or time; findings may be missing. Cannot be suppressed."},
 		{RuleRulesLoadError, High, "A rules file, or an entry of one, was not loaded. Cannot be suppressed."},
 		{rulePermissionDenied, Info, "The harness denied a tool call."},
 		{ruleHarnessConfigChange, Medium, "The harness reports that its configuration changed."},

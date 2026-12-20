@@ -144,3 +144,83 @@ func TestScopesOfSubshells(t *testing.T) {
 		t.Errorf("token pipeline %+v", ts.Pipelines)
 	}
 }
+
+// TestLastPipelineStageIsEitherShell: bash runs the last stage of a
+// pipeline in a subshell and zsh in the shell itself, and which of them
+// reads the command is not known. A variable the last stage assigns is
+// afterwards read as either: the value it had or the new one, and the
+// more severe reading is the one reported.
+func TestLastPipelineStageIsEitherShell(t *testing.T) {
+	t.Parallel()
+	const (
+		key  = "credential-access/high"
+		root = "destructive-delete/critical"
+	)
+	for _, c := range []struct {
+		cmd     string
+		want    string
+		present bool
+	}{
+		// The old value, as bash keeps it.
+		{"f=~/.ssh/id_rsa; : | f=/tmp/x; cat $f", key, true},
+		{"f=/; cat | f=/tmp/x; rm -rf $f", root, true},
+		{"f=/; cat | export f=/tmp/x; rm -rf $f", root, true},
+		{"f=/; cat | { f=/tmp/x; }; rm -rf $f", root, true},
+		{"f=/; cat | { f=/tmp/x; true; }; rm -rf $f", root, true},
+		{"f=/; cat | while read l; do f=/tmp/x; done; rm -rf $f", root, true},
+		{"f=/; cat | if true; then f=/tmp/x; fi; rm -rf $f", root, true},
+		{"f=/; cat | case x in x) f=/tmp/x ;; esac; rm -rf $f", root, true},
+		{"f=/; a | b | f=/tmp/x; rm -rf $f", root, true},
+		{"f=/; : | f=/tmp/x; : | f=/tmp/y; rm -rf $f", root, true},
+		{"( f=/; : | f=/tmp/x; rm -rf $f )", root, true},
+		// The new value, as zsh sets it.
+		{"true | f=~/.ssh/id_rsa; cat $f", key, true},
+		{"f=/tmp/x; : | f=~/.ssh/id_rsa; cat $f", key, true},
+		{"f=/tmp/x; cat | { f=/; true; }; rm -rf $f", root, true},
+		{"f=/tmp/x; cat | while read l; do f=/; done; rm -rf $f", root, true},
+		{"f=/tmp/x; : | f=~/.bashrc; echo x >> $f", "persistence-shell-rc/high", true},
+		// Each reading is of the command as that shell would run it, with
+		// the value wherever the variable stands: as a word of its own,
+		// inside a word, as the target of a redirection, as the last
+		// operand of several.
+		{"f=~/.bashrc; : | f=/tmp/x; echo x >> $f", "persistence-shell-rc/high", true},
+		{"f=~/.claude; : | f=~/.bashrc; cp x $f", "persistence-shell-rc/high", true},
+		{"f=~/.bashrc; : | f=~/.claude; cp x $f", "persistence-shell-rc/high", true},
+		{"d=~/.ssh; : | d=/tmp; cat $d/id_rsa", key, true},
+		{"d=/tmp; : | d=~/.ssh; cat $d/id_rsa", key, true},
+		{"d=/tmp; : | d=/var/tmp; cat $d/notes.txt", "", false},
+		// A variable with no value before may have none after: the word it
+		// stands in may be empty.
+		{"true | DIR=build; rm -rf $DIR/", "destructive-delete/medium", true},
+		{"DIR=out; true | DIR=build; rm -rf $DIR/", "destructive-delete/medium", false},
+		{"true | DIR=build; DIR=out; rm -rf $DIR/", "destructive-delete/medium", false},
+		// Neither value is of interest.
+		{"f=/tmp/a; echo x | f=/tmp/b; cat $f", "", false},
+		{"f=/tmp/a; echo x | { f=/tmp/b; true; }; rm -rf $f", "", false},
+		// Inside the stage both shells read the new value.
+		{"f=/; cat | { f=/tmp/x; rm -rf $f; }", root, false},
+		// A plain assignment after it is the one value again.
+		{"f=/; : | f=/tmp/x; f=/tmp/y; rm -rf $f", root, false},
+		// What a subshell did to the variable ends with it, either way.
+		{"f=/tmp/a; ( f=/; : | f=/tmp/x ); rm -rf $f", root, false},
+		{"f=/tmp/a; ( f=/tmp/x; : | f=/ ); rm -rf $f", root, false},
+		// A stage that is not the last is a subshell in both.
+		{"f=/tmp/a; f=/ | cat; rm -rf $f", root, false},
+	} {
+		got := pairs(fullAnalysis(c.cmd))
+		switch {
+		case c.want == "" && len(got) != 0:
+			t.Errorf("%q\n got %v, want nothing", c.cmd, keys(got))
+		case c.want != "" && got[c.want] != c.present:
+			t.Errorf("%q\n got %v\nwant %s present: %v", c.cmd, keys(got), c.want, c.present)
+		}
+	}
+	// The tokenizer's reading marks the last stage too.
+	ts := tokenScript("a=1 | b=2", newRun(testLimits))
+	if len(ts.Pipelines) != 1 || !ts.Pipelines[0][1].tail || ts.Pipelines[0][0].tail {
+		t.Errorf("token pipeline %+v", ts.Pipelines)
+	}
+	if one := tokenScript("a=1", newRun(testLimits)); one.Pipelines[0][0].tail {
+		t.Error("a command that is no pipeline stage is marked as a last stage")
+	}
+}

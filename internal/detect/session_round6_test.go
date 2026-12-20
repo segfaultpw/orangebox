@@ -45,6 +45,12 @@ func scopeRows(add func(name string, want []string, evs ...event.Event)) {
 		wrEv(P+"/Makefile", "clean:\n\tDIR=build; echo $$DIR\n\trm -rf $$DIR/\n"), shEv("make clean"))
 	add("docker: a variable of the step before may be empty in a recursive delete", fires(sEFM),
 		wrEv(P+"/Dockerfile", "FROM alpine\nRUN DIR=build; echo $DIR\nRUN rm -rf $DIR/\n"), shEv("docker build ."))
+	// The last stage of a pipeline runs in a subshell in bash and in the
+	// shell itself in zsh: a variable it sets is read as either value.
+	add("a variable the last pipeline stage changed, as bash keeps it", fires(sEF), gen, shEv("f=./gen.sh; : | f=./other.sh; bash $f"))
+	add("a variable the last pipeline stage set, as zsh sets it", fires(sEF), gen, shEv("f=./other.sh; : | f=./gen.sh; bash $f"))
+	add("a variable the last pipeline stage changed between two other files", silent, gen, shEv("f=./a.sh; : | f=./b.sh; bash $f"))
+
 	add("cron: a variable of the job before may be empty in a recursive delete", fires(sEFM),
 		wrEv("/tmp/r6", "0 3 * * * DIR=build; echo $DIR\n5 3 * * * rm -rf $DIR/\n"), shEv("crontab /tmp/r6"))
 }

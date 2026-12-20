@@ -10,8 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
+	"regexp/syntax"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 
@@ -83,20 +84,24 @@ const (
 	maxIndicatorBytes = 253
 	// maxRulesFileBytes bounds one rules file.
 	maxRulesFileBytes = 1 << 20
-	// maxRuleWork bounds one match of a pattern against a text, as the
-	// product of their lengths in bytes: RE2 takes time linear in that
-	// product at worst, about 5 ns for each unit as measured, and a match
-	// cannot be stopped once it has started. So one match takes under
-	// 100 ms. A pattern of 16 bytes reads 1 MiB of text, the most a tool
-	// input holds by default, one of 64 bytes 256 KiB, and the longest, of
-	// 1,024 bytes, 16 KiB.
-	maxRuleWork = 16 << 20
+	// maxRegexInsts bounds the compiled program of one pattern, in
+	// instructions. The matcher's work on a text is at worst its length
+	// times that number, and a counted repetition makes many instructions
+	// of few bytes: `[^!]{1000}!` is 11 bytes and 1,003 instructions.
+	maxRegexInsts = 2000
 )
+
+// directWork is the work, text bytes times instructions, up to which a
+// pattern is matched against the whole text at once, which cannot be
+// stopped: at about 5 ns for each unit at worst, a millisecond or two.
+// Past it the text is read through the clock of the event. A variable so
+// that the tests can take either way.
+var directWork = 256 << 10
 
 // unsuppressible are the rules no suppression drops: the ones that say
 // the record itself or the analysis is at stake.
 var unsuppressible = map[string]bool{
-	ruleOversightTamper: true, ruleAnalysisLimit: true, ruleAnalysisError: true, RuleRulesLoadError: true,
+	ruleOversightTamper: true, RuleAnalysisLimit: true, ruleAnalysisError: true, RuleRulesLoadError: true,
 }
 
 // Values of UserRule.Field.
@@ -118,7 +123,7 @@ type userRule struct {
 	id          string
 	sev         Severity
 	kind, field string
-	re          *regexp.Regexp
+	m           *matcher
 	msg         string
 	anyLayer    bool
 }
@@ -127,7 +132,7 @@ type userRule struct {
 // not set.
 type suppression struct {
 	rule      string
-	path, cmd *regexp.Regexp
+	path, cmd *matcher
 }
 
 // compiled is a RuleSet ready for the engine.
@@ -149,9 +154,36 @@ func validID(id string) bool {
 	return true
 }
 
-// pattern compiles one regular expression of a rules file. RE2 has no
-// backtracking: a match takes time linear in the text.
-func pattern(key, expr string) (*regexp.Regexp, error) {
+// matcher is one regular expression of a rules file, ready to be matched
+// against texts of any size under the clock of an event.
+//
+// RE2 has no backtracking, but a match cannot be stopped once it has
+// started, and on a text of megabytes it may take seconds. So a text past
+// directWork is read by the pattern through a reader that ends when the
+// event's time is up. Read so, the pattern cannot jump to the places a
+// match may start at, which is what makes a pattern that starts with a
+// literal fast; the matcher does that itself: every match starts with one
+// of lits, or with the one of them skip runes into it, and the pattern is
+// tried at each place one of them stands. A pattern without any may have
+// need, a literal every match holds somewhere: a text without it is not
+// read at all.
+type matcher struct {
+	re *regexp.Regexp
+	// at is the pattern matched only at the start of what it reads, and
+	// atCtx the same after one rune of any kind, which gives \b and ^ at
+	// the start of the pattern the character before the match.
+	at, atCtx *regexp.Regexp
+	lits      []string
+	skip      int
+	need      string
+	// fold says lit and need are in lower case and match any case.
+	fold  bool
+	insts int
+}
+
+// compilePattern compiles one regular expression of a rules file. key
+// names it in an error.
+func compilePattern(key, expr string) (*matcher, error) {
 	if len(expr) > maxRegexBytes {
 		return nil, fmt.Errorf("%s is %d bytes long, the limit is %d", key, len(expr), maxRegexBytes)
 	}
@@ -159,7 +191,327 @@ func pattern(key, expr string) (*regexp.Regexp, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", key, err)
 	}
-	return re, nil
+	tree, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", key, err)
+	}
+	tree = tree.Simplify()
+	prog, err := syntax.Compile(tree)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", key, err)
+	}
+	m := &matcher{re: re, insts: len(prog.Inst)}
+	if m.insts > maxRegexInsts {
+		return nil, fmt.Errorf("%s is too expensive: its compiled program has %d instructions, the limit is %d", key, m.insts, maxRegexInsts)
+	}
+	m.lits, m.skip, m.fold = searchable(leadLiterals(tree))
+	if m.lits == nil {
+		m.need, m.fold = neededLiteral(tree)
+	} else {
+		// Both compile if expr does: the group keeps its flags and its
+		// alternatives to itself.
+		if m.at, err = regexp.Compile(`\A(?:` + expr + `)`); err == nil {
+			m.atCtx, err = regexp.Compile(`\A(?s:.)(?:` + expr + `)`)
+		}
+		if err != nil {
+			m.lits, m.skip, m.at, m.atCtx = nil, 0, nil, nil
+		}
+	}
+	return m, nil
+}
+
+// maxLeadLiterals bounds the literals a pattern is searched by.
+const maxLeadLiterals = 16
+
+// lead is a literal a match may start with, and whether it matches in any
+// case.
+type lead struct {
+	runes []rune
+	fold  bool
+}
+
+// leadLiterals is the literals of which every match of re starts with
+// one, after assertions that take no text; nil when that cannot be said:
+// the literal a pattern starts with, those of each alternative, and a
+// literal followed by alternatives joined with theirs, which is how the
+// parser writes alternatives with a common start.
+func leadLiterals(re *syntax.Regexp) []lead {
+	switch re.Op {
+	case syntax.OpLiteral:
+		return []lead{{re.Rune, re.Flags&syntax.FoldCase != 0}}
+	case syntax.OpCapture:
+		return leadLiterals(re.Sub[0])
+	case syntax.OpAlternate:
+		var out []lead
+		for _, sub := range re.Sub {
+			ls := leadLiterals(sub)
+			if ls == nil || len(out)+len(ls) > maxLeadLiterals {
+				return nil
+			}
+			out = append(out, ls...)
+		}
+		return out
+	case syntax.OpConcat:
+		for i, sub := range re.Sub {
+			switch sub.Op {
+			case syntax.OpBeginLine, syntax.OpBeginText, syntax.OpWordBoundary, syntax.OpNoWordBoundary, syntax.OpEmptyMatch:
+				continue
+			}
+			first := leadLiterals(sub)
+			if sub.Op != syntax.OpLiteral || i+1 >= len(re.Sub) {
+				return first
+			}
+			// What follows a literal makes it longer where it starts with
+			// literals too, in the same case.
+			rest := leadLiterals(&syntax.Regexp{Op: syntax.OpConcat, Sub: re.Sub[i+1:]})
+			if rest == nil {
+				return first
+			}
+			out := make([]lead, 0, len(rest))
+			for _, r := range rest {
+				if r.fold != first[0].fold {
+					return first
+				}
+				out = append(out, lead{append(append([]rune(nil), first[0].runes...), r.runes...), r.fold})
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+// searchable turns the literals a match starts with into what the text is
+// searched for, see literalRun. One literal may be searched for by a part
+// of it that starts skip runes in; of several each is searched for from
+// its first rune, so that the places found are in the order the matches
+// would start in. nil when one of them cannot be searched for, or they
+// differ in case.
+func searchable(leads []lead) (lits []string, skip int, fold bool) {
+	if len(leads) == 0 {
+		return nil, 0, false
+	}
+	fold = leads[0].fold
+	if len(leads) == 1 {
+		run, skip := literalRun(leads[0].runes, fold, 2)
+		if run == "" {
+			return nil, 0, false
+		}
+		return []string{run}, skip, fold
+	}
+	for _, l := range leads {
+		run, skip := literalRun(l.runes, l.fold, 2)
+		if l.fold != fold || run == "" || skip != 0 {
+			return nil, 0, false
+		}
+		lits = append(lits, run)
+	}
+	return lits, 0, fold
+}
+
+// neededLiteral is the longest literal, of three bytes at least, that
+// every match of re holds: one of the parts of the pattern that follow
+// one another at its top.
+func neededLiteral(re *syntax.Regexp) (need string, fold bool) {
+	for re.Op == syntax.OpCapture {
+		re = re.Sub[0]
+	}
+	if re.Op != syntax.OpConcat {
+		return "", false
+	}
+	for _, sub := range re.Sub {
+		for sub.Op == syntax.OpCapture {
+			sub = sub.Sub[0]
+		}
+		if sub.Op != syntax.OpLiteral {
+			continue
+		}
+		f := sub.Flags&syntax.FoldCase != 0
+		if run, _ := literalRun(sub.Rune, f, 3); len(run) > len(need) {
+			need, fold = run, f
+		}
+	}
+	return need, fold
+}
+
+// literalRun is the longest part of the literal lit that can be searched
+// for as bytes, of at least min bytes, and the number of runes before it.
+// A literal that matches as written is searched for whole. One that
+// matches in any case is searched for in lower case among the ASCII
+// letters only, so it may hold no other character, and neither k nor s:
+// in any case those also match the Kelvin sign and the long s, which are
+// not ASCII.
+func literalRun(lit []rune, fold bool, min int) (run string, skip int) {
+	if !fold {
+		if s := string(lit); len(s) >= min {
+			return s, 0
+		}
+		return "", 0
+	}
+	start := 0
+	for i := 0; i <= len(lit); i++ {
+		if i < len(lit) {
+			if r := lit[i] | 0x20; lit[i] < utf8.RuneSelf && r != 'k' && r != 's' {
+				continue
+			}
+		}
+		if i-start > len(run) && i-start >= min {
+			run, skip = strings.ToLower(string(lit[start:i])), start
+		}
+		start = i + 1
+	}
+	return run, skip
+}
+
+// matching is what the matches of one event share: its clock, and the
+// lower-case form of each text that a pattern searched in any case.
+type matching struct {
+	clk   *clock
+	lower map[string]string
+}
+
+// folded is text with its ASCII letters in lower case, byte for byte.
+func (mc *matching) folded(text string) string {
+	if low, ok := mc.lower[text]; ok {
+		return low
+	}
+	b := []byte(text)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 0x20
+		}
+	}
+	if mc.lower == nil {
+		mc.lower = map[string]string{}
+	}
+	low := string(b)
+	mc.lower[text] = low
+	return low
+}
+
+// clockReader gives a text to a pattern rune by rune and ends it when the
+// time of the event is up, which it asks every few KiB. cut says that is
+// how it ended.
+type clockReader struct {
+	s    string
+	i    int
+	clk  *clock
+	next int
+	cut  bool
+}
+
+func (r *clockReader) ReadRune() (rune, int, error) {
+	if r.i >= r.next {
+		if r.clk.over() {
+			r.cut = true
+			return 0, 0, io.EOF
+		}
+		r.next = r.i + 4<<10
+	}
+	if r.i >= len(r.s) {
+		return 0, 0, io.EOF
+	}
+	if c := r.s[r.i]; c < utf8.RuneSelf {
+		r.i++
+		return rune(c), 1, nil
+	}
+	c, n := utf8.DecodeRuneInString(r.s[r.i:])
+	r.i += n
+	return c, n, nil
+}
+
+// find is the first match of the pattern in text, as FindStringIndex
+// gives it, or nil. cut reports that the time of the event ran out before
+// the answer was known; nothing is then said of the text.
+func (m *matcher) find(text string, mc *matching) (loc []int, cut bool) {
+	if mc.clk.over() {
+		return nil, true
+	}
+	if len(text)*m.insts <= directWork {
+		return m.re.FindStringIndex(text), false
+	}
+	if m.lits != nil {
+		return m.findAtLiteral(text, mc)
+	}
+	if m.need != "" {
+		hay := text
+		if m.fold {
+			hay = mc.folded(text)
+		}
+		if !strings.Contains(hay, m.need) {
+			return nil, false
+		}
+	}
+	return m.scan(text, mc)
+}
+
+// scan reads the whole text through the clock.
+func (m *matcher) scan(text string, mc *matching) (loc []int, cut bool) {
+	r := &clockReader{s: text, clk: mc.clk}
+	loc = m.re.FindReaderIndex(r)
+	if r.cut {
+		return nil, true
+	}
+	return loc, false
+}
+
+// findAtLiteral tries the pattern at every place one of its literals
+// stands, the first first, which is where the first match starts if there
+// is one. A text made to hold a literal everywhere would cost more this
+// way than read once from end to end, so past that much work it is.
+func (m *matcher) findAtLiteral(text string, mc *matching) (loc []int, cut bool) {
+	hay := text
+	if m.fold {
+		hay = mc.folded(text)
+	}
+	// next holds, for each literal, the next place it stands at, -1 for
+	// none.
+	next := make([]int, len(m.lits))
+	for k, lit := range m.lits {
+		next[k] = strings.Index(hay, lit)
+	}
+	spent := 0
+	for {
+		at := -1
+		for k, n := range next {
+			if n >= 0 && (at < 0 || n < next[at]) {
+				at = k
+			}
+		}
+		if at < 0 {
+			return nil, false
+		}
+		p := next[at]
+		if i := strings.Index(hay[p+1:], m.lits[at]); i >= 0 {
+			next[at] = p + 1 + i
+		} else {
+			next[at] = -1
+		}
+		// The match starts skip runes before the literal.
+		start, ok := p, true
+		for k := 0; k < m.skip && ok; k++ {
+			_, n := utf8.DecodeLastRuneInString(text[:start])
+			start, ok = start-n, n > 0
+		}
+		if !ok {
+			continue
+		}
+		re, begin := m.at, start
+		if start > 0 {
+			_, n := utf8.DecodeLastRuneInString(text[:start])
+			re, begin = m.atCtx, start-n
+		}
+		r := &clockReader{s: text, i: begin, clk: mc.clk}
+		got := re.FindReaderIndex(r)
+		if r.cut {
+			return nil, true
+		}
+		if got != nil {
+			return []int{start, begin + got[1]}, false
+		}
+		if spent += r.i - begin + 64; spent > len(text) {
+			return m.scan(text, mc)
+		}
+	}
 }
 
 func (r UserRule) compile() (userRule, error) {
@@ -187,7 +539,7 @@ func (r UserRule) compile() (userRule, error) {
 	if out.sev, err = ParseSeverity(r.Severity); err != nil {
 		return out, fmt.Errorf("rule %s: %w", r.ID, err)
 	}
-	if out.re, err = pattern("regex", r.Regex); err != nil {
+	if out.m, err = compilePattern("regex", r.Regex); err != nil {
 		return out, fmt.Errorf("rule %s: %w", r.ID, err)
 	}
 	if out.msg == "" {
@@ -210,12 +562,12 @@ func (s Suppression) compile() (suppression, error) {
 	}
 	var err error
 	if s.PathRegex != "" {
-		if out.path, err = pattern("path_regex", s.PathRegex); err != nil {
+		if out.path, err = compilePattern("path_regex", s.PathRegex); err != nil {
 			return out, fmt.Errorf("suppress %s: %w", s.Rule, err)
 		}
 	}
 	if s.CommandRegex != "" {
-		if out.cmd, err = pattern("command_regex", s.CommandRegex); err != nil {
+		if out.cmd, err = compilePattern("command_regex", s.CommandRegex); err != nil {
 			return out, fmt.Errorf("suppress %s: %w", s.Rule, err)
 		}
 	}
@@ -286,6 +638,9 @@ type LoadProblem struct {
 // LoadError is the error of LoadRules: every file and entry it left out.
 type LoadError struct {
 	Problems []LoadProblem
+	// Dir says the directory itself could not be read, so that nothing is
+	// known of the rules in it.
+	Dir bool
 }
 
 func (e *LoadError) Error() string {
@@ -315,8 +670,9 @@ type ruleFile struct {
 
 // LoadRules reads every *.toml file of dir, in the order of their names,
 // into one rule set. The hash is the SHA-256 over the names and contents
-// of those files, in that order; a directory that does not exist gives no
-// rules and a zero hash.
+// of the files that loaded, in that order, which is the rule set in
+// force; a directory that does not exist gives no rules and the hash of no
+// files, as an empty one does.
 //
 // A file that cannot be read, is not valid TOML, has a key that is not
 // known, or holds a rule, suppression or indicator that is not valid, is
@@ -332,10 +688,10 @@ func LoadRules(dir string) (RuleSet, [32]byte, error) {
 	var rs RuleSet
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return rs, [32]byte{}, nil
+		return rs, sha256.Sum256(nil), nil
 	}
 	if err != nil {
-		return rs, [32]byte{}, &LoadError{Problems: []LoadProblem{{File: filepath.Base(dir), Err: err.Error(), Skipped: true}}}
+		return rs, sha256.Sum256(nil), &LoadError{Dir: true, Problems: []LoadProblem{{File: filepath.Base(dir), Err: err.Error(), Skipped: true}}}
 	}
 	h := sha256.New()
 	var problems []LoadProblem
@@ -354,12 +710,6 @@ func LoadRules(dir string) (RuleSet, [32]byte, error) {
 		} else {
 			data, rerr = readCapped(filepath.Join(dir, name))
 		}
-		var size [8]byte
-		binary.BigEndian.PutUint64(size[:], uint64(len(data)))
-		_, _ = io.WriteString(h, name) // a hash never fails to write
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write(size[:])
-		_, _ = h.Write(data)
 		if rerr != nil {
 			problems = append(problems, LoadProblem{File: name, Err: rerr.Error(), Skipped: true})
 			continue
@@ -372,6 +722,12 @@ func LoadRules(dir string) (RuleSet, [32]byte, error) {
 			problems = append(problems, LoadProblem{File: name, Err: err.Error(), Skipped: true})
 			continue
 		}
+		var size [8]byte
+		binary.BigEndian.PutUint64(size[:], uint64(len(data)))
+		_, _ = io.WriteString(h, name) // a hash never fails to write
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(size[:])
+		_, _ = h.Write(data)
 		for _, r := range part.Rules {
 			ids[r.ID] = true
 		}
@@ -458,21 +814,12 @@ func parseRules(data []byte, sofar *RuleSet, ids map[string]bool) (part RuleSet,
 	return part, dropped, nil
 }
 
-// bounded is text cut to what the pattern re may read of it within
-// maxRuleWork; cut reports that it was cut.
-func bounded(re *regexp.Regexp, text string) (head string, cut bool) {
-	if limit := maxRuleWork / max(len(re.String()), 1); len(text) > limit {
-		return text[:limit], true
-	}
-	return text, false
-}
-
 // userRules applies the user's rules to a tool_pre event whose command
 // has the layers given, nil for none. A rule gives one finding, for the
 // first text it matches: the command and its layers in order, then the
 // paths, the URLs, the content and the other strings, as its field says.
-// A text too long to match within maxRuleWork is matched up to there, and
-// limits says so, as it does for the rules the clock left out.
+// When the time of the event runs out the rule being matched and those
+// after it are left, and limits names the rule.
 func (e *Engine) userRules(ev event.Event, layers []Layer, clk *clock) (out []Finding, limits []string) {
 	if ev.Event != event.ToolPre {
 		return nil, nil
@@ -504,7 +851,7 @@ func (e *Engine) userRules(ev event.Event, layers []Layer, clk *clock) (out []Fi
 			strs = append(strs, text{s, 0})
 		}
 	}
-	short := false
+	mc := &matching{clk: clk}
 	for i := range e.rules {
 		r := &e.rules[i]
 		if r.kind != "" && r.kind != ev.ToolKind {
@@ -529,34 +876,35 @@ func (e *Engine) userRules(ev event.Event, layers []Layer, clk *clock) (out []Fi
 	texts:
 		for _, g := range groups {
 			for _, t := range g {
-				if clk.expired(cutUserRules) {
-					return out, limits
+				loc, cut := r.m.find(t.s, mc)
+				if cut {
+					why := "the user rule " + r.id + " was stopped when the " + eventBudget.String() + " allowed for one event ran out"
+					if left := len(e.rules) - i - 1; left > 0 {
+						why += ", and the " + plural(left, "user rule") + " after it did not run"
+					}
+					return out, []string{why}
 				}
-				head, cut := bounded(r.re, t.s)
-				if cut && !short {
-					short = true
-					limits = append(limits, "the user rule "+r.id+" read only the first "+strconv.Itoa(len(head))+" bytes of a text of "+strconv.Itoa(len(t.s)))
-				}
-				if loc := r.re.FindStringIndex(head); loc != nil {
-					out = append(out, Finding{Rule: r.id, Severity: r.sev, Message: r.msg, Layer: t.layer, Evidence: evidence(head[loc[0]:loc[1]])})
+				if loc != nil {
+					out = append(out, Finding{Rule: r.id, Severity: r.sev, Message: r.msg, Layer: t.layer, Evidence: evidence(t.s[loc[0]:loc[1]])})
 					break texts
 				}
 			}
 		}
 	}
-	return out, limits
+	return out, nil
 }
 
 // suppress drops the findings the user's suppressions cover. A pattern
-// that cannot read a whole text within maxRuleWork does not match it: a
-// finding is not dropped on a guess.
-func (e *Engine) suppress(ev event.Event, fs []Finding) []Finding {
+// that the time of the event does not let read a whole text does not
+// match it: a finding is not dropped on a guess.
+func (e *Engine) suppress(ev event.Event, fs []Finding, clk *clock) []Finding {
 	if len(e.supp) == 0 || len(fs) == 0 {
 		return fs
 	}
-	matches := func(re *regexp.Regexp, texts ...string) bool {
+	mc := &matching{clk: clk}
+	matches := func(m *matcher, texts ...string) bool {
 		for _, t := range texts {
-			if _, cut := bounded(re, t); !cut && re.MatchString(t) {
+			if loc, cut := m.find(t, mc); !cut && loc != nil {
 				return true
 			}
 		}

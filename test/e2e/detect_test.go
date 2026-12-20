@@ -178,36 +178,142 @@ message = "terraform destroy is not for agents"
 	assertVerified(t, i, len(recs))
 }
 
+// TestBrokenRulesFileKeepsOldRules: a rules file that no longer loads is
+// left out and reported, as at a start, and the rules of the files that
+// load stay in force.
 func TestBrokenRulesFileKeepsOldRules(t *testing.T) {
 	i := Prepare(t, "")
 	i.WriteRule("10-team.toml", "[[rule]]\nid = \"no-destroy\"\nseverity = \"high\"\nfield = \"command\"\nregex = \"terraform destroy\"\n")
+	i.WriteRule("20-more.toml", "[[rule]]\nid = \"no-apply\"\nseverity = \"low\"\nfield = \"command\"\nregex = \"terraform apply\"\n")
 	i.Restart()
 
-	i.WriteRule("10-team.toml", "[[rule]]\nid = \"no-destroy\"\nseverity = \"high\"\nfield = \"command\"\nregex = \"terraform (destroy\"\n")
+	i.WriteRule("20-more.toml", "[[rule]]\nid = \"no-apply\"\nseverity = \"low\"\nfield = \"command\"\nregex = \"terraform (apply\"\n")
 	load := i.Reload()
 	var data map[string]any
 	if err := json.Unmarshal(load.Body.Data, &data); err != nil {
 		t.Fatal(err)
 	}
-	if data["kept"] != true || data["rules"] != float64(1) || !strings.Contains(fmt.Sprint(data["error"]), "10-team.toml") {
+	if !reflect.DeepEqual(data["skipped"], []any{"20-more.toml"}) || data["rules"] != float64(1) || !strings.Contains(fmt.Sprint(data["error"]), "20-more.toml") {
 		t.Fatalf("config_load data = %v", data)
 	}
 	fs, entries := waitFindings(t, i, load.Body.Seq)
 	if len(fs) != 1 || fs[0].Rule != detect.RuleRulesLoadError || fs[0].Severity != detect.High ||
-		!strings.Contains(fs[0].Message, "10-team.toml") || !strings.Contains(fs[0].Message, "regex") || entries[0].Body.Seq != load.Body.Seq+1 {
+		!strings.Contains(fs[0].Message, "20-more.toml") || !strings.Contains(fs[0].Message, "regex") || entries[0].Body.Seq != load.Body.Seq+1 {
 		t.Fatalf("findings = %+v", fs)
 	}
-	if !strings.Contains(i.Stderr(), "10-team.toml") {
+	if !strings.Contains(i.Stderr(), "20-more.toml") {
 		t.Fatalf("stderr = %q", i.Stderr())
 	}
 
+	assertSilentZero(t, "hook", RunHook(t, bash(t, "terraform apply"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit)
+	gone := lastEvent(t, i)
 	assertSilentZero(t, "hook", RunHook(t, bash(t, "terraform destroy"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit)
 	ev := lastEvent(t, i)
 	if fs, _ = waitFindings(t, i, ev.Body.Seq); len(fs) != 1 || fs[0].Rule != "no-destroy" || fs[0].Severity != detect.High {
-		t.Fatalf("the old rule is gone: %+v", fs)
+		t.Fatalf("the rule of the file that loads is gone: %+v", fs)
 	}
 	i.Stop()
-	assertVerified(t, i, len(i.Log()))
+	recs := i.Log()
+	if fs, _ := findingsOf(t, recs, gone.Body.Seq); len(fs) != 0 {
+		t.Fatalf("the rule of the file that does not load fired: %+v", fs)
+	}
+	assertVerified(t, i, len(recs))
+}
+
+// vmHWM is the peak resident set size of the process pid, in bytes.
+func vmHWM(t *testing.T, pid int) int64 {
+	t.Helper()
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(line, "VmHWM:"); ok {
+			var kb int64
+			if _, err := fmt.Sscanf(strings.TrimSpace(rest), "%d kB", &kb); err != nil {
+				t.Fatalf("VmHWM line %q: %v", line, err)
+			}
+			return kb << 10
+		}
+	}
+	t.Fatal("no VmHWM in /proc status")
+	return 0
+}
+
+// TestLargeHookFloodStaysBounded sends 200 hooks of a megabyte each, far
+// faster than they can be analysed. Every one is stored and acked at
+// once, the daemon's memory stays bounded, the events that were not
+// analysed are told, and the daemon stops in time with a stop entry.
+func TestLargeHookFloodStaysBounded(t *testing.T) {
+	if testing.Short() {
+		t.Skip("sends 200 MiB; skipped under -short")
+	}
+	i := Start(t)
+	before := vmHWM(t, i.cmd.Process.Pid)
+	hostile := bash(t, "echo x | tee "+strings.Repeat("f ", (1<<20-4096)/2))
+	const n = 200
+	var slowest time.Duration
+	for range n {
+		r := RunHook(t, hostile, "--harness", "claude-code", "--socket", i.Socket())
+		assertSilentZero(t, "hook", r, hookLimit)
+		slowest = max(slowest, r.Took)
+	}
+	peak := vmHWM(t, i.cmd.Process.Pid)
+	t.Logf("%d hooks of %d bytes: slowest %v; peak resident memory %d MiB (%d MiB before)", n, len(hostile), slowest, peak>>20, before>>20)
+	if peak > 400<<20 {
+		t.Fatalf("peak resident memory %d MiB, want under 400", peak>>20)
+	}
+	start := time.Now()
+	i.Stop()
+	t.Logf("stopped in %v", time.Since(start))
+
+	recs := i.Log()
+	evs := events(recs)
+	if len(evs) != n {
+		t.Fatalf("%d event entries for %d hooks", len(evs), n)
+	}
+	// Every event was analysed or is covered by a finding that says it was
+	// not: the queue being full, or the daemon stopping.
+	analysed, told := 0, 0
+	for _, r := range recs {
+		if r.Body.Kind != entry.KindFinding {
+			continue
+		}
+		var f detect.Finding
+		if err := json.Unmarshal(r.Body.Data, &f); err != nil {
+			t.Fatal(err)
+		}
+		var k, from, to int
+		switch {
+		case f.Rule == "unparseable-command":
+			analysed++
+		case f.Rule != detect.RuleAnalysisLimit || !strings.HasPrefix(f.Message, "not analysed: "):
+		case f.Message == "not analysed: the detection queue is full":
+			told++
+		case strings.Contains(f.Message, "events of the session were not analysed"):
+			if _, err := fmt.Sscanf(f.Message, "not analysed: the detection queue is full; %d events", &k); err != nil {
+				t.Fatalf("message %q: %v", f.Message, err)
+			}
+			told += k
+		default:
+			if _, err := fmt.Sscanf(f.Message, "not analysed: the daemon stopped with %d stored events still waiting for detection, the entries %d to %d", &k, &from, &to); err != nil {
+				t.Fatalf("message %q: %v", f.Message, err)
+			}
+			told += k
+		}
+	}
+	t.Logf("%d events analysed, %d told as not analysed", analysed, told)
+	if analysed+told != n || told == 0 {
+		t.Fatalf("%d analysed and %d told as not analysed, of %d", analysed, told, n)
+	}
+	if recs[len(recs)-1].Body.Kind != entry.KindDaemonStop {
+		t.Fatalf("last entry is %s", recs[len(recs)-1].Body.Kind)
+	}
+	assertSeqsContinuous(t, recs)
+	rep := i.Verify()
+	if !rep.OK() || !rep.MACChecked || rep.Entries != uint64(len(recs)) {
+		t.Fatalf("verify: ok %v, macs checked %v, %d entries of %d", rep.OK(), rep.MACChecked, rep.Entries, len(recs))
+	}
 }
 
 // corpusLine is the first command of the malicious corpus that must raise

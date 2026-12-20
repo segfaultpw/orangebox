@@ -60,6 +60,10 @@ type env struct {
 	wrap    func(*store.Store) appender
 	// detect has start enable the detection engine.
 	detect bool
+	// queueBytes and drainLimit, when set, replace the bound on the text
+	// queued for the observers and the time a shutdown waits for them.
+	queueBytes int
+	drainLimit time.Duration
 }
 
 // newEnv prepares a state directory with a fresh key, a run directory that
@@ -111,11 +115,18 @@ type running struct {
 func (e *env) start(observers ...Observer) *running {
 	e.t.Helper()
 	before := len(e.records())
+	loads := len(rulesLoads(e.t, e.records()))
 	r := &running{env: e, d: New(e.cfg, e.cfgPath), logs: &syncBuffer{}, errc: make(chan error, 1)}
 	r.d.log = log.New(r.logs, "orangeboxd: ", 0)
 	r.d.wrap = e.wrap
 	if e.detect {
 		r.d.EnableDetection()
+	}
+	if e.queueBytes > 0 {
+		r.d.obsQ = newObsQueue(observeQueue, e.queueBytes)
+	}
+	if e.drainLimit > 0 {
+		r.d.drainLimit = e.drainLimit
 	}
 	for _, o := range observers {
 		r.d.AddObserver(o)
@@ -131,7 +142,6 @@ func (e *env) start(observers ...Observer) *running {
 			}
 		}
 	})
-	loads := len(rulesLoads(e.t, e.records()))
 	r.waitFor("daemon ready", func() bool {
 		recs := e.records()
 		if e.detect {

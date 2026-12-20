@@ -44,6 +44,11 @@ type Script struct {
 	// last scope opened inside each scope: scopes are numbered in the order
 	// they open, so those inside one are the numbers up to that.
 	owners, ends []int
+	// tails marks the scopes among those owners that are the last stage of
+	// a pipeline of several: a subshell in bash, the shell itself in zsh.
+	// What is set there is afterwards either there or not, see
+	// catState.either.
+	tails []bool
 }
 
 // scopeJoin says that from pipeline at on, scope into may also be in any
@@ -118,6 +123,10 @@ type Cmd struct {
 	// its pipeline other than the last, in the background, as a coprocess
 	// or as the one command of ( ). What it assigns ends with it.
 	sub bool
+	// tail: the command is the last stage of a pipeline of several, which
+	// bash runs in a subshell and zsh in the shell itself. What it assigns
+	// is afterwards either there or not.
+	tail bool
 }
 
 // Redirect is a redirection. Op is the operator with its file descriptor
@@ -195,12 +204,12 @@ func parseTree(src string, r *run) (Script, bool) {
 	if err != nil {
 		return Script{}, false
 	}
-	b := &builder{src: src, r: r, vars: map[string]wordInfo{}, parents: []int{-1}, seeds: [][]int{nil}, owners: []int{0}, ends: []int{0}}
+	b := &builder{src: src, r: r, vars: map[string]wordInfo{}, parents: []int{-1}, seeds: [][]int{nil}, owners: []int{0}, ends: []int{0}, tails: []bool{false}}
 	b.stmts(f.Stmts)
 	b.ends[0] = b.scopes
 	return Script{
 		Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta, parents: b.parents, seeds: b.seeds, joins: b.joins,
-		owners: b.owners, ends: b.ends,
+		owners: b.owners, ends: b.ends, tails: b.tails,
 	}, true
 }
 
@@ -222,6 +231,7 @@ type builder struct {
 	joins   []scopeJoin
 	owners  []int
 	ends    []int
+	tails   []bool
 	// scope is the list being read, scopes the number handed out so far;
 	// orRight, sub and async describe the pipeline being read, see
 	// pipeMeta.
@@ -229,9 +239,35 @@ type builder struct {
 	orRight, sub, async bool
 }
 
-// enter reads f in a list scope of its own. shell says bash runs the list
-// in a subshell, see Script.owners.
-func (b *builder) enter(shell bool, f func()) {
+// scopeKind says how the shells run a list scope.
+type scopeKind uint8
+
+const (
+	// scopeList is a list of the shell itself: a group, a loop or
+	// condition body, a function, a case item.
+	scopeList scopeKind = iota
+	// scopeShell is a list every shell runs in a subshell.
+	scopeShell
+	// scopeTail is a compound command that is the last stage of a pipeline
+	// of several: a subshell in bash, the shell itself in zsh.
+	scopeTail
+)
+
+// stageKind is the kind of scope of a compound command that is a pipeline
+// stage, the last one or another, or is none.
+func stageKind(piped, last bool) scopeKind {
+	switch {
+	case !piped:
+		return scopeList
+	case last:
+		return scopeTail
+	}
+	return scopeShell
+}
+
+// enter reads f in a list scope of its own, of the kind given, see
+// Script.owners and Script.tails.
+func (b *builder) enter(kind scopeKind, f func()) {
 	saved := b.scope
 	b.scopes++
 	n := b.scopes
@@ -239,11 +275,12 @@ func (b *builder) enter(shell bool, f func()) {
 	b.parents = append(b.parents, saved)
 	b.seeds = append(b.seeds, nil)
 	owner := b.owners[saved]
-	if shell {
+	if kind != scopeList {
 		owner = n
 	}
 	b.owners = append(b.owners, owner)
 	b.ends = append(b.ends, n)
+	b.tails = append(b.tails, kind == scopeTail)
 	f()
 	b.ends[n] = b.scopes
 	b.scope = saved
@@ -253,7 +290,7 @@ func (b *builder) enter(shell bool, f func()) {
 // subshell scope, and marks the commands it added as run there.
 func (b *builder) subshell(p []Cmd, f func([]Cmd) []Cmd) []Cmd {
 	n := len(p)
-	b.enter(true, func() { p = f(p) })
+	b.enter(scopeShell, func() { p = f(p) })
 	markSub(p[min(n, len(p)):])
 	return p
 }
@@ -272,6 +309,7 @@ func (b *builder) gather(from ...int) int {
 	b.seeds = append(b.seeds, from)
 	b.owners = append(b.owners, b.owners[b.scope])
 	b.ends = append(b.ends, b.scopes)
+	b.tails = append(b.tails, false)
 	return b.scopes
 }
 
@@ -349,7 +387,14 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped, last bool) []Cmd {
 			n := len(p)
 			p = b.stage(c.X, p, true, false)
 			markSub(p[min(n, len(p)):])
-			return b.stage(c.Y, p, true, last)
+			n = len(p)
+			p = b.stage(c.Y, p, true, last)
+			if last {
+				for i := min(n, len(p)); i < len(p); i++ {
+					p[i].tail = true
+				}
+			}
+			return p
 		}
 		b.stmt(c.X)
 		if c.Op == syntax.OrStmt {
@@ -363,7 +408,7 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped, last bool) []Cmd {
 	case *syntax.Block:
 		if piped {
 			// A pipeline stage has a working directory of its own.
-			b.enter(!last, func() { p = b.group(s, c.Stmts, p, piped, last) })
+			b.enter(stageKind(piped, last), func() { p = b.group(s, c.Stmts, p, piped, last) })
 		} else {
 			p = b.group(s, c.Stmts, p, piped, last)
 		}
@@ -385,13 +430,13 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped, last bool) []Cmd {
 	case *syntax.CaseClause:
 		if piped {
 			// A pipeline stage has a working directory of its own.
-			b.enter(!last, func() { b.caseClause(c) })
+			b.enter(stageKind(piped, last), func() { b.caseClause(c) })
 		} else {
 			b.caseClause(c)
 		}
 		p = b.opaque(s, p, piped)
 	default:
-		b.enter(piped && !last, func() {
+		b.enter(stageKind(piped, last), func() {
 			if f, ok := c.(*syntax.ForClause); ok {
 				b.loop(f)
 			}
@@ -412,14 +457,14 @@ func (b *builder) caseClause(c *syntax.CaseClause) {
 	outer := b.scope
 	// 0 is the top level, never one of these scopes, and stands for none.
 	left := 0
-	b.enter(false, func() {
+	b.enter(scopeList, func() {
 		b.nested(c.Word)
 		entry := b.scope
 		resumed, prev := 0, 0
 		through := false
 		for _, it := range c.Items {
 			item := 0
-			b.enter(false, func() {
+			b.enter(scopeList, func() {
 				item = b.scope
 				from := []int{entry}
 				if resumed != 0 {
@@ -831,7 +876,7 @@ func (b *builder) substs(n syntax.Node) wordInfo {
 // reports whether one of them runs a decoder or a network fetcher.
 func (b *builder) substitution(ss []*syntax.Stmt) wordInfo {
 	dec, fetch := b.decoders, b.fetchers
-	b.enter(true, func() { b.stmts(ss) })
+	b.enter(scopeShell, func() { b.stmts(ss) })
 	return wordInfo{decoded: b.decoders > dec, fetched: b.fetchers > fetch}
 }
 
@@ -945,8 +990,12 @@ func tokenScript(src string, r *run) Script {
 		for _, c := range p {
 			cmds = append(cmds, ts.cmd(c))
 		}
-		// Every stage but the last runs in a subshell.
+		// Every stage but the last runs in a subshell, and the last of
+		// several in bash only.
 		markSub(cmds[:max(len(cmds)-1, 0)])
+		if len(cmds) > 1 {
+			cmds[len(cmds)-1].tail = true
+		}
 		ts.decoding = append(ts.decoding, ts.decoding[len(ts.decoding)-1])
 		ts.fetching = append(ts.fetching, ts.fetching[len(ts.fetching)-1])
 		dec, fetch := flows(cmds)
