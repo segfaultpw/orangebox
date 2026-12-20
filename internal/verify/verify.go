@@ -56,8 +56,8 @@ type Options struct {
 	// Roots are the chain roots, the one from init and one for each rekey,
 	// in any order: each chain is matched to the root that verifies it. A
 	// root that matches no chain is listed in Report.UnusedRoots, or in
-	// Report.PrunedRoots when the log's first segment header accounts for
-	// it. With none, MACs are not checked.
+	// Report.PrunedRoots when it is the root of a chain the log's first
+	// segment header lists as pruned. With none, MACs are not checked.
 	Roots     []seal.Key
 	Heartbeat time.Duration    // DefaultHeartbeat when zero or negative
 	Now       func() time.Time // time.Now when nil
@@ -138,6 +138,20 @@ type KeyChain struct {
 	NotedSeq uint64
 }
 
+// PrunedRoot is a supplied root that belongs to a chain whose entries were
+// all pruned.
+type PrunedRoot struct {
+	Root  int    // index in Options.Roots
+	Chain uint64 // the chain's ordinal
+}
+
+// Prune is what a prune entry says was removed.
+type Prune struct {
+	Seq               uint64 // of the prune entry
+	FirstSeq, LastSeq uint64 // the entries of the segments it lists
+	Cutoff            string
+}
+
 // Report is the result of Run.
 //
 // The flags and counts (ChainOK, BreakCount, MACOK, BadMACCount,
@@ -149,19 +163,18 @@ type KeyChain struct {
 type Report struct {
 	Entries  uint64 // readable entries, including those with seq 0
 	FirstSeq uint64 // where the history starts
-	// FirstChainStart and FirstChainOrdinal are the key chain the history
-	// starts in, as the segment header that is the first entry of a pruned
-	// log names it: the first seq the chain's root sealed, and the number
-	// of chains before it, whose entries are all pruned. They are 1 and 0
-	// for a log that starts at seq 1, for one whose first header was
-	// written before headers named their chain, and when that header is
-	// not usable, which is a chain break.
-	FirstChainStart   uint64
-	FirstChainOrdinal uint64
-	FirstTS, LastTS   time.Time
-	LastSeq           uint64
-	LastAge           time.Duration // Now minus LastTS; negative when LastTS is in the future
-	SeqZeroEntries    uint64
+	// FirstChain is the key chain the history starts in and EarlierChains
+	// the chains before it, whose entries are all pruned, as the segment
+	// header that is the first entry of the log names them. Both are zero
+	// when that header is not usable, which is a chain break.
+	FirstChain    store.ChainRef
+	EarlierChains []store.ChainRef
+	// LastPrune is the newest prune entry, or nil.
+	LastPrune       *Prune
+	FirstTS, LastTS time.Time
+	LastSeq         uint64
+	LastAge         time.Duration // Now minus LastTS; negative when LastTS is in the future
+	SeqZeroEntries  uint64
 
 	ChainOK       bool
 	ChainBreakSeq uint64 // the first break
@@ -189,13 +202,10 @@ type Report struct {
 	// no chain, in the order given. Copies of a root that does are left
 	// out.
 	UnusedRoots []int
-	// PrunedRoots are the roots that verify no chain and are taken for the
-	// roots of chains that were pruned away, in place of UnusedRoots: every
-	// chain the log holds verifies, the first segment header says
-	// FirstChainOrdinal chains came before it, and no more distinct roots
-	// than that are left over. A root carries no mark of the chain it
-	// belongs to, so this is a count and not an identification: see OK.
-	PrunedRoots []int
+	// PrunedRoots are the roots that verify no chain the log holds and are
+	// the roots of chains that were pruned away: each reproduces the tag of
+	// one of EarlierChains. They are not in UnusedRoots.
+	PrunedRoots []PrunedRoot
 	// RekeyNotInEffect is the seq of the first rekey entry that did not
 	// take effect (the chain after it is ChainContinued), or 0.
 	RekeyNotInEffect uint64
@@ -219,11 +229,9 @@ type Report struct {
 //
 // OK is about the entries the log holds. A caller that was given every key
 // of the log must also check UnusedRoots: a root that verifies nothing is
-// what a log cut back to before that root's rekey leaves. PrunedRoots need
-// no such check when every key of the log was given; a caller that holds
-// fewer keys than the log had chains cannot tell a pruned chain's root from
-// the root of a chain that was cut off the end. RekeyNotInEffect is for the
-// caller to judge as well.
+// what a log cut back to before that root's rekey leaves. PrunedRoots are
+// identified by their chain's tag and need no such check. RekeyNotInEffect
+// is for the caller to judge as well.
 func (r Report) OK() bool {
 	return r.ChainOK && (!r.MACChecked || (r.MACOK && r.MACUncheckedFrom == 0 && r.MACBudgetExhaustedAt == 0))
 }
@@ -337,11 +345,15 @@ func (v *verifier) entry(rec store.Record) {
 	switch {
 	case b.Kind == entry.KindRekey:
 		v.r.Rekeys = append(v.r.Rekeys, b.Seq)
-		v.hdr.rekey(b.Seq)
+		if problem := v.hdr.rekey(rec); problem != "" {
+			v.chainBreak(b.Seq, problem)
+		}
 	case b.Kind == entry.KindSegmentHeader && !first:
 		if problem := v.hdr.next(rec); problem != "" {
 			v.chainBreak(b.Seq, problem)
 		}
+	case b.Kind == entry.KindPrune:
+		v.prune(rec)
 	}
 	if v.mac != nil {
 		v.mac.entry(rec, first)
@@ -349,98 +361,184 @@ func (v *verifier) entry(rec store.Record) {
 	v.linked, v.havePrev, v.prevSeq, v.prevHash, v.skipped = true, true, b.Seq, rec.Line.Hash, 0
 }
 
-// start reads where the history starts from its first usable entry. A log
-// that does not start at seq 1 was pruned, and pruning leaves a segment
-// header first, which names the key chain the entries after it are in.
-// Anything else at the start means the entries before it were removed some
-// other way.
+// start reads where the history starts from its first usable entry. Every
+// segment starts with a segment header, so a log whose first entry is
+// anything else lost the entries before it in some other way than by
+// retention. The header names the key chain the entries after it are in,
+// and the chains before it.
 func (v *verifier) start(rec store.Record) {
 	seq := rec.Body.Seq
-	v.r.FirstChainStart, v.hdr.start = 1, 1
-	if rec.Body.Kind != entry.KindSegmentHeader {
-		if seq > 1 {
-			v.chainBreak(seq, fmt.Sprintf("the log starts at seq %d in %s with an entry that is not a segment header: the entries before it are missing, and pruning does not leave a log that starts like this",
-				seq, rec.Segment))
-		}
-	} else if h, chained, err := store.ParseSegmentHeader(rec.Body.Data); err != nil {
+	var chain *store.ChainRef
+	switch h, err := store.ParseSegmentHeader(rec.Body.Data); {
+	case rec.Body.Kind != entry.KindSegmentHeader:
+		v.chainBreak(seq, fmt.Sprintf("the log starts at seq %d in %s with an entry that is not a segment header: every segment starts with one, so the entries before it are missing, and pruning does not leave a log that starts like this",
+			seq, rec.Segment))
+	case err != nil:
 		v.chainBreak(seq, fmt.Sprintf("the segment header at seq %d in %s cannot be read, so the key chain the log starts in is not known", seq, rec.Segment))
-	} else if chained {
+	case h.Chain == nil:
+		v.chainBreak(seq, fmt.Sprintf("the segment header at seq %d in %s, the first entry of the log, does not name its key chain", seq, rec.Segment))
+	default:
 		if problem := headerProblem(h, seq); problem != "" {
 			v.chainBreak(seq, fmt.Sprintf("the segment header at seq %d in %s, the first entry of the log, %s", seq, rec.Segment, problem))
-		} else {
-			v.r.FirstChainStart, v.r.FirstChainOrdinal = h.ChainStart, h.Chain
-			v.hdr = headerCheck{start: h.ChainStart, ord: h.Chain, chained: true}
+			break
 		}
+		chain = h.Chain
+		v.r.FirstChain, v.r.EarlierChains = *h.Chain, h.Earlier
+		v.hdr = headerCheck{known: true, chain: *h.Chain, earlier: h.Earlier}
 	}
 	if len(v.roots) > 0 {
-		v.mac = newKeyChains(v.roots, v.r.FirstChainStart, v.r.FirstChainOrdinal, v.budget, &v.r)
+		v.mac = newKeyChains(v.roots, chain, v.r.EarlierChains, v.budget, &v.r)
 		v.mac.problem = v.chainBreak
 	}
 }
 
-// headerProblem says what is wrong with a header at seq on its own.
-func headerProblem(h store.SegmentHeader, seq uint64) string {
+// prune keeps what the newest prune entry says was removed.
+func (v *verifier) prune(rec store.Record) {
+	var d store.PruneData
+	if json.Unmarshal(rec.Body.Data, &d) != nil || len(d.Segments) == 0 {
+		return
+	}
+	p := &Prune{Seq: rec.Body.Seq, Cutoff: d.Cutoff, FirstSeq: d.Segments[0].FirstSeq}
+	for _, sg := range d.Segments {
+		p.FirstSeq, p.LastSeq = min(p.FirstSeq, sg.FirstSeq), max(p.LastSeq, sg.LastSeq)
+	}
+	v.r.LastPrune = p
+}
+
+func validTag(tag string) bool {
+	if len(tag) != 64 {
+		return false
+	}
+	for _, c := range tag {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// refProblem says what is wrong with the chain c names, on its own.
+func refProblem(c store.ChainRef) string {
 	switch {
-	case h.ChainStart == 0 || h.ChainStart > seq:
-		return fmt.Sprintf("names seq %d as the start of its key chain, which is not at or before it", h.ChainStart)
-	case (h.Chain == 0) != (h.ChainStart == 1):
-		return fmt.Sprintf("names key chain %d starting at seq %d: the first chain, and only it, starts at seq 1", h.Chain, h.ChainStart)
-	case h.ChainStart <= h.Chain:
-		return fmt.Sprintf("names key chain %d starting at seq %d, before that many rekey entries fit", h.Chain, h.ChainStart)
+	case c.Start == 0 || (c.Ordinal == 0) != (c.Start == 1):
+		return fmt.Sprintf("names key chain %d starting at seq %d: chain 0, and only it, starts at seq 1", c.Ordinal, c.Start)
+	case !validTag(c.Tag):
+		return fmt.Sprintf("gives key chain %d a tag that is not 64 hex digits", c.Ordinal)
 	}
 	return ""
 }
 
-// headerCheck checks each segment header against the header before it and
-// the rekey entries between the two, which needs no key. It cannot tell a
-// rekey that took effect from one whose key was lost, so it bounds the
-// chain a header may name; keyChains checks it exactly.
+// headerProblem says what is wrong with a header at seq on its own: the
+// chains before its own must be chains 0 to n-1 for its chain n, each
+// starting after the one before it and before its own.
+func headerProblem(h store.SegmentHeader, seq uint64) string {
+	c := *h.Chain
+	switch problem := refProblem(c); {
+	case problem != "":
+		return problem
+	case c.Start > seq:
+		return fmt.Sprintf("names seq %d as the start of its key chain, which is not at or before it", c.Start)
+	case uint64(len(h.Earlier)) != c.Ordinal:
+		return fmt.Sprintf("names key chain %d but lists %d chains before it", c.Ordinal, len(h.Earlier))
+	}
+	for i, e := range h.Earlier {
+		next := c.Start
+		if i+1 < len(h.Earlier) {
+			next = h.Earlier[i+1].Start
+		}
+		switch problem := refProblem(e); {
+		case problem != "":
+			return "lists a chain before its own that " + problem
+		case e.Ordinal != uint64(i): //nolint:gosec // an index is not negative
+			return fmt.Sprintf("lists key chain %d where chain %d belongs: the chains before its own must be chains 0 to %d in order", e.Ordinal, i, c.Ordinal-1)
+		case e.Start >= next:
+			return fmt.Sprintf("lists key chain %d as starting at seq %d, which is not before the start of the chain after it, seq %d", e.Ordinal, e.Start, next)
+		}
+	}
+	return ""
+}
+
+// headerCheck checks each segment header and rekey entry against the
+// header before it and the rekey entries between the two, which needs no
+// key: a header names the chain of the header before it or one that a
+// rekey entry since then started, and its list of earlier chains extends
+// that header's with those chains. It cannot tell a rekey that took effect
+// from one whose key was lost; keyChains does.
 type headerCheck struct {
-	start, ord uint64
-	// chained says a header that names its chain was seen.
-	chained bool
-	// rekeys are the rekey entries since the last such header, the first
-	// maxHeaderRekeys of count.
-	rekeys []uint64
+	// known says a usable header was read; chain and earlier are its.
+	known   bool
+	chain   store.ChainRef
+	earlier []store.ChainRef
+	// rekeys are the chains the rekey entries since that header name, the
+	// first maxHeaderRekeys of count.
+	rekeys []store.ChainRef
 	count  uint64
 }
 
-func (c *headerCheck) rekey(seq uint64) {
+// rekey checks the rekey entry rec and returns what is wrong with it, if
+// anything.
+func (c *headerCheck) rekey(rec store.Record) string {
+	seq := rec.Body.Seq
 	c.count++
-	if len(c.rekeys) < maxHeaderRekeys {
-		c.rekeys = append(c.rekeys, seq)
+	d, err := store.ParseRekey(rec.Body.Data)
+	var problem string
+	switch {
+	case err != nil:
+		return fmt.Sprintf("the rekey entry at seq %d in %s cannot be read", seq, rec.Segment)
+	case d.Chain == nil:
+		return fmt.Sprintf("the rekey entry at seq %d in %s does not name the key chain it starts", seq, rec.Segment)
+	case d.NextSeq != seq+1 || d.Chain.Start != seq+1:
+		problem = fmt.Sprintf("names seq %d as the start of the chain it starts, which is not the seq after it", d.Chain.Start)
+	case refProblem(*d.Chain) != "":
+		problem = refProblem(*d.Chain)
+	case c.known && (d.Chain.Ordinal <= c.chain.Ordinal || d.Chain.Ordinal-c.chain.Ordinal > c.count):
+		problem = fmt.Sprintf("names key chain %d, which does not follow chain %d of the segment header before it", d.Chain.Ordinal, c.chain.Ordinal)
 	}
+	if problem != "" {
+		return fmt.Sprintf("the rekey entry at seq %d in %s %s", seq, rec.Segment, problem)
+	}
+	if len(c.rekeys) < maxHeaderRekeys {
+		c.rekeys = append(c.rekeys, *d.Chain)
+	}
+	return ""
 }
 
 // next checks the header rec and returns what is wrong with it, if
 // anything.
 func (c *headerCheck) next(rec store.Record) string {
 	seq := rec.Body.Seq
-	h, chained, err := store.ParseSegmentHeader(rec.Body.Data)
+	h, err := store.ParseSegmentHeader(rec.Body.Data)
 	switch {
 	case err != nil:
 		return fmt.Sprintf("the segment header at seq %d in %s cannot be read", seq, rec.Segment)
-	case !chained && c.chained:
-		return fmt.Sprintf("the segment header at seq %d in %s does not name its key chain, as the headers before it do", seq, rec.Segment)
-	case !chained:
-		return ""
+	case h.Chain == nil:
+		return fmt.Sprintf("the segment header at seq %d in %s does not name its key chain", seq, rec.Segment)
 	}
 	problem := headerProblem(h, seq)
+	complete := uint64(len(c.rekeys)) == c.count
+	n := len(c.earlier)
 	switch {
-	case problem != "":
-	case h.Chain < c.ord || h.ChainStart < c.start:
-		problem = fmt.Sprintf("names key chain %d starting at seq %d, before chain %d starting at seq %d that the log was in", h.Chain, h.ChainStart, c.ord, c.start)
-	case h.Chain-c.ord > c.count:
-		problem = fmt.Sprintf("names key chain %d, but only %d rekey entries follow chain %d", h.Chain, c.count, c.ord)
-	case h.Chain == c.ord && h.ChainStart != c.start:
-		problem = fmt.Sprintf("names seq %d as the start of key chain %d, which started at seq %d", h.ChainStart, h.Chain, c.start)
-	case h.Chain > c.ord && uint64(len(c.rekeys)) == c.count && !slices.Contains(c.rekeys, h.ChainStart-1):
-		problem = fmt.Sprintf("names seq %d as the start of key chain %d, but no rekey entry is at seq %d", h.ChainStart, h.Chain, h.ChainStart-1)
+	case problem != "" || !c.known:
+	case *h.Chain == c.chain:
+		if !slices.Equal(h.Earlier, c.earlier) {
+			problem = "lists other chains before its own than the segment header before it, for the same chain"
+		}
+	case complete && !slices.Contains(c.rekeys, *h.Chain):
+		problem = fmt.Sprintf("names key chain %d starting at seq %d, which is neither the chain of the segment header before it nor one a rekey entry since then started", h.Chain.Ordinal, h.Chain.Start)
+	case len(h.Earlier) <= n || !slices.Equal(h.Earlier[:n], c.earlier) || h.Earlier[n] != c.chain:
+		problem = "lists chains before its own that do not continue the list of the segment header before it"
+	case complete:
+		for _, e := range h.Earlier[n+1:] {
+			if !slices.Contains(c.rekeys, e) {
+				problem = fmt.Sprintf("lists key chain %d starting at seq %d, which no rekey entry since the segment header before it started", e.Ordinal, e.Start)
+				break
+			}
+		}
 	}
 	if problem != "" {
 		return fmt.Sprintf("the segment header at seq %d in %s %s", seq, rec.Segment, problem)
 	}
-	*c = headerCheck{start: h.ChainStart, ord: h.Chain, chained: true}
+	*c = headerCheck{known: true, chain: *h.Chain, earlier: h.Earlier}
 	return ""
 }
 
@@ -525,13 +623,14 @@ type keyChains struct {
 	// windows are the chains after the rekey entries of the last noteWindow
 	// entries.
 	windows []*keyChain
-	// firstOrd is the ordinal the first segment header gives the first
-	// chain, and ord the ordinal of the chain being checked: one more for
-	// each rekey whose root verified its chain. ordKnown is false once a
-	// chain was left with no root, which leaves the count open.
-	firstOrd, ord uint64
-	ordKnown      bool
-	// problem takes what is wrong with a segment header.
+	// earlier are the pruned chains the first segment header lists. claim
+	// is the chain the log names for the chain the next entry opens: the
+	// first header's, then each rekey entry's; nil when it names none. eff
+	// is the chain whose root is in force, once a root verified it; nil
+	// when no root verified the chain before.
+	earlier    []store.ChainRef
+	claim, eff *store.ChainRef
+	// problem takes what is wrong with a segment header or a rekey entry.
 	problem func(seq uint64, reason string)
 }
 
@@ -550,6 +649,11 @@ type keyChain struct {
 	continued bool
 	cands     []candidate
 	bad       uint64
+
+	// claim is the chain the log names for this one, or nil, and ref the
+	// chain whose root verifies it, once that is known: claim itself, or
+	// the chain before when the rekey did not take effect.
+	claim, ref *store.ChainRef
 
 	// Entries seen before any root verified one. Those in impossible have
 	// a seq no key of this chain can seal and are bad whatever the root;
@@ -575,20 +679,23 @@ func (p *pendingSeqs) add(seq uint64) {
 	}
 }
 
-// newKeyChains checks with roots a log whose first chain starts at seq
-// firstBase and has firstOrd chains before it.
-func newKeyChains(roots []seal.Key, firstBase, firstOrd, budget uint64, r *Report) *keyChains {
+// newKeyChains checks with roots a log whose first segment header names
+// first as its chain, or nil when it names none, and earlier as the chains
+// that were pruned.
+func newKeyChains(roots []seal.Key, first *store.ChainRef, earlier []store.ChainRef, budget uint64, r *Report) *keyChains {
 	k := &keyChains{
 		r:        r,
 		roots:    roots,
 		same:     make([]int, len(roots)),
 		used:     make([]bool, len(roots)),
 		budget:   &ratchetBudget{left: budget, total: budget},
-		nextBase: firstBase,
-		firstOrd: firstOrd,
-		ord:      firstOrd,
-		ordKnown: true,
+		nextBase: 1,
+		earlier:  earlier,
+		claim:    first,
 		problem:  func(uint64, string) {},
+	}
+	if first != nil {
+		k.nextBase = first.Start
 	}
 	for i, root := range roots {
 		k.same[i] = slices.Index(roots, root)
@@ -597,7 +704,7 @@ func newKeyChains(roots []seal.Key, firstBase, firstOrd, budget uint64, r *Repor
 }
 
 // entry checks one entry; first says it is the first of the log, whose
-// header, if it is one, is where the chains were taken from.
+// header is where the chains were taken from.
 func (k *keyChains) entry(rec store.Record, first bool) {
 	if k.r.MACBudgetExhaustedAt != 0 {
 		return
@@ -620,32 +727,38 @@ func (k *keyChains) entry(rec store.Record, first bool) {
 	case rec.Body.Kind == entry.KindRekey:
 		k.close()
 		k.nextBase, k.rekeySeq = seq+1, seq
+		k.claim = nil
+		if d, err := store.ParseRekey(rec.Body.Data); err == nil {
+			k.claim = d.Chain
+		}
 	case rec.Body.Kind == entry.KindSegmentHeader && !first:
 		k.header(c, rec)
 	}
 }
 
 // header checks a segment header against the root that verifies its chain:
-// the chain starts where that root's ratchet does, and its ordinal counts
-// the rekeys that took effect. Whoever holds only the newest key cannot
-// write a header that passes this for an older chain.
+// it must name the very chain that root was found to be the root of.
+// Whoever holds only a chain's current key cannot make a header name
+// another chain than the one that key is of.
 func (k *keyChains) header(c *keyChain, rec store.Record) {
-	if c.m == nil {
+	if c.m == nil || c.ref == nil {
 		return
 	}
-	h, chained, err := store.ParseSegmentHeader(rec.Body.Data)
-	if err != nil || !chained {
+	h, err := store.ParseSegmentHeader(rec.Body.Data)
+	if err != nil || h.Chain == nil || *h.Chain == *c.ref {
 		return
 	}
 	seq := rec.Body.Seq
-	switch {
-	case h.ChainStart != c.m.base:
-		k.problem(seq, fmt.Sprintf("the segment header at seq %d in %s names seq %d as the start of its key chain, but the key that seals it started at seq %d",
-			seq, rec.Segment, h.ChainStart, c.m.base))
-	case k.ordKnown && h.Chain != k.ord:
-		k.problem(seq, fmt.Sprintf("the segment header at seq %d in %s names key chain %d, but the keys make it chain %d",
-			seq, rec.Segment, h.Chain, k.ord))
+	k.problem(seq, fmt.Sprintf("the segment header at seq %d in %s names key chain %d starting at seq %d, but the key that seals it is that of chain %d starting at seq %d%s",
+		seq, rec.Segment, h.Chain.Ordinal, h.Chain.Start, c.ref.Ordinal, c.ref.Start, tagNote(*h.Chain, *c.ref)))
+}
+
+// tagNote says that only the tag differs, when that is so.
+func tagNote(a, b store.ChainRef) string {
+	if a.Ordinal == b.Ordinal && a.Start == b.Start {
+		return ", with another tag"
 	}
+	return ""
 }
 
 // open starts the chain whose first entry present has seq. Only the first
@@ -654,7 +767,8 @@ func (k *keyChains) header(c *keyChain, rec store.Record) {
 // applies from the start.
 func (k *keyChains) open(seq uint64) {
 	first := k.rekeySeq == 0
-	c := &keyChain{KeyChain: KeyChain{Start: k.nextBase}, idx: -1, rekey: k.rekeySeq}
+	c := &keyChain{KeyChain: KeyChain{Start: k.nextBase}, idx: -1, rekey: k.rekeySeq, claim: k.claim}
+	k.claim = nil
 	if first {
 		c.Start = seq
 	} else {
@@ -712,7 +826,7 @@ func (k *keyChains) check(c *keyChain, rec store.Record) bool {
 		}
 		possible = true
 		if rec.Line.MACOK(key) {
-			k.matched(c, cand)
+			k.matched(c, cand, seq)
 			return true
 		}
 	}
@@ -723,17 +837,33 @@ func (k *keyChains) check(c *keyChain, rec store.Record) bool {
 	return true
 }
 
-// matched makes cand the chain's ratchet. What the chain held before the
-// entry that verified is bad.
-func (k *keyChains) matched(c *keyChain, cand candidate) {
+// matched makes cand the chain's ratchet; seq is the entry that verified.
+// What the chain held before that entry is bad.
+//
+// A root that verifies the chain must also be the root the log names for
+// it: the tag the first segment header or the rekey entry gives the chain
+// is the one computed from that root. A chain sealed by a key state that
+// was copied before a later rekey verifies entry by entry, and this is
+// where it fails once its header claims to be another chain.
+func (k *keyChains) matched(c *keyChain, cand candidate, seq uint64) {
 	c.m, c.cands = cand.m, nil
-	if cand.root >= 0 {
-		k.used[cand.root] = true
-		if c.rekey != 0 {
-			k.ord++
-		}
-	} else {
+	switch {
+	case cand.root < 0:
 		c.continued = true
+		c.ref = k.eff
+	case c.claim == nil:
+		k.used[cand.root] = true
+		k.eff = nil
+	default:
+		k.used[cand.root] = true
+		switch claim := *c.claim; {
+		case store.ChainTag(k.roots[cand.root], claim.Ordinal, claim.Start) != claim.Tag:
+			k.problem(seq, fmt.Sprintf("key number %d verifies the entries from seq %d on, but it is not the key of chain %d starting at seq %d that the log says they are in: the chain's tag does not come from that key",
+				cand.root+1, c.Start, claim.Ordinal, claim.Start))
+		case k.eff != nil && claim.Ordinal != k.eff.Ordinal+1:
+			k.problem(seq, fmt.Sprintf("the rekey entry at seq %d names key chain %d, but the keys make the chain it starts chain %d", c.rekey, claim.Ordinal, k.eff.Ordinal+1))
+		}
+		k.eff, c.ref = c.claim, c.claim
 	}
 	k.flush(c, &c.unmatched)
 	c.impossible = pendingSeqs{}
@@ -782,7 +912,7 @@ func (k *keyChains) close() {
 	}
 	if c.m == nil {
 		k.flush(c, &c.impossible)
-		k.ordKnown = false
+		k.eff = nil
 	} else {
 		k.prev = c.m
 	}
@@ -838,33 +968,32 @@ func (k *keyChains) settle(c *keyChain) {
 	}
 }
 
-// finish closes what the end of the log leaves open and lists the roots
+// finish closes what the end of the log leaves open and sorts the roots
 // that verified nothing.
 //
-// Those are failures unless the log's first segment header accounts for
-// them: it says how many chains were pruned away before it, and each had a
-// root. So up to that many distinct roots may be left over, and only when
-// every chain the log holds verified and every root was tried on all of
-// it. A log cut back to before a rekey leaves one root more than that
-// when every key is given, and a header cannot be forged to raise the
-// number without the key of the chain the log starts in.
+// Such a root is a failure unless it is the root of a chain that was
+// pruned: the first segment header lists those chains with their tags, and
+// the root reproduces one of them. A count would not do: a root carries no
+// mark of its own, so the root of a chain that was cut off the end of the
+// log, or of another log, could pass for a pruned one.
 func (k *keyChains) finish() {
 	k.close()
 	k.windows = nil
-	unused := unusedRoots(k.roots, k.used)
-	distinct := uint64(0)
-	for _, i := range unused {
-		if k.same[i] == i {
-			distinct++
+	k.r.UnusedRoots, k.r.PrunedRoots = sortUnused(k.roots, k.used, k.earlier)
+}
+
+// sortUnused splits the roots that verified no chain into those that are
+// the root of one of the pruned chains and the rest.
+func sortUnused(roots []seal.Key, used []bool, pruned []store.ChainRef) (unused []int, of []PrunedRoot) {
+	for _, i := range unusedRoots(roots, used) {
+		at := slices.IndexFunc(pruned, func(e store.ChainRef) bool { return store.ChainTag(roots[i], e.Ordinal, e.Start) == e.Tag })
+		if at < 0 {
+			unused = append(unused, i)
+		} else {
+			of = append(of, PrunedRoot{Root: i, Chain: pruned[at].Ordinal})
 		}
 	}
-	accounted := distinct > 0 && distinct <= k.firstOrd &&
-		k.r.MACUncheckedFrom == 0 && k.r.BadMACCount == 0 && k.r.MACBudgetExhaustedAt == 0
-	if accounted {
-		k.r.PrunedRoots = unused
-	} else {
-		k.r.UnusedRoots = unused
-	}
+	return unused, of
 }
 
 // unusedRoots are the indexes of the roots that verified no chain; used is

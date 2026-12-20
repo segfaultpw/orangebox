@@ -3,7 +3,6 @@ package store
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -94,7 +93,7 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 		return nil, err
 	}
 	notes = append(notes, rekeyNotes...)
-	if s.chainStart, s.chainOrd, err = chainOf(s.dir, segs, lost); err != nil {
+	if s.chains, err = chainsOf(s.dir, segs, st, lost); err != nil {
 		return nil, err
 	}
 	s.accountRekey = lost != 0
@@ -484,10 +483,8 @@ func isHandover(rec Record) bool {
 	if rec.Body.Kind != entry.KindRekey || !rec.Line.HashOK() {
 		return false
 	}
-	var data struct {
-		NextSeq uint64 `json:"next_seq"`
-	}
-	return json.Unmarshal(rec.Body.Data, &data) == nil && data.NextSeq == rec.Body.Seq+1
+	data, err := ParseRekey(rec.Body.Data)
+	return err == nil && data.NextSeq == rec.Body.Seq+1
 }
 
 // hasRekeyAt reports whether the log holds a rekey entry at seq that hands

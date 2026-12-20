@@ -68,7 +68,7 @@ func segmentItems(t *testing.T, dir string) []item {
 }
 
 func TestListSegmentsInReadOrder(t *testing.T) {
-	dir, _ := buildLog(t, 5, Options{SegmentMaxBytes: 1})
+	dir, _ := buildLog(t, 6, Options{SegmentMaxBytes: 1})
 	segs, err := ListSegments(dir)
 	if err != nil {
 		t.Fatal(err)

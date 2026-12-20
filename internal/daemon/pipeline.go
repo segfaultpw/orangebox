@@ -29,9 +29,7 @@ const unknownHarness = "unknown"
 // observers, so that it is recorded whatever their queue holds.
 func (d *Daemon) process(r *request) {
 	dr, ev, wrapped, received := d.draft(r)
-	if size := len(dr.Raw) + len(dr.Norm); size > largeAppend {
-		d.checkSpaceFor(size)
-	}
+	d.checkSpaceFor(len(dr.Raw) + len(dr.Norm) + entryOverhead)
 	var whole json.RawMessage
 	if d.degraded {
 		whole, dr.Raw = dr.Raw, degradedMarker(received, wrapped, r.cut)

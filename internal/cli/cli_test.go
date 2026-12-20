@@ -89,7 +89,7 @@ func TestHookFailuresAreSilent(t *testing.T) {
 	} {
 		start := time.Now()
 		code, out, errs := runMain(args, strings.NewReader("{}"))
-		if code != 0 || out != "" || errs != "" || time.Since(start) > hookBudget {
+		if code != 0 || out != "" || errs != "" || time.Since(start) > HookBudget {
 			t.Fatalf("%q: %d %q %q after %v", args, code, out, errs, time.Since(start))
 		}
 	}

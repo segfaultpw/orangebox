@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -73,7 +75,7 @@ func TestVerifyRekeyedLogWithMissingKeyFails(t *testing.T) {
 	for _, want := range []string{
 		"Signatures:  FAILED using key from ",
 		"entries " + thousands(from) + " to " + thousands(from) + " do not verify with any key given: either their key is missing, or they were altered.",
-		"Rekeys:      at seq 2\n",
+		"Rekeys:      at seq 3\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output lacks %q:\n%s", want, out)
@@ -81,7 +83,7 @@ func TestVerifyRekeyedLogWithMissingKeyFails(t *testing.T) {
 	}
 
 	code, out, _ = runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root), "", seal.EncodeRoot(next), "")}, nil)
-	if code != 0 || !strings.Contains(out, "Signatures:  OK (3 entries) using 2 keys from ") {
+	if code != 0 || !strings.Contains(out, "Signatures:  OK (4 entries) using 2 keys from ") {
 		t.Fatalf("both keys: %d\n%s", code, out)
 	}
 }
@@ -93,7 +95,7 @@ func TestVerifyPromptsForKeys(t *testing.T) {
 	// line ends the list.
 	asked := fakeTerminal(t, seal.EncodeRoot(l.root), " "+strings.ToLower(seal.EncodeRoot(next))+" ", "")
 	code, out, errs := runMain([]string{"verify", "--dir", l.dir}, nil)
-	if code != 0 || *asked != 3 || !strings.Contains(out, "Signatures:  OK (3 entries) using 2 keys from prompt\n") {
+	if code != 0 || *asked != 3 || !strings.Contains(out, "Signatures:  OK (4 entries) using 2 keys from prompt\n") {
 		t.Fatalf("two keys and an empty line: %d asked %d\n%s\n%s", code, *asked, out, errs)
 	}
 	if errs != intro+"Recovery code 1: \nRecovery code 2: \nRecovery code 3: \n" {
@@ -111,7 +113,7 @@ func TestVerifyPromptsForKeys(t *testing.T) {
 	// same number.
 	asked = fakeTerminal(t, "obx1-AAAA", seal.EncodeRoot(l.root), "not a code", seal.EncodeRoot(next), "")
 	code, out, errs = runMain([]string{"verify", "--dir", l.dir}, nil)
-	if code != 0 || *asked != 5 || !strings.Contains(out, "Signatures:  OK (3 entries) using 2 keys from prompt\n") {
+	if code != 0 || *asked != 5 || !strings.Contains(out, "Signatures:  OK (4 entries) using 2 keys from prompt\n") {
 		t.Fatalf("two malformed codes among two keys: %d asked %d\n%s\n%s", code, *asked, out, errs)
 	}
 	if !strings.HasPrefix(errs, intro+"Recovery code 1: \norangebox: recovery code has the wrong length; enter it again\nRecovery code 1: \nRecovery code 2: \norangebox: ") ||
@@ -164,31 +166,24 @@ func TestVerifyNoticeAndMaxRatchet(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A log that starts this late is one that was pruned, so its first
-	// entry is a segment header: an entry is written the day before, and
-	// that day's segment removed.
+	// entry is a segment header that names the first chain. It is written
+	// by hand: the store would need the ten million entries before it.
 	const first = slowStartSeq + 1
-	if err := seal.SaveState(filepath.Join(dir, store.KeyFileName), seal.State{Seq: first - 1, Key: root}); err != nil {
-		t.Fatal(err)
-	}
-	now := logStart
-	st, _, err := store.Open(store.Options{Dir: dir, Now: func() time.Time { return now }})
+	chain := store.ChainRef{Ordinal: 0, Start: 1, Tag: store.ChainTag(root, 0, 1)}
+	data, err := json.Marshal(store.SegmentHeader{PrevSegment: "20261218-000000000001.jsonl", Chain: &chain})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if _, err := st.Append(store.Draft{Kind: entry.KindHeartbeat}); err != nil {
-			t.Fatal(err)
-		}
-		now = now.Add(24 * time.Hour)
-	}
-	if err := st.Close(); err != nil {
+	header, err := entry.Seal(entry.Body{Seq: first, TS: "2026-12-19T14:02:11.000000000Z", Kind: entry.KindSegmentHeader, Data: data}, root)
+	if err != nil {
 		t.Fatal(err)
 	}
-	segs, err := store.ListSegments(dir)
-	if err != nil || len(segs) != 2 {
-		t.Fatalf("segments %v %v", segs, err)
+	beat, err := entry.Seal(entry.Body{Seq: first + 1, TS: "2026-12-19T14:02:12.000000000Z", Prev: header.Hash, Kind: entry.KindHeartbeat}, root)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(dir, segs[0].Name)); err != nil {
+	lines := append(append(append(header.Encode(), '\n'), beat.Encode()...), '\n')
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("20261219-%012d.jsonl", first)), lines, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	keys := keyFile(t, seal.EncodeRoot(root))
@@ -403,9 +398,10 @@ func TestVerifyPrunedLog(t *testing.T) {
 		t.Fatalf("every key: %d %q\n%s", code, errs, out)
 	}
 	for _, want := range []string{
-		"History:     starts at seq 5 (earlier entries were pruned or are missing)\n",
+		"History:     starts at seq 6 (earlier entries were pruned or are missing)\n" +
+			"             the newest prune entry, seq 11, removed entries 1 to 5, older than 2026-12-21T00:00:00.000000000Z\n",
 		"Signatures:  OK (6 entries) using 2 keys from ",
-		"\n             1 key belongs to chains that were pruned\n",
+		"\n             key number 1 is the key of chain 0, which was pruned\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output lacks %q:\n%s", want, out)
@@ -413,22 +409,46 @@ func TestVerifyPrunedLog(t *testing.T) {
 	}
 
 	code, out, _ = runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, cur)}, nil)
-	if code != 0 || !strings.Contains(out, "Signatures:  OK (6 entries) using key from ") || strings.Contains(out, "pruned\n") {
+	if code != 0 || !strings.Contains(out, "Signatures:  OK (6 entries) using key from ") || strings.Contains(out, ", which was pruned") {
 		t.Fatalf("the key of what is left: %d\n%s", code, out)
 	}
 
 	code, out, _ = runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, old)}, nil)
-	if code != 1 || !strings.Contains(out, "do not verify with any key given") || strings.Contains(out, "chains that were pruned") {
+	if code != 1 || !strings.Contains(out, "do not verify with any key given") || !strings.Contains(out, "key number 1 is the key of chain 0, which was pruned") {
 		t.Fatalf("only the pruned chain's key: %d\n%s", code, out)
 	}
 
-	// A third key is one more than the one chain that was pruned.
+	// A key of another log is not taken for a pruned chain's.
 	other, err := seal.NewRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
 	code, out, _ = runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, old, cur, seal.EncodeRoot(other))}, nil)
-	if code != 1 || !strings.Contains(out, "key number 1 matches nothing in this log") || !strings.Contains(out, "key number 3 matches nothing in this log") {
-		t.Fatalf("two unmatched keys for one pruned chain: %d\n%s", code, out)
+	if code != 1 || !strings.Contains(out, "key number 1 is the key of chain 0, which was pruned") || !strings.Contains(out, "key number 3 matches nothing in this log") || strings.Count(out, "matches nothing in this log") != 1 {
+		t.Fatalf("a key of another log beside the pruned chain's: %d\n%s", code, out)
+	}
+}
+
+// TestVerifyWithoutATerminalNeedsAKeyOrNoKey: a cron job or a pipe that
+// gives no key must say that it wants the chain checked alone. It is a
+// usage error otherwise, never a pass without signatures.
+func TestVerifyWithoutATerminalNeedsAKeyOrNoKey(t *testing.T) {
+	l := newTestLog(t)
+	l.event(event.Event{Event: event.Stop}, "")
+	l.close()
+	code, out, errs := runMain([]string{"verify", "--dir", l.dir}, nil)
+	if code != 1 || out != "" || errs != "orangebox verify: no key given and no terminal to ask on; pass --key-file <path>, or --no-key to check the hash chain only\n" {
+		t.Fatalf("no key and no terminal: %d %q %q", code, out, errs)
+	}
+	if code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--no-key"}, nil); code != 0 || errs != "" || !strings.Contains(out, "Signatures:  not checked (no key supplied)") {
+		t.Fatalf("--no-key: %d %q %q", code, out, errs)
+	}
+}
+
+// TestHookBudgetIsTheHooksLimit: the figure the documentation gives for
+// how long a hook may take is this constant.
+func TestHookBudgetIsTheHooksLimit(t *testing.T) {
+	if HookBudget != 400*time.Millisecond {
+		t.Fatalf("HookBudget = %v", HookBudget)
 	}
 }

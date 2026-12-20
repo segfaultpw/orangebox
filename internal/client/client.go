@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"syscall"
 	"time"
 )
 
@@ -30,11 +31,34 @@ func Envelope(harness string, raw []byte) []byte {
 	return buf.Bytes()
 }
 
+// errNoAck is the daemon closing the connection without an answer.
+var errNoAck = errors.New("client: daemon closed the connection without an ack")
+
 // Send delivers raw to the ingest socket at sock and waits for the ack. The
 // whole exchange, connect included, finishes within budget.
+//
+// The daemon closes a connection without an answer when it makes room for a
+// newer one of the same uid, or has none: an event sent on it may not be
+// recorded. It is then sent once more, in what is left of the budget.
 func Send(sock string, harness string, raw []byte, budget time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
+	msg := Envelope(harness, raw)
+	err := sendOnce(ctx, sock, msg)
+	if closedUnanswered(err) && ctx.Err() == nil {
+		err = sendOnce(ctx, sock, msg)
+	}
+	return err
+}
+
+// closedUnanswered reports whether err is the daemon closing the
+// connection before it acked: seen as the end of the stream, or as a reset
+// or a broken pipe when it closed with the message still unread.
+func closedUnanswered(err error) bool {
+	return errors.Is(err, errNoAck) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+}
+
+func sendOnce(ctx context.Context, sock string, msg []byte) error {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "unix", sock)
 	if err != nil {
@@ -50,7 +74,7 @@ func Send(sock string, harness string, raw []byte, budget time.Duration) error {
 			return err
 		}
 	}
-	if _, err := uc.Write(Envelope(harness, raw)); err != nil {
+	if _, err := uc.Write(msg); err != nil {
 		return err
 	}
 	if err := uc.CloseWrite(); err != nil {
@@ -59,7 +83,7 @@ func Send(sock string, harness string, raw []byte, budget time.Duration) error {
 	var ack [1]byte
 	if _, err := io.ReadFull(uc, ack[:]); err != nil {
 		if errors.Is(err, io.EOF) {
-			return errors.New("client: daemon closed the connection without an ack")
+			return errNoAck
 		}
 		return err
 	}

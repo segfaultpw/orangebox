@@ -38,6 +38,21 @@ type PrunedSegment struct {
 	LastSeq  uint64 `json:"last_seq"`
 }
 
+// ErrUndatable is in the error PlanPrune returns when it stopped at a
+// segment that holds no entry with a seq and a time: nothing tells how old
+// the segment is, so neither it nor any segment after it is pruned until
+// someone has looked at it. The error is an *UndatableError.
+var ErrUndatable = errors.New("its age is not known")
+
+// UndatableError names the segment PlanPrune stopped at.
+type UndatableError struct{ Segment string }
+
+func (e *UndatableError) Error() string {
+	return "segment " + e.Segment + " holds no entry with a seq and a time, so " + ErrUndatable.Error()
+}
+
+func (e *UndatableError) Is(target error) bool { return target == ErrUndatable }
+
 // PrunePlan is what PlanPrune found to remove.
 type PrunePlan struct {
 	Cutoff   time.Time
@@ -180,7 +195,7 @@ func segmentAge(ctx context.Context, root *os.Root, name string, cutoff time.Tim
 	case end.Stopped:
 		return ps, false, nil
 	case !timed:
-		return ps, false, fmt.Errorf("segment %s holds no entry with a seq and a time, so its age is not known", name)
+		return ps, false, &UndatableError{Segment: name}
 	}
 	return ps, true, nil
 }
@@ -204,8 +219,8 @@ func startsChain(root *os.Root, name string) (bool, error) {
 	if err != nil || rec.Body.Kind != entry.KindSegmentHeader || !rec.Line.HashOK() {
 		return false, nil
 	}
-	_, chained, err := ParseSegmentHeader(rec.Body.Data)
-	return err == nil && chained, nil
+	h, err := ParseSegmentHeader(rec.Body.Data)
+	return err == nil && h.Chain != nil, nil
 }
 
 // RecordPrune appends the prune entry of p and syncs the log. Nothing is
@@ -240,6 +255,10 @@ func (s *Store) RecordPrune(p PrunePlan) error {
 // Each file is unlinked by name relative to the directory's descriptor,
 // which follows no link and removes no directory. A segment that is already
 // gone is passed over.
+//
+// The segments go oldest first and the directory is synced after each one,
+// so that a power loss in the middle leaves the log without a run of its
+// oldest segments, as a finished prune does, and never with a hole.
 func RemovePruned(dir string, p PrunePlan) (removed []string, err error) {
 	if len(p.Segments) == 0 {
 		return nil, nil
@@ -278,9 +297,10 @@ func RemovePruned(dir string, p PrunePlan) (removed []string, err error) {
 			break
 		}
 		removed = append(removed, ps.Name)
-	}
-	if serr := d.Sync(); serr != nil && err == nil {
-		err = fmt.Errorf("sync log directory: %w", serr)
+		if serr := d.Sync(); serr != nil {
+			err = fmt.Errorf("sync log directory: %w", serr)
+			break
+		}
 	}
 	return removed, err
 }

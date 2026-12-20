@@ -207,7 +207,7 @@ func TestRekeyWhoseKeyIsLost(t *testing.T) {
 	// The start that found the rekey without its key first wrote a segment
 	// header, which says the first chain is still the one in force; the
 	// daemon's start entry and its finding follow.
-	if hdr := i.Log()[lost]; hdr.Body.Kind != entry.KindSegmentHeader || !strings.Contains(string(hdr.Body.Data), `"chain_start":1,"chain":0`) {
+	if hdr := i.Log()[lost]; hdr.Body.Kind != entry.KindSegmentHeader || !strings.Contains(string(hdr.Body.Data), `"chain":{"ordinal":0,"start":1,"tag":"`) || strings.Contains(string(hdr.Body.Data), `"earlier"`) {
 		t.Fatalf("entry %d after the lost rekey: %s %s", hdr.Body.Seq, hdr.Body.Kind, hdr.Body.Data)
 	}
 	for _, keys := range [][]seal.Key{{i.Root, next}, {next, i.Root}} {

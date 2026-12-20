@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -92,7 +91,7 @@ func TestFloodRaisesCriticalFindingOnce(t *testing.T) {
 		if len(out) != 1 || !next.IsZero() {
 			t.Fatalf("due when the minute is over: %d drafts, next %v", len(out), next)
 		}
-		if f := draftFinding(out[0]); f.Evidence != "uid=1000 rate=400 threshold=200 seconds=10" || !strings.Contains(f.Message, "the flood has ended") {
+		if f := draftFinding(out[0]); f.Evidence != "uid=1000 rate=400 threshold=200 seconds=10 ended" || !strings.Contains(f.Message, "the flood has ended") {
 			t.Fatalf("closing finding %+v", f)
 		}
 		if out, _ := m.due(t0.Add(200*time.Second), false); len(out) != 0 || len(m.byUID) != 0 {
@@ -228,119 +227,253 @@ func (r *running) dialIngest() *net.UnixConn {
 	return c.(*net.UnixConn)
 }
 
-// refusedConn reports whether the daemon closed c without an ack.
-func refusedConn(t *testing.T, c *net.UnixConn) bool {
+// closedUnacked reports whether the daemon closed c without an ack.
+func closedUnacked(t *testing.T, c *net.UnixConn) bool {
 	t.Helper()
 	if err := c.SetDeadline(time.Now().Add(waitLimit)); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.CloseWrite(); err != nil && !errors.Is(err, net.ErrClosed) {
-		// The daemon may have closed its end already.
-		var se *os.SyscallError
-		if !errors.As(err, &se) {
-			t.Fatal(err)
-		}
-	}
+	// The daemon may have closed its end already.
+	_ = c.CloseWrite()
 	reply, _ := io.ReadAll(c)
 	return len(reply) == 0
 }
 
+// openOf is the number of connections of the uid key that hold a slot.
+func (c *connCap) openOf(key uint64) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.conns[key])
+}
+
+// storeGate is a store whose appends of events wait until it is opened.
+type storeGate struct {
+	*store.Store
+	open    chan struct{}
+	waiting atomic.Int64
+}
+
+func (g *storeGate) Append(d store.Draft) (entry.Body, error) {
+	if d.Kind == entry.KindEvent {
+		g.waiting.Add(1)
+		<-g.open
+	}
+	return g.Store.Append(d)
+}
+
+func withGate(e *env) *storeGate {
+	g := &storeGate{open: make(chan struct{})}
+	e.wrap = func(s *store.Store) appender {
+		g.Store = s
+		return g
+	}
+	return g
+}
+
+func connsEvidence(t *testing.T, f detect.Finding) (uid, evicted, refused, limit int) {
+	t.Helper()
+	if _, err := fmt.Sscanf(f.Evidence, "uid=%d evicted=%d refused=%d limit=%d", &uid, &evicted, &refused, &limit); err != nil || f.Rule != ruleConnsFull || f.Severity != detect.High {
+		t.Fatalf("finding %+v: %v", f, err)
+	}
+	return uid, evicted, refused, limit
+}
+
 func TestConnectionCapPerUID(t *testing.T) {
-	t.Run("limiter", func(t *testing.T) {
+	t.Run("slots", func(t *testing.T) {
 		c := newConnCap(60 * time.Second)
+		var held []*ingestConn
 		for i := range 3 {
-			if !c.acquire(1000, 3) {
-				t.Fatalf("connection %d of 3 refused", i+1)
+			ic, evicted := c.admit(1000, 3, nil)
+			if ic == nil || evicted != nil {
+				t.Fatalf("connection %d of 3: admitted %v, evicted %v", i+1, ic != nil, evicted != nil)
 			}
+			held = append(held, ic)
 		}
-		if c.acquire(1000, 3) {
-			t.Fatal("a fourth connection of the uid was let in")
+		if ic, evicted := c.admit(1001, 3, nil); ic == nil || evicted != nil {
+			t.Fatal("another uid was held up by the first one's connections")
 		}
-		if !c.acquire(1001, 3) {
-			t.Fatal("another uid was refused for the first one's connections")
+		// At the cap the oldest connection that has not delivered a whole
+		// message makes room.
+		fourth, evicted := c.admit(1000, 3, nil)
+		if fourth == nil || evicted != held[0] || c.openOf(1000) != 3 {
+			t.Fatalf("at the cap: admitted %v, evicted the oldest %v, %d open", fourth != nil, evicted == held[0], c.openOf(1000))
 		}
-		c.release(1000)
-		if !c.acquire(1000, 3) {
-			t.Fatal("a freed slot was not given again")
+		// The one that was evicted is told when it has read its message,
+		// and one that delivered can no longer be evicted.
+		if c.deliver(held[0]) {
+			t.Fatal("an evicted connection delivered its message")
 		}
+		if !c.deliver(held[1]) {
+			t.Fatal("a connection within the cap could not deliver")
+		}
+		fifth, evicted := c.admit(1000, 3, nil)
+		if fifth == nil || evicted != held[2] {
+			t.Fatalf("the connection that delivered was evicted in place of the next one")
+		}
+		// With every slot taken by a connection that delivered, a new one
+		// has no place.
+		if !c.deliver(fourth) || !c.deliver(fifth) {
+			t.Fatal("deliver")
+		}
+		if ic, evicted := c.admit(1000, 3, nil); ic != nil || evicted != nil {
+			t.Fatal("a connection was admitted past a cap of connections that all delivered")
+		}
+		c.release(held[1])
+		c.release(held[0])
+		if ic, evicted := c.admit(1000, 3, nil); ic == nil || evicted != nil || c.openOf(1000) != 3 {
+			t.Fatalf("a freed slot was not given again: %d open", c.openOf(1000))
+		}
+	})
+
+	t.Run("findings", func(t *testing.T) {
+		c := newConnCap(60 * time.Second)
 		t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 		peer := &entry.Peer{UID: 1000, GID: 1000, PID: 9}
-		c.refuse(peer, 3)
+		c.note(peer, 3, true)
 		out, next := c.due(t0, false)
 		if len(out) != 1 || !next.IsZero() {
-			t.Fatalf("first refusal: %d findings, next %v", len(out), next)
+			t.Fatalf("first eviction: %d findings, next %v", len(out), next)
 		}
 		f := draftFinding(out[0])
-		if f.Rule != ruleConnsFull || f.Severity != detect.High || f.Evidence != "uid=1000 refused=1 limit=3" ||
-			!strings.Contains(f.Message, "uid 1000") || !strings.Contains(f.Message, "3 connections") {
+		if f.Rule != ruleConnsFull || f.Severity != detect.High || f.Evidence != "uid=1000 evicted=1 refused=0 limit=3" ||
+			!strings.Contains(f.Message, "uid 1000") || !strings.Contains(f.Message, "the 3 connections") {
 			t.Fatalf("finding %+v", f)
 		}
 		for range 7 {
-			c.refuse(peer, 3)
+			c.note(peer, 3, true)
 		}
+		c.note(peer, 3, false)
 		out, next = c.due(t0.Add(30*time.Second), false)
 		if len(out) != 0 || !next.Equal(t0.Add(60*time.Second)) {
 			t.Fatalf("within the minute: %d findings, next %v", len(out), next)
 		}
 		out, _ = c.due(t0.Add(60*time.Second), false)
-		if len(out) != 1 || draftFinding(out[0]).Evidence != "uid=1000 refused=7 limit=3" ||
-			!strings.Contains(draftFinding(out[0]).Message, "7 connections of this uid were refused since the last such finding") {
+		if len(out) != 1 || draftFinding(out[0]).Evidence != "uid=1000 evicted=7 refused=1 limit=3" ||
+			!strings.Contains(draftFinding(out[0]).Message, "since the last such finding") {
 			t.Fatalf("after the minute: %+v", out)
 		}
-		c.refuse(nil, 3)
+		c.note(nil, 3, false)
 		if out, _ := c.due(t0.Add(61*time.Second), true); len(out) != 1 || !strings.Contains(draftFinding(out[0]).Message, "uid unknown") {
-			t.Fatalf("refusal of an unknown peer: %+v", out)
+			t.Fatalf("a connection of an unknown peer: %+v", out)
 		}
 	})
 
-	t.Run("daemon", func(t *testing.T) {
+	t.Run("daemon evicts the oldest idle connection", func(t *testing.T) {
 		e := newEnv(t)
 		e.cfg.Flood.MaxConnsPerUID = 3
 		r := e.start()
 		held := []*net.UnixConn{r.dialIngest(), r.dialIngest(), r.dialIngest()}
+		r.waitFor("the three to hold their slots", func() bool { return r.d.ingest.openOf(uint64(os.Getuid())) == 3 })
 		// The daemon reads from a connection for two seconds before it
-		// gives up, so the three stay open while the next ones are tried.
-		for i := range 4 {
-			if !refusedConn(t, r.dialIngest()) {
-				t.Fatalf("connection %d past the cap was served", i+1)
-			}
-		}
-		r.waitFor("the finding", func() bool { return len(findingsOf(t, r.records(), ruleConnsFull)) == 1 })
-		for _, c := range held {
-			if refusedConn(t, c) {
-				t.Fatal("a connection within the cap was not acked")
-			}
-		}
-		// The slots are free again.
+		// gives up, so the three are still open and silent. An event is
+		// recorded all the same, at the cost of the oldest of them; the
+		// second event finds the slot the first one gave back.
 		r.send("claude-code", fixture(t, "stop"))
+		r.send("claude-code", fixture(t, "stop"))
+		if !closedUnacked(t, held[0]) {
+			t.Fatal("the oldest idle connection was not closed without an ack")
+		}
+		if closedUnacked(t, held[1]) || closedUnacked(t, held[2]) {
+			t.Fatal("a second idle connection was evicted with a slot free")
+		}
 		r.stop()
 		recs := r.records()
+		if n := countKind(recs, entry.KindEvent); n != 2 {
+			t.Fatalf("%d events recorded of the 2 sent at the cap", n)
+		}
 		got := findingsOf(t, recs, ruleConnsFull)
-		// The first refusals are told at once and the ones after them when
-		// the daemon stops, within the minute: four in all.
-		total := 0
-		for _, f := range got {
-			var uid, n, limit int
-			if _, err := fmt.Sscanf(f.Evidence, "uid=%d refused=%d limit=%d", &uid, &n, &limit); err != nil || uid != os.Getuid() || limit != 3 || f.Severity != detect.High {
-				t.Fatalf("finding %+v: %v", f, err)
-			}
-			total += n
+		if len(got) != 1 {
+			t.Fatalf("findings %+v", got)
 		}
-		if len(got) < 1 || len(got) > 2 || total != 4 {
-			t.Fatalf("%d findings counting %d refusals, want one or two counting 4: %+v", len(got), total, got)
-		}
-		if n := countKind(recs, entry.KindEvent); n != 1 {
-			t.Fatalf("%d events, want the one sent after the slots were free", n)
+		if uid, evicted, refused, limit := connsEvidence(t, got[0]); uid != os.Getuid() || evicted != 1 || refused != 0 || limit != 3 {
+			t.Fatalf("finding %+v", got[0])
 		}
 	})
+
+	t.Run("daemon refuses when every connection has delivered", func(t *testing.T) {
+		e := newEnv(t)
+		e.cfg.Flood.MaxConnsPerUID = 3
+		g := withGate(e)
+		r := e.start()
+		// Three whole messages wait for the store, which does not take them.
+		var senders sync.WaitGroup
+		for range 3 {
+			senders.Go(func() {
+				if err := client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, "stop"), waitLimit); err != nil {
+					t.Errorf("a sender within the cap: %v", err)
+				}
+			})
+		}
+		r.waitFor("the three to have delivered", func() bool { return r.d.ingest.deliveredOf(uint64(os.Getuid())) == 3 })
+		if !closedUnacked(t, r.dialIngest()) {
+			t.Fatal("a fourth connection was served past a cap of connections that all delivered")
+		}
+		close(g.open)
+		senders.Wait()
+		r.stop()
+		recs := r.records()
+		if n := countKind(recs, entry.KindEvent); n != 3 {
+			t.Fatalf("%d events, want the three within the cap", n)
+		}
+		got := findingsOf(t, recs, ruleConnsFull)
+		if len(got) != 1 {
+			t.Fatalf("findings %+v", got)
+		}
+		if _, evicted, refused, _ := connsEvidence(t, got[0]); evicted != 0 || refused != 1 {
+			t.Fatalf("finding %+v", got[0])
+		}
+	})
+}
+
+// deliveredOf is the number of connections of the uid key whose message
+// was read whole.
+func (c *connCap) deliveredOf(key uint64) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, ic := range c.conns[key] {
+		if ic.delivered {
+			n++
+		}
+	}
+	return n
+}
+
+func TestConnCapIsKeptBelowTheDescriptorLimit(t *testing.T) {
+	for _, tc := range []struct {
+		configured int
+		nofile     uint64
+		want       int
+	}{
+		{1024, 16384, 1024},
+		{1024, 1024, 1024 - reservedFDs},
+		{64, 1024, 64},
+		{5000, 4096, 4096 - reservedFDs},
+		{10, reservedFDs, 1},
+		{10, 0, 1},
+	} {
+		if got := clampConns(tc.configured, tc.nofile); got != tc.want {
+			t.Errorf("a cap of %d with %d descriptors: %d, want %d", tc.configured, tc.nofile, got, tc.want)
+		}
+	}
+	// The daemon says so when it starts with less than it was told.
+	e := newEnv(t)
+	e.cfg.Flood.MaxConnsPerUID = 1 << 30
+	r := e.start()
+	if got := r.d.maxConns.Load(); got >= 1<<30 || got < 1 {
+		t.Fatalf("cap %d with a configured cap no process can hold", got)
+	}
+	if !strings.Contains(r.logs.String(), "flood.max_conns_per_uid is 1073741824, more than the ") || !strings.Contains(r.logs.String(), "open files this process may have") {
+		t.Fatalf("log = %q", r.logs.String())
+	}
 }
 
 // TestFloodSettingsReload: a reload takes a new connection cap.
 func TestFloodSettingsReload(t *testing.T) {
 	e := newEnv(t)
 	r := e.start()
-	if got := r.d.maxConns.Load(); got != 64 {
-		t.Fatalf("cap %d, want the default 64", got)
+	if got := r.d.maxConns.Load(); got != 1024 {
+		t.Fatalf("cap %d, want the default 1024", got)
 	}
 	e.writeConfig("[flood]\nmax_conns_per_uid = 2\n")
 	before := countKind(r.records(), entry.KindConfigLoad)
@@ -351,38 +484,27 @@ func TestFloodSettingsReload(t *testing.T) {
 	r.waitFor("the new cap", func() bool { return r.d.maxConns.Load() == 2 })
 }
 
-// TestRefusedConnectionsDoNotDelayAcks: connections of a uid past its cap
-// are closed at accept, and ten thousand of them change nothing for the
-// hooks of another uid. The peer credentials are replaced so that one
-// process can be two uids.
-func TestRefusedConnectionsDoNotDelayAcks(t *testing.T) {
+// TestIdleConnectionsAtTheCapDoNotBlindTheHooks: one uid holds its whole
+// cap of connections open and silent, and opens each again as soon as the
+// daemon closes it. Events of the same uid are recorded all the same, every
+// one of them, and ten thousand evictions change nothing for their acks.
+func TestIdleConnectionsAtTheCapDoNotBlindTheHooks(t *testing.T) {
 	if testing.Short() {
 		t.Skip("timing test; skipped under -short")
 	}
-	const floodUID = 4242
-	var flooding atomic.Bool
+	const limit = 64
 	e := newEnv(t)
-	e.cfg.Flood.MaxConnsPerUID = 4
-	// The flooder's connections are told by their address: it binds its end.
-	e.setup = func(d *Daemon) {
-		d.peerOf = func(c *net.UnixConn) (*entry.Peer, error) {
-			p, err := peerCred(c)
-			if err == nil && c.RemoteAddr() != nil && strings.Contains(c.RemoteAddr().String(), "flood") {
-				p.UID = floodUID
-			}
-			return p, err
-		}
-	}
+	e.cfg.Flood.MaxConnsPerUID = limit
 	r := e.start()
 	raw := fixture(t, "pretooluse_bash")
 	// measure sends events one after the other, at least hooks of them
 	// and until done says so, and returns how long their acks took.
-	const hooks = 500
+	const hooks = 300
 	measure := func(done func() bool) (n int, p50, p99, slowest time.Duration) {
 		var took []time.Duration
 		for len(took) < hooks || !done() {
 			start := time.Now()
-			if err := client.Send(r.cfg.IngestSocket(), "claude-code", raw, 2*time.Second); err != nil {
+			if err := client.Send(r.cfg.IngestSocket(), "claude-code", raw, 400*time.Millisecond); err != nil {
 				t.Fatalf("hook %d: %v", len(took), err)
 			}
 			took = append(took, time.Since(start))
@@ -393,89 +515,73 @@ func TestRefusedConnectionsDoNotDelayAcks(t *testing.T) {
 	}
 	qn, q50, q99, qmax := measure(func() bool { return true })
 
-	// Four connections of the flooding uid stay open and take its slots.
-	dialFlood := func(i int) (*net.UnixConn, error) {
-		local := &net.UnixAddr{Name: fmt.Sprintf("@obx-flood-%d-%d", os.Getpid(), i), Net: "unix"}
-		dl := net.Dialer{LocalAddr: local}
-		c, err := dl.DialContext(context.Background(), "unix", r.cfg.IngestSocket())
-		if err != nil {
-			return nil, err
-		}
-		return c.(*net.UnixConn), nil
-	}
+	var stop atomic.Bool
+	var evictions atomic.Int64
 	var holders sync.WaitGroup
-	var stopHolders atomic.Bool
-	for i := range 4 {
+	for range limit {
 		holders.Go(func() {
-			for !stopHolders.Load() {
-				c, err := dialFlood(i)
-				if err != nil {
-					t.Errorf("holder %d: %v", i, err)
-					return
-				}
-				// The daemon closes an idle connection after two seconds,
-				// and one past the cap at once; the holder then connects
-				// again.
-				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-				_, _ = io.ReadAll(c)
-				_ = c.Close()
-			}
-		})
-	}
-	r.waitFor("the flooding uid's slots to be taken", func() bool { return r.d.ingest.openOf(floodUID) == 4 })
-
-	const refusals = 10000
-	var refused atomic.Int64
-	var flood sync.WaitGroup
-	flooding.Store(true)
-	for w := range 8 {
-		flood.Go(func() {
-			for flooding.Load() {
-				c, err := dialFlood(1000 + w)
+			for !stop.Load() {
+				var dl net.Dialer
+				c, err := dl.DialContext(context.Background(), "unix", r.cfg.IngestSocket())
 				if err != nil {
 					continue
 				}
-				if refusedConn(t, c) {
-					refused.Add(1)
+				// Silent until the daemon closes it: at once when it is
+				// evicted, after two seconds when it is not.
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				if reply, _ := io.ReadAll(c); len(reply) == 0 {
+					evictions.Add(1)
 				}
 				_ = c.Close()
 			}
 		})
 	}
-	fn, f50, f99, fmax := measure(func() bool { return refused.Load() >= refusals })
-	during := refused.Load()
-	flooding.Store(false)
-	flood.Wait()
-	stopHolders.Store(true)
+	r.waitFor("the cap to be held", func() bool { return r.d.ingest.openOf(uint64(os.Getuid())) >= limit })
+	const wantEvictions = 10000
+	fn, f50, f99, fmax := measure(func() bool { return evictions.Load() >= wantEvictions })
+	during := evictions.Load()
+	stop.Store(true)
 	holders.Wait()
 	t.Logf("hook ack over %d events, quiet: p50 %v, p99 %v, max %v", qn, q50, q99, qmax)
-	t.Logf("hook ack over %d events, while %d connections were refused: p50 %v, p99 %v, max %v", fn, during, f50, f99, fmax)
+	t.Logf("hook ack over %d events, with the cap of %d held by idle connections and %d of them evicted: p50 %v, p99 %v, max %v", fn, limit, during, f50, f99, fmax)
 	if fmax > 400*time.Millisecond {
-		t.Fatalf("the slowest ack during the flood took %v; the hook gives up at 400ms", fmax)
+		t.Fatalf("the slowest ack took %v; the hook gives up at 400ms", fmax)
 	}
 	r.stop()
 	recs := r.records()
 	if n := countKind(recs, entry.KindEvent); n != qn+fn {
 		t.Fatalf("%d events stored of %d", n, qn+fn)
 	}
-	got := findingsOf(t, recs, ruleConnsFull)
 	total := 0
-	for _, f := range got {
-		var uid, n, limit int
-		if _, err := fmt.Sscanf(f.Evidence, "uid=%d refused=%d limit=%d", &uid, &n, &limit); err != nil || uid != floodUID || limit != 4 {
-			t.Fatalf("finding %+v: %v", f, err)
+	for _, f := range findingsOf(t, recs, ruleConnsFull) {
+		_, evicted, _, lim := connsEvidence(t, f)
+		if lim != limit {
+			t.Fatalf("finding %+v", f)
 		}
-		total += n
+		total += evicted
 	}
-	// A few of the holders' own reconnects may have been refused as well.
-	if len(got) < 1 || len(got) > 3 || int64(total) < refused.Load() {
-		t.Fatalf("%d findings counting %d refusals, want one to three counting at least %d", len(got), total, refused.Load())
+	if int64(total) < during {
+		t.Fatalf("the findings count %d evictions, the holders saw at least %d", total, during)
 	}
 }
 
-// openOf is the number of connections of the uid key that are open.
-func (c *connCap) openOf(key uint64) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.open[key]
+// TestIdleConnectionReadTimeoutsAreLoggedOnce: connections that send
+// nothing until the daemon gives up on them do not fill its log.
+func TestIdleConnectionReadTimeoutsAreLoggedOnce(t *testing.T) {
+	e := newEnv(t)
+	e.setup = func(d *Daemon) { d.readTimeout = 30 * time.Millisecond }
+	r := e.start()
+	for range 20 {
+		c := r.dialIngest()
+		if err := c.SetDeadline(time.Now().Add(waitLimit)); err != nil {
+			t.Fatal(err)
+		}
+		// Nothing is sent and the write side stays open.
+		if reply, _ := io.ReadAll(c); !bytes.Equal(reply, []byte{client.Ack}) {
+			t.Fatalf("an idle connection got %q when the daemon gave up reading", reply)
+		}
+	}
+	if n := strings.Count(r.logs.String(), "i/o timeout"); n != 1 {
+		t.Fatalf("%d read timeout lines for 20 idle connections within 10s, want 1: %q", n, r.logs.String())
+	}
 }

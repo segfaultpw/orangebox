@@ -22,6 +22,10 @@ RuntimeDirectory=orangebox
 # still listening.
 RuntimeDirectoryPreserve=yes
 UMask=0027
+# flood.max_conns_per_uid, 1024 by default, is for each uid: this leaves
+# room for the connections of a dozen uids at their cap, the alert
+# subscribers and the log.
+LimitNOFILE=16384
 ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=yes

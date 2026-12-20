@@ -17,8 +17,9 @@ import (
 	"github.com/segfaultpw/orangebox/internal/verify"
 )
 
-// threeChains is a log of 17 entries in three key chains: seq 1 to 6 with a
-// rekey at 6, seq 7 to 13 with a rekey at 13, and seq 14 to 17.
+// threeChains is a log of 17 entries in three key chains: seq 1 to 6, the
+// first segment's header and four events with a rekey at 6, seq 7 to 13
+// with a rekey at 13, and seq 14 to 17.
 type threeChains struct {
 	*testLog
 	keys [3]seal.Key
@@ -31,7 +32,7 @@ func newThreeChains(t *testing.T) *threeChains {
 	c := &threeChains{testLog: l}
 	c.keys[0] = l.root
 	next := 1
-	for _, n := range []int{5, 6, 4} {
+	for _, n := range []int{4, 6, 4} {
 		for range n {
 			l.event(event.Event{SessionID: "s1", Event: event.Prompt}, "")
 		}
@@ -273,13 +274,13 @@ func TestVerifyNeverPassesARekeyThatDidNotTakeEffect(t *testing.T) {
 	for _, noted := range []bool{true, false} {
 		l := lostKeyLog(t, noted)
 		code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root))}, nil)
-		want := "Signatures:  OK (4 entries) using key from "
-		warning := "             the rekey at seq 2 did not take effect; the previous key continued\n"
-		chain := "             seq 3 to 4: verified with the previous key, the rekey at seq 2 did not take effect\n"
+		want := "Signatures:  OK (6 entries) using key from "
+		warning := "             the rekey at seq 3 did not take effect; the previous key continued\n"
+		chain := "             seq 4 to 6: verified with the previous key, the rekey at seq 3 did not take effect\n"
 		if noted {
-			want = "Signatures:  OK (5 entries) using key from "
-			warning += "             the daemon recorded this at seq 4\n"
-			chain = "             seq 3 to 5: verified with the previous key, the rekey at seq 2 did not take effect\n"
+			want = "Signatures:  OK (7 entries) using key from "
+			warning += "             the daemon recorded this at seq 6\n"
+			chain = "             seq 4 to 7: verified with the previous key, the rekey at seq 3 did not take effect\n"
 		}
 		if code != 2 || errs != "" || !strings.Contains(out, want) || !strings.Contains(out, warning) || !strings.Contains(out, chain) {
 			t.Fatalf("finding recorded %v: exit %d %q\n%s", noted, code, errs, out)
@@ -299,7 +300,7 @@ func TestVerifyNeverPassesARekeyThatDidNotTakeEffect(t *testing.T) {
 		t.Fatalf("segments %v %v", segs, err)
 	}
 	var attacker seal.Key
-	finding, err := json.Marshal(detect.Finding{Rule: store.RuleRekeyIncomplete, Severity: detect.Critical, Message: "forged", Ref: 2})
+	finding, err := json.Marshal(detect.Finding{Rule: store.RuleRekeyIncomplete, Severity: detect.Critical, Message: "forged", Ref: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,9 +309,9 @@ func TestVerifyNeverPassesARekeyThatDidNotTakeEffect(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, b := range []entry.Body{
-		{Seq: 2, Kind: entry.KindRekey, Data: json.RawMessage(`{"next_seq":3}`)},
-		{Seq: 3, Kind: entry.KindFinding, Data: finding},
-		{Seq: 4, Kind: entry.KindHeartbeat},
+		{Seq: 3, Kind: entry.KindRekey, Data: json.RawMessage(`{"next_seq":4}`)},
+		{Seq: 4, Kind: entry.KindFinding, Data: finding},
+		{Seq: 5, Kind: entry.KindHeartbeat},
 	} {
 		b.TS, b.Prev = fmt.Sprintf("2026-12-19T14:03:%02d.000000000Z", i), hash
 		line, err := entry.Seal(b, attacker)

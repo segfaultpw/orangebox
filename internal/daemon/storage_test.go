@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -341,6 +342,7 @@ func TestRefusedCountRecordedAfterWriteFailure(t *testing.T) {
 	f := withFaultyStore(e)
 	r := e.start()
 	before := len(e.records())
+	attempts, _ := f.counts()
 	t0 := time.Now().UTC()
 	f.set("refuse")
 	for range 3 {
@@ -352,7 +354,7 @@ func TestRefusedCountRecordedAfterWriteFailure(t *testing.T) {
 	r.d.side <- sideDraft{Draft: store.Draft{Kind: entry.KindResume}}
 	r.waitFor("the fourth attempt", func() bool {
 		a, _ := f.counts()
-		return a >= before+4
+		return a >= attempts+4
 	})
 	t1 := time.Now().UTC()
 	if n := len(e.records()); n != before {
@@ -528,5 +530,188 @@ func TestPruneFailureIsLoggedAndNothingRemoved(t *testing.T) {
 	})
 	if n := segmentCount(t, e.cfg.StateDir); n != 7 {
 		t.Fatalf("%d segments after a prune that could not be recorded, want all 7", n)
+	}
+}
+
+func dirBytes(t *testing.T, dir string) uint64 {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n uint64
+	for _, e := range ents {
+		if fi, err := e.Info(); err == nil {
+			n += uint64(fi.Size()) //nolint:gosec // a size is not negative
+		}
+	}
+	return n
+}
+
+// TestEventsBelowTheLargeSizeDoNotOverrunTheFloor: the log itself uses up
+// the free space, with events that are each below the size at which the
+// space is read before a write, and no reading comes on its own. The daemon
+// counts what it wrote since the last reading, reads again when that
+// reaches the floor, and is in degraded mode within one event and what was
+// in flight.
+func TestEventsBelowTheLargeSizeDoNotOverrunTheFloor(t *testing.T) {
+	e := newEnv(t)
+	const total, room = 100 * gib, 20 << 20
+	floor := spaceFloor(e.cfg.Storage, total)
+	var reads atomic.Int64
+	e.setup = func(d *Daemon) {
+		// The free space is 20 MiB above the floor, less what is in the
+		// state directory.
+		d.space = func(string) (uint64, uint64, error) {
+			reads.Add(1)
+			used := dirBytes(t, e.cfg.StateDir)
+			if used > floor+room {
+				return 0, total, nil
+			}
+			return floor + room - used, total, nil
+		}
+		d.spaceEvery = time.Hour
+		d.spaceWait = waitLimit
+	}
+	r := e.start()
+	raw := bashHook(t, "echo "+strings.Repeat("a", 31<<10))
+	if len(raw) >= largeAppend/2+4096 {
+		t.Fatalf("event of %d bytes; the test needs one whose entry stays below %d", len(raw), largeAppend)
+	}
+	var stop atomic.Bool
+	var senders sync.WaitGroup
+	const parallel = 16
+	for range parallel {
+		senders.Go(func() {
+			for !stop.Load() {
+				if err := client.Send(r.cfg.IngestSocket(), "claude-code", raw, 5*time.Second); err != nil {
+					t.Errorf("send: %v", err)
+					return
+				}
+			}
+		})
+	}
+	r.waitFor("the storage-low finding", func() bool { return len(findingsOf(t, r.records(), ruleStorageLow)) > 0 })
+	stop.Store(true)
+	senders.Wait()
+	r.stop()
+
+	// What was written before the daemon said so, by the size of the
+	// entries up to the finding.
+	var before, whole, degraded uint64
+	seen := false
+	for _, rec := range r.records() {
+		size := uint64(len(rec.Line.Encode()) + 1) //nolint:gosec // a length is not negative
+		if rec.Body.Kind == entry.KindFinding && findingOf(t, rec).Rule == ruleStorageLow {
+			seen = true
+		}
+		if !seen {
+			before += size
+		}
+		if rec.Body.Kind == entry.KindEvent {
+			if strings.Contains(string(rec.Body.Raw), `"degraded":true`) {
+				degraded++
+				if !seen {
+					t.Fatalf("entry %d is degraded before the finding", rec.Body.Seq)
+				}
+			} else {
+				whole++
+				if seen {
+					t.Fatalf("entry %d has its raw after the finding", rec.Body.Seq)
+				}
+			}
+		}
+	}
+	eventSize := uint64(2*len(raw) + 1024) //nolint:gosec // a length is not negative
+	t.Logf("%d MiB of room above the floor; %d KiB written when storage-low was recorded (%d whole events, then %d degraded), with %d readings of the free space",
+		room>>20, before>>10, whole, degraded, reads.Load())
+	if before > room+eventSize {
+		t.Fatalf("%d bytes were written before the daemon went degraded, more than the %d of room and one event of %d", before, room, eventSize)
+	}
+	if before < room-(parallel+1)*eventSize {
+		t.Fatalf("the daemon went degraded after %d bytes, long before the %d of room were used", before, room)
+	}
+	// Reading the space only as the estimate reaches the floor takes a
+	// handful of readings, not one for each event.
+	if n := reads.Load(); n > 40 {
+		t.Fatalf("%d readings of the free space for %d events", n, whole)
+	}
+}
+
+// TestFloorIsKeptOnTheEstimateWhenTheFilesystemDoesNotAnswer: the space was
+// read once and cannot be read again. When what was written since reaches
+// the floor, the daemon goes degraded on that estimate, and says so.
+func TestFloorIsKeptOnTheEstimateWhenTheFilesystemDoesNotAnswer(t *testing.T) {
+	e := newEnv(t)
+	space := withSpace(e, 5*gib+1<<20)
+	e.setup = func(d *Daemon) {
+		d.space = space.read
+		d.spaceEvery = time.Hour
+	}
+	r := e.start()
+	space.mu.Lock()
+	space.block = make(chan struct{})
+	space.mu.Unlock()
+	t.Cleanup(func() { close(space.block) })
+	raw := bashHook(t, "echo "+strings.Repeat("a", 20<<10))
+	var slowest time.Duration
+	for range 60 {
+		start := time.Now()
+		r.send("claude-code", raw)
+		slowest = max(slowest, time.Since(start))
+	}
+	if slowest > 300*time.Millisecond {
+		t.Fatalf("the slowest ack took %v while the filesystem did not answer", slowest)
+	}
+	recs := r.records()
+	low := findingsOf(t, recs, ruleStorageLow)
+	if len(low) != 1 || !strings.Contains(low[0].Message, "is estimated at ") || !strings.HasSuffix(low[0].Evidence, " estimated") {
+		t.Fatalf("storage-low findings %+v", low)
+	}
+	whole := 0
+	for _, rec := range recs {
+		if rec.Body.Kind == entry.KindEvent && !strings.Contains(string(rec.Body.Raw), `"degraded":true`) {
+			whole++
+		}
+	}
+	// A megabyte of room and events of some 41 KiB each: about 25 fit.
+	if whole < 15 || whole > 27 {
+		t.Fatalf("%d events were stored whole in 1 MiB of room", whole)
+	}
+}
+
+// TestRetentionStalledIsAFinding: a segment whose age cannot be told stops
+// retention there, and a finding says so, once a day.
+func TestRetentionStalledIsAFinding(t *testing.T) {
+	e := newEnv(t)
+	oldLog(t, e, 10, 5)
+	segs, err := store.ListSegments(e.cfg.StateDir)
+	if err != nil || len(segs) != 6 {
+		t.Fatalf("segments %v %v", segs, err)
+	}
+	if err := os.WriteFile(filepath.Join(e.cfg.StateDir, segs[1].Name), []byte("not an entry\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.cfg.RetentionDays = 7
+	r := e.start()
+	r.waitFor("the finding", func() bool { return len(findingsOf(t, r.records(), ruleRetentionStalled)) == 1 })
+	f := findingsOf(t, r.records(), ruleRetentionStalled)[0]
+	if f.Severity != detect.Medium || f.Evidence != segs[1].Name || !strings.Contains(f.Message, "segment "+segs[1].Name+" holds no entry with a seq and a time, so its age is not known") {
+		t.Fatalf("finding %+v", f)
+	}
+	// Another look within the day adds a log line and no finding.
+	e.writeConfig("retention_days = 6\n")
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	r.waitFor("the second look", func() bool { return strings.Count(r.logs.String(), "its age is not known") >= 2 })
+	r.stop()
+	if n := len(findingsOf(t, r.records(), ruleRetentionStalled)); n != 1 {
+		t.Fatalf("%d retention-stalled findings within a day, want 1", n)
+	}
+	// The undatable segment has no header to start the log with, so the
+	// one before it stays as well.
+	if n := segmentCount(t, e.cfg.StateDir); n != 7 || countKind(r.records(), entry.KindPrune) != 0 {
+		t.Fatalf("%d segments left", n)
 	}
 }

@@ -55,7 +55,28 @@ func (l *rekeyLog) open() (*store.Store, []store.RecoveryNote) {
 	return s, notes
 }
 
+// events brings the log n entries further. On an empty log the header of
+// the first segment, which the first event brings with it, is one of the n,
+// so that events(s, 2) always leaves the next entry at the seq 2 further.
 func (l *rekeyLog) events(s *store.Store, n int) {
+	l.t.Helper()
+	if seq, _, _ := s.Last(); seq == 0 && len(l.segmentFiles()) == 0 {
+		n--
+	}
+	l.appendEvents(s, n)
+}
+
+func (l *rekeyLog) segmentFiles() []store.Segment {
+	l.t.Helper()
+	segs, err := store.ListSegments(l.dir)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return segs
+}
+
+// appendEvents appends n events.
+func (l *rekeyLog) appendEvents(s *store.Store, n int) {
 	l.t.Helper()
 	for i := range n {
 		if _, err := s.Append(store.Draft{Kind: entry.KindEvent, Norm: json.RawMessage(fmt.Sprintf(`{"n":%d}`, i))}); err != nil {
@@ -92,8 +113,8 @@ func rules(notes []store.RecoveryNote) []string {
 	return out
 }
 
-// rekeySeq is where the rekey entry lands in these tests: two events come
-// first, so the new chain starts at seq 4.
+// rekeySeq is where the rekey entry lands in these tests: the header of the
+// first segment and one event come first, so the new chain starts at seq 4.
 const rekeySeq = 3
 
 // crashAt runs Rekey on a log with two events and stops it after step, as

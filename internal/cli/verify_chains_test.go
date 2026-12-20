@@ -21,8 +21,8 @@ func TestVerifyTakesKeysInAnyOrder(t *testing.T) {
 		{seal.EncodeRoot(next), seal.EncodeRoot(next), seal.EncodeRoot(l.root)},
 	} {
 		code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, keys...)}, nil)
-		want := "Key chains:  seq 1 to 2: verified\n             seq 3 to 3: verified\n"
-		if code != 0 || errs != "" || !strings.Contains(out, "Signatures:  OK (3 entries) using ") || !strings.Contains(out, want) {
+		want := "Key chains:  seq 1 to 3: verified\n             seq 4 to 4: verified\n"
+		if code != 0 || errs != "" || !strings.Contains(out, "Signatures:  OK (4 entries) using ") || !strings.Contains(out, want) {
 			t.Fatalf("%d keys, newest first: %d %q\n%s", len(keys), code, errs, out)
 		}
 	}
@@ -39,8 +39,8 @@ func TestVerifyMissingKeyCostsOnlyItsChain(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Signatures:  FAILED using key from ",
-		"             entries 1 to 2 do not verify with any key given: either their key is missing, or they were altered.\n",
-		"Key chains:  seq 1 to 2: not verified by any key given\n             seq 3 to 3: verified\n",
+		"             entries 1 to 3 do not verify with any key given: either their key is missing, or they were altered.\n",
+		"Key chains:  seq 1 to 3: not verified by any key given\n             seq 4 to 4: verified\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output lacks %q:\n%s", want, out)
@@ -56,7 +56,7 @@ func TestVerifyMissingKeyCostsOnlyItsChain(t *testing.T) {
 	single.event(event.Event{SessionID: "s1", Event: event.Stop}, "")
 	single.close()
 	code, out, _ = runMain([]string{"verify", "--dir", single.dir, "--key-file", keyFile(t, seal.EncodeRoot(next))}, nil)
-	if code != 1 || !strings.Contains(out, "             entries 1 to 2 do not verify with any key given: either their key is missing, or they were altered.\n"+
+	if code != 1 || !strings.Contains(out, "             entries 1 to 3 do not verify with any key given: either their key is missing, or they were altered.\n"+
 		"             1 of the keys given matches nothing in this log.\n"+
 		"             key number 1 matches nothing in this log: the log may have been cut back to before that key's rekey, or the key belongs to another log.\n") ||
 		strings.Contains(out, "Key chains:") || strings.Contains(out, "rekeyed") {
@@ -64,9 +64,10 @@ func TestVerifyMissingKeyCostsOnlyItsChain(t *testing.T) {
 	}
 }
 
-// lostKeyLog is a log whose rekey at seq 2 did not take effect: the store
-// started again with the rekey entry on record and its key gone, and went
-// on with the old key. noted is the finding the daemon records for it.
+// lostKeyLog is a log whose rekey at seq 3 did not take effect: the store
+// started again with the rekey entry on record and its key gone, wrote a
+// segment header at seq 4 that still names the first chain, and went on
+// with the old key. noted is the finding the daemon records for it.
 func lostKeyLog(t *testing.T, noted bool) *testLog {
 	t.Helper()
 	l := newTestLog(t)
@@ -79,13 +80,15 @@ func lostKeyLog(t *testing.T, noted bool) *testLog {
 		t.Fatal(err)
 	}
 	l.close()
+	// The key file is back on the first chain at the rekey entry, as a
+	// crash before the switch leaves it, and the temporary key file is gone.
 	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), seal.State{Seq: 3, Key: seal.At(l.root, 3)}); err != nil {
 		t.Fatal(err)
 	}
 	l.open()
 	l.kind("daemon_start", `{"version":"test"}`)
 	if noted {
-		l.finding(detect.Finding{Rule: store.RuleRekeyIncomplete, Severity: detect.Critical, Message: "a rekey entry is on record at seq 2 but its key file is missing", Ref: 2})
+		l.finding(detect.Finding{Rule: store.RuleRekeyIncomplete, Severity: detect.Critical, Message: "a rekey entry is on record at seq 3 but its key file is missing", Ref: 3})
 	}
 	l.event(event.Event{SessionID: "s1", Event: event.Stop}, "")
 	l.close()
@@ -203,21 +206,27 @@ func TestWriteVerifyKeyChains(t *testing.T) {
 		t.Fatalf("unmatched keys with the budget exhausted: %d\n%s", code, buf.String())
 	}
 
-	// Keys of chains that were pruned are told in a plain line and fail
-	// nothing.
+	// Keys of chains that were pruned are named, and fail nothing.
 	buf.Reset()
 	pruned := verify.Report{
 		Entries: 9, FirstSeq: 40, ChainOK: true, MACChecked: true, MACOK: true, KeyChainCount: 1, LastTS: t0,
-		FirstChainStart: 30, FirstChainOrdinal: 2, PrunedRoots: []int{0, 2},
+		PrunedRoots: []verify.PrunedRoot{{Root: 0, Chain: 0}, {Root: 2, Chain: 1}},
+		LastPrune:   &verify.Prune{Seq: 44, FirstSeq: 1, LastSeq: 39, Cutoff: "2026-12-12T08:00:00.000000000Z"},
 	}
 	if code := writeVerify(&buf, pruned, "3 keys from k", time.UTC, nil); code != 0 ||
-		!strings.Contains(buf.String(), "Signatures:  OK (9 entries) using 3 keys from k\n             2 keys belong to chains that were pruned\n") {
+		!strings.Contains(buf.String(), "History:     starts at seq 40 (earlier entries were pruned or are missing)\n"+
+			"             the newest prune entry, seq 44, removed entries 1 to 39, older than 2026-12-12T08:00:00.000000000Z\n"+
+			"Signatures:  OK (9 entries) using 3 keys from k\n"+
+			"             key number 1 is the key of chain 0, which was pruned\n"+
+			"             key number 3 is the key of chain 1, which was pruned\n") {
 		t.Fatalf("keys of pruned chains: %d\n%s", code, buf.String())
 	}
-	pruned.PrunedRoots = []int{1}
+	// They are named beside a failure as well.
+	pruned.UnusedRoots = []int{1}
 	buf.Reset()
-	if code := writeVerify(&buf, pruned, "2 keys from k", time.UTC, nil); code != 0 || !strings.Contains(buf.String(), "             1 key belongs to chains that were pruned\n") {
-		t.Fatalf("one key of a pruned chain: %d\n%s", code, buf.String())
+	if code := writeVerify(&buf, pruned, "3 keys from k", time.UTC, nil); code != 1 ||
+		!strings.Contains(buf.String(), "             key number 1 is the key of chain 0, which was pruned\n") || !strings.Contains(buf.String(), "key number 2 matches nothing in this log") {
+		t.Fatalf("a pruned chain's key beside a key that matches nothing: %d\n%s", code, buf.String())
 	}
 
 	// Unmatched keys are listed up to a limit.

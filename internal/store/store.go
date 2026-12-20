@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
@@ -103,17 +104,19 @@ type Store struct {
 	segName string
 	segDate string
 	segSize int64
-	// headerFor is the previous segment's name while the active segment
-	// still lacks its header entry.
+	// headerDue is set while the active segment still lacks its header
+	// entry, and headerFor is the previous segment's name to put in it,
+	// empty in the first segment of a log.
+	headerDue bool
 	headerFor string
 	// rotate makes the next entry start a new segment whatever the date and
 	// the size, and holdKey keeps appends from writing the key file; advance
 	// uses both.
 	rotate, holdKey bool
-	// chainStart is the first seq the current chain's root key sealed and
-	// chainOrd the number of rekeys that took effect before it; every
-	// segment header carries both.
-	chainStart, chainOrd uint64
+	// chains are the key chains of the log, the last the one in force, as
+	// every segment header lists them; nil when they are not known, see
+	// chainsOf.
+	chains []ChainRef
 	// accountRekey is set by recover when a rekey entry is on record whose
 	// key was lost, until a segment header after it is on disk, see advance.
 	accountRekey bool
@@ -241,9 +244,12 @@ func (s *Store) Rekey(next seal.Key) error {
 	if err := rekeyStop(1); err != nil {
 		return err
 	}
-	data, err := json.Marshal(struct {
-		NextSeq uint64 `json:"next_seq"`
-	}{pending.Seq})
+	rd := RekeyData{NextSeq: pending.Seq}
+	if n := len(s.chains); n > 0 {
+		ord := s.chains[n-1].Ordinal + 1
+		rd.Chain = &ChainRef{Ordinal: ord, Start: pending.Seq, Tag: ChainTag(next, ord, pending.Seq)}
+	}
+	data, err := json.Marshal(rd)
 	if err != nil {
 		return notStarted(errors.Join(fmt.Errorf("encode rekey data: %w", err), s.removeNextKey()))
 	}
@@ -259,7 +265,9 @@ func (s *Store) Rekey(next seal.Key) error {
 	// is synced: Open then finishes the switch from NextKeyFileName, and
 	// without the entry it undoes it.
 	s.state = pending
-	s.chainStart, s.chainOrd = pending.Seq, s.chainOrd+1
+	if rd.Chain != nil {
+		s.chains = append(slices.Clone(s.chains), *rd.Chain)
+	}
 	s.dirty = true
 	s.finishing = true
 	s.finishStep = finishSync
@@ -478,19 +486,23 @@ func (s *Store) prepare(now time.Time) error {
 			_ = s.seg.Close()
 		}
 		s.seg, s.segName, s.segDate, s.segSize = f, name, date, 0
-		s.headerFor = prev
+		s.headerDue, s.headerFor = true, prev
 		s.rotate = false
 	}
-	if s.headerFor == "" {
+	if !s.headerDue {
 		return nil
 	}
-	data, err := json.Marshal(SegmentHeader{PrevSegment: s.headerFor, ChainStart: s.chainStart, Chain: s.chainOrd})
+	h := SegmentHeader{PrevSegment: s.headerFor}
+	if n := len(s.chains); n > 0 {
+		h.Chain, h.Earlier = &s.chains[n-1], s.chains[:n-1]
+	}
+	data, err := json.Marshal(h)
 	if err != nil {
 		return fmt.Errorf("encode segment header: %w", err)
 	}
 	b, err := s.write(now, Draft{Kind: entry.KindSegmentHeader, Data: data})
 	if b.Seq != 0 {
-		s.headerFor = ""
+		s.headerDue = false
 	}
 	return err
 }

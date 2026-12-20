@@ -15,6 +15,10 @@ import (
 	"github.com/segfaultpw/orangebox/internal/seal"
 )
 
+// buildLog writes a log whose first segment holds the entries 1 to n: the
+// segment's header at seq 1 and the events 2 to n, event i at seq i. With a
+// segment size that makes the log rotate, the headers of the later segments
+// come on top.
 func buildLog(t *testing.T, n int, o Options) (string, seal.Key) {
 	t.Helper()
 	dir, root := initDir(t)
@@ -23,7 +27,7 @@ func buildLog(t *testing.T, n int, o Options) (string, seal.Key) {
 		o.Now = newClock().Now
 	}
 	s := mustOpen(t, o)
-	for i := 1; i <= n; i++ {
+	for i := 2; i <= n; i++ {
 		mustAppend(t, s, event(i))
 	}
 	mustClose(t, s)
@@ -209,8 +213,15 @@ func TestKeyAheadOfEmptyLogNotesMismatch(t *testing.T) {
 	}
 	b := mustAppend(t, s, event(1))
 	mustClose(t, s)
-	if b.Seq != 5 || b.Prev != "" {
-		t.Fatalf("seq %d prev %q, want 5 and empty", b.Seq, b.Prev)
+	// The log continues at the key's seq with the header of its first
+	// segment, which names no chain: with every segment gone, the store no
+	// longer knows the chains of the log.
+	recs := readAll(t, dir)
+	if hdr := recs[0]; len(recs) != 2 || hdr.Body.Seq != 5 || hdr.Body.Prev != "" || hdr.Body.Kind != entry.KindSegmentHeader || string(hdr.Body.Data) != `{"prev_segment":""}` {
+		t.Fatalf("first entry: %+v", hdr.Body)
+	}
+	if b.Seq != 6 || b.Prev != recs[0].Line.Hash {
+		t.Fatalf("seq %d prev %q, want 6 linked to the header", b.Seq, b.Prev)
 	}
 	if names := segmentNames(t, dir); len(names) != 1 || names[0] != "20261219-000000000005.jsonl" {
 		t.Fatalf("segments = %v", names)
@@ -499,7 +510,7 @@ func TestCorruptLastLineIsKeptAndNewSegmentStarted(t *testing.T) {
 	if first.Body.Seq != 4 || first.Body.Prev != "" || first.Body.Kind != entry.KindSegmentHeader {
 		t.Fatalf("first entry after the damage = %+v, want header seq 4 with empty prev", first.Body)
 	}
-	if string(first.Body.Data) != `{"prev_segment":"`+filepath.Base(path)+`","chain_start":1,"chain":0}` {
+	if string(first.Body.Data) != `{"prev_segment":"`+filepath.Base(path)+`","chain":`+chain0(root)+`}` {
 		t.Fatalf("header data = %s", first.Body.Data)
 	}
 	if hdr.Seq != 5 || hdr.Prev != first.Line.Hash {
@@ -633,7 +644,7 @@ func TestCorruptTailFailsOpenOnSegmentIOError(t *testing.T) {
 func TestKeyBehindFailsOpenOnSegmentIOError(t *testing.T) {
 	for name, fail := range segmentFailures {
 		t.Run(name, func(t *testing.T) {
-			dir, root := buildLog(t, 3, Options{SegmentMaxBytes: 1})
+			dir, root := buildLog(t, 4, Options{SegmentMaxBytes: 1})
 			names := segmentNames(t, dir)
 			if len(names) != 3 {
 				t.Fatalf("segments = %v, want three", names)

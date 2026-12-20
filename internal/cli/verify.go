@@ -97,7 +97,12 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if ks, err = keysFromFile(*keyFile); err != nil {
 			return fail(stderr, "%v", err)
 		}
-	case *noKey || !isTerm:
+	case *noKey:
+	case !isTerm:
+		// Checking the chain alone must be asked for: a job that forgot its
+		// key file would otherwise pass without one signature checked.
+		_, _ = fmt.Fprintln(stderr, "orangebox verify: no key given and no terminal to ask on; pass --key-file <path>, or --no-key to check the hash chain only")
+		return 1
 	default:
 		if ks, err = promptKeys(fd, stderr); err != nil {
 			return fail(stderr, "%v", err)
@@ -246,9 +251,9 @@ func promptKeys(fd int, stderr io.Writer) (keySet, error) {
 // Signatures fail when an entry does not verify, when no key given verifies
 // a key chain, and when a key given verifies nothing: every key the user
 // holds must have its chain in the log, or the log was cut back to before
-// that key's rekey. The keys of chains that were pruned are the exception,
-// as far as the log's first segment header accounts for them, see
-// verify.Report.PrunedRoots. A rekey that did not take effect is a warning, status 2,
+// that key's rekey. The keys of chains that were pruned are the exception:
+// the log's first segment header lists those chains with a tag only their
+// key reproduces, see verify.Report.PrunedRoots. A rekey that did not take effect is a warning, status 2,
 // whatever the log says about it: whoever holds the current key can write a
 // rekey entry and the finding the daemon would record.
 func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location, before map[uint64]entry.Kind) int {
@@ -278,6 +283,10 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 			h += " (earlier entries were pruned or are missing)"
 		}
 		line("History:", h)
+		if p := rep.LastPrune; p != nil {
+			more(fmt.Sprintf("the newest prune entry, seq %s, removed entries %s to %s, older than %s",
+				thousands(p.Seq), thousands(p.FirstSeq), thousands(p.LastSeq), clean(p.Cutoff)))
+		}
 	}
 
 	if !rep.MACChecked {
@@ -415,11 +424,16 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 	return 0
 }
 
-// prunedKeys says how many of the keys given are taken for the keys of
-// chains that retention removed.
+// prunedKeys names the keys given that are the keys of chains retention
+// removed: each reproduces the tag the log's first segment header gives
+// such a chain.
 func prunedKeys(more func(string), rep verify.Report) {
-	if n := uint64(len(rep.PrunedRoots)); n > 0 {
-		more(count(n, "key belongs", "keys belong") + " to chains that were pruned")
+	shown := min(len(rep.PrunedRoots), listLimit)
+	for _, p := range rep.PrunedRoots[:shown] {
+		more(fmt.Sprintf("key number %d is the key of chain %d, which was pruned", p.Root+1, p.Chain))
+	}
+	if n := len(rep.PrunedRoots) - shown; n > 0 {
+		more("and " + count(uint64(n), "more key is the key", "more keys are the keys") + " of pruned chains") //nolint:gosec // not negative
 	}
 }
 

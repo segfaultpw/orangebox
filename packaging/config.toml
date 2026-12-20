@@ -50,13 +50,15 @@
 
 # A critical intake-flood finding is raised when one uid sends more than
 # events_per_second for sustain_seconds. Events are never dropped for rate.
-# max_conns_per_uid caps the connections one uid may hold open at once; a
-# connection past the cap is closed unread and an intake-conns-full finding
-# counts them.
+# max_conns_per_uid caps the connections one uid may hold open at once. At
+# the cap the uid's oldest connection that has not sent a whole message is
+# closed to let the new one in, and an intake-conns-full finding counts
+# them. The daemon lowers the cap to what its limit of open files allows
+# (LimitNOFILE in orangeboxd.service).
 # [flood]
 # events_per_second = 200
 # sustain_seconds = 5
-# max_conns_per_uid = 64
+# max_conns_per_uid = 1024
 
 # Below the larger of these two amounts of free space, the daemon raises a
 # critical storage-low finding and stores events without their raw body: the

@@ -321,10 +321,16 @@ func TestStartWritesDaemonStartAndConfigLoad(t *testing.T) {
 	text := e.writeConfig("heartbeat_seconds = 60\n")
 	r := e.start()
 	recs := e.records()
-	if got := kinds(recs); !reflect.DeepEqual(got, []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad}) {
+	// The first entry of a log is the header of its first segment.
+	if got := kinds(recs); !reflect.DeepEqual(got, []entry.Kind{entry.KindSegmentHeader, entry.KindDaemonStart, entry.KindConfigLoad}) {
 		t.Fatalf("kinds = %v", got)
 	}
-	if recs[0].Body.Seq != 1 || recs[1].Body.Seq != 2 {
+	if h, err := store.ParseSegmentHeader(recs[0].Body.Data); err != nil || recs[0].Body.Seq != 1 || h.PrevSegment != "" || h.Chain == nil ||
+		*h.Chain != (store.ChainRef{Ordinal: 0, Start: 1, Tag: store.ChainTag(e.root, 0, 1)}) || len(h.Earlier) != 0 {
+		t.Fatalf("first header: seq %d %s (%v)", recs[0].Body.Seq, recs[0].Body.Data, err)
+	}
+	recs = recs[1:]
+	if recs[0].Body.Seq != 2 || recs[1].Body.Seq != 3 {
 		t.Fatalf("seqs %d %d", recs[0].Body.Seq, recs[1].Body.Seq)
 	}
 	if got := dataMap(t, recs[0]); !reflect.DeepEqual(got, map[string]any{"version": version.String()}) {
@@ -590,11 +596,11 @@ func TestCleanShutdownWritesDaemonStop(t *testing.T) {
 	r.send("claude-code", fixture(t, "pretooluse"))
 	r.stop()
 	recs := e.records()
-	want := []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindDaemonStop}
+	want := []entry.Kind{entry.KindSegmentHeader, entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindDaemonStop}
 	if got := kinds(recs); !reflect.DeepEqual(got, want) {
 		t.Fatalf("kinds = %v, want %v", got, want)
 	}
-	if got := dataMap(t, recs[3]); got["reason"] == "" || got["reason"] == nil {
+	if got := dataMap(t, recs[4]); got["reason"] == "" || got["reason"] == nil {
 		t.Fatalf("daemon_stop data = %v, want a reason", got)
 	}
 	for _, p := range []string{e.cfg.IngestSocket(), e.cfg.AlertsSocket()} {
@@ -606,7 +612,7 @@ func TestCleanShutdownWritesDaemonStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.Entries != 4 {
+	if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.Entries != 5 {
 		t.Fatalf("verify: %+v", rep)
 	}
 }
@@ -620,10 +626,10 @@ func TestSIGHUPWritesConfigLoad(t *testing.T) {
 	}
 	r.waitFor("second config_load", func() bool {
 		recs := r.records()
-		return recs[len(recs)-1].Body.Kind == entry.KindConfigLoad && len(recs) > 2
+		return recs[len(recs)-1].Body.Kind == entry.KindConfigLoad && len(recs) > 3
 	})
 	sum := sha256.Sum256(text)
-	if got := dataMap(t, r.records()[2]); !reflect.DeepEqual(got, map[string]any{"file": e.cfgPath, "sha256": hex.EncodeToString(sum[:])}) {
+	if got := dataMap(t, r.records()[3]); !reflect.DeepEqual(got, map[string]any{"file": e.cfgPath, "sha256": hex.EncodeToString(sum[:])}) {
 		t.Fatalf("config_load data = %v", got)
 	}
 	r.sendRaw(client.Envelope("claude-code", []byte(`{"x":"`+strings.Repeat("c", 3000)+`"}`)))
@@ -766,7 +772,7 @@ func TestObserverPanicIsContained(t *testing.T) {
 	r.send("claude-code", fixture(t, "stop"))
 	r.send("claude-code", fixture(t, "stop"))
 	r.waitFor("both panics logged", func() bool { return strings.Count(r.logs.String(), "observer failure") == 2 })
-	if got := kinds(r.records()); !reflect.DeepEqual(got, []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent}) {
+	if got := kinds(r.records()); !reflect.DeepEqual(got, []entry.Kind{entry.KindSegmentHeader, entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent}) {
 		t.Fatalf("kinds = %v", got)
 	}
 }
@@ -814,7 +820,8 @@ func buildLog(t *testing.T, e *env, events int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range events {
+	// The header of the first segment is the first of the entries.
+	for i := range events - 1 {
 		if _, err := s.Append(store.Draft{Kind: entry.KindEvent, Harness: "claude-code", Norm: json.RawMessage(`{"n":` + strconv.Itoa(i) + `}`)}); err != nil {
 			t.Fatal(err)
 		}

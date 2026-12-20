@@ -109,11 +109,22 @@ type Daemon struct {
 	refusals throttle
 	syncErrs throttle
 
-	reqs  chan *request
-	conns sync.WaitGroup
+	// reqs carries the messages of at most smallMessage bytes to the
+	// pipeline and reqsLarge the larger ones; smallRun counts the small ones
+	// served since a large one, and ahead says the last was served ahead of
+	// the other sources, see serveAhead.
+	reqs, reqsLarge chan *request
+	smallRun        int
+	ahead           bool
+	conns           sync.WaitGroup
+	// readTimeout, when set, replaces the time a connection may take to
+	// send its message; tests set it. readErrs throttles the lines about
+	// connections that did not.
+	readTimeout time.Duration
+	readErrs    lockedThrottle
 	// ingest bounds the connections of each uid, whose cap is maxConns, and
 	// peerOf reads a connection's credentials; tests replace it. poke tells
-	// the pipeline that a connection was refused.
+	// the pipeline that a connection was closed at the cap.
 	ingest   *connCap
 	maxConns atomic.Int64
 	peerOf   func(*net.UnixConn) (*entry.Peer, error)
@@ -152,6 +163,18 @@ func (t *throttle) allow(now time.Time) (ok bool, held int) {
 	return true, held
 }
 
+// lockedThrottle is a throttle for more than one goroutine.
+type lockedThrottle struct {
+	mu sync.Mutex
+	t  throttle
+}
+
+func (l *lockedThrottle) allow(now time.Time) (ok bool, held int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.t.allow(now)
+}
+
 // New prepares a daemon; Run starts it.
 func New(cfg config.Config, configPath string) *Daemon {
 	d := &Daemon{
@@ -159,6 +182,7 @@ func New(cfg config.Config, configPath string) *Daemon {
 		configPath: configPath,
 		log:        log.New(os.Stderr, "orangeboxd: ", 0),
 		reqs:       make(chan *request),
+		reqsLarge:  make(chan *request),
 		ingest:     newConnCap(connsEvery),
 		peerOf:     peerCred,
 		poke:       make(chan struct{}, 1),
@@ -227,6 +251,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	stopAlerts := d.startAlerts()
 	go d.runObservers()
 	d.startEntries(notes)
+	d.setMaxConns(d.cfg.Flood.MaxConnsPerUID)
 	stopUpkeep := d.startUpkeep()
 
 	d.conns.Add(2)
@@ -272,91 +297,185 @@ func lockState(dir string) (func(), error) {
 	return func() { _ = f.Close() }, nil
 }
 
+// pipeTimers are the timers of the pipeline's loop.
+type pipeTimers struct {
+	hb *time.Timer
+	// sync is armed, and armed set, while appended entries wait for a sync.
+	sync  *time.Timer
+	armed bool
+	// skip is armed, and telling set, while events that were not analysed
+	// wait to be told, see skipped.
+	skip    *time.Timer
+	telling bool
+	// lim is armed while a finding of the flood meter or the connection cap
+	// is held back for its minute.
+	lim *time.Timer
+}
+
+// neverWaits is closed: a receive from it returns at once.
+var neverWaits = func() <-chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}()
+
+func stopped(d time.Duration) *time.Timer {
+	t := time.NewTimer(d)
+	t.Stop()
+	return t
+}
+
 // loop serves requests, observer drafts, heartbeats, syncs and signals
 // until it is told to stop, and returns why.
+//
+// Each turn serves one thing. Small messages come first, see serveAhead;
+// every other turn goes to what else is waiting, so that a stream of
+// messages does not keep the findings of the observers, the syncs or a stop
+// signal from being served. A large message is written when nothing else
+// waits, or when its turn has come after smallPerLarge small ones.
 func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
-	hb := time.NewTimer(d.untilHeartbeat())
-	defer hb.Stop()
-	syncT := time.NewTimer(syncDelay)
-	syncT.Stop()
-	defer syncT.Stop()
-	armed := false
-	// skipT is armed while events that were not analysed wait to be told,
-	// see skipped.
-	skipT := time.NewTimer(skipEvery)
-	skipT.Stop()
-	defer skipT.Stop()
-	telling := false
-	// limT is armed while a finding of the flood meter or the connection
-	// cap is held back for its minute.
-	limT := time.NewTimer(time.Hour)
-	limT.Stop()
-	defer limT.Stop()
+	t := &pipeTimers{hb: time.NewTimer(d.untilHeartbeat()), sync: stopped(syncDelay), skip: stopped(skipEvery), lim: stopped(time.Hour)}
+	defer func() {
+		for _, timer := range []*time.Timer{t.hb, t.sync, t.skip, t.lim} {
+			timer.Stop()
+		}
+	}()
 	for {
-		select {
-		case r := <-d.reqs:
-			d.process(r)
-		case drafts := <-d.obsOut:
-			d.appendAll(drafts)
-		case sd := <-d.side:
-			d.appendSide(sd)
-		case r := <-d.readings:
-			d.applySpace(r, 0)
-		case p := <-d.prunes:
-			d.recordPrune(p)
-		case <-d.poke:
-			d.limitsDue = true
-		case <-limT.C:
-			d.limitsDue = true
-		case <-skipT.C:
-			telling = false
-		case <-hb.C:
-			if d.untilHeartbeat() <= 0 {
-				// The attempt counts even when the store refuses it, so a
-				// broken store gets one heartbeat attempt per interval and
-				// the timer never fires in a tight loop.
-				d.lastBeat = time.Now()
-				d.append(store.Draft{Kind: entry.KindHeartbeat})
+		if !d.serveAhead() {
+			served, reason, stop := d.serveRest(ctx, sigs, t, false)
+			if !served && !stop && !d.serveSmall() {
+				_, reason, stop = d.serveRest(ctx, sigs, t, true)
 			}
-		case <-syncT.C:
-			armed = false
-			d.unsynced = false
-			if err := d.st.Sync(); err != nil {
-				if ok, held := d.syncErrs.allow(time.Now()); ok {
-					d.log.Printf("sync log: %v%s", err, heldNote(held))
-				}
+			if stop {
+				return reason
 			}
-			d.storeNotes()
-		case s := <-sigs:
-			if s == syscall.SIGHUP {
-				// The pending key is taken before the reload, so the
-				// config_load entries the reload writes are the first under
-				// the new key: orangebox rekey confirms the handover from
-				// one of them, and a configuration that fails to load cannot
-				// hold up the rekey.
-				d.takePendingKey()
-				d.reload()
-				break
-			}
-			return s.String()
-		case <-ctx.Done():
-			return ctx.Err().Error()
 		}
-		hb.Reset(d.untilHeartbeat())
-		if d.unsynced && !armed {
-			syncT.Reset(syncDelay)
-			armed = true
+		t.hb.Reset(d.untilHeartbeat())
+		if d.unsynced && !t.armed {
+			t.sync.Reset(syncDelay)
+			t.armed = true
 		}
-		if len(d.skips) > 0 && d.tellSkips(time.Now(), false) && !telling {
-			skipT.Reset(skipEvery / 4)
-			telling = true
+		if len(d.skips) > 0 && d.tellSkips(time.Now(), false) && !t.telling {
+			t.skip.Reset(skipEvery / 4)
+			t.telling = true
 		}
 		if d.limitsDue {
 			d.limitsDue = false
 			if next := d.limits(time.Now(), false); !next.IsZero() {
-				limT.Reset(time.Until(next))
+				t.lim.Reset(time.Until(next))
 			}
 		}
+	}
+}
+
+// serveRest serves one of the sources other than the messages, if one is
+// ready, and reports whether it did. With wait set it waits for anything,
+// the messages included. stop says the daemon is to stop, for reason.
+func (d *Daemon) serveRest(ctx context.Context, sigs <-chan os.Signal, t *pipeTimers, wait bool) (served bool, reason string, stop bool) {
+	var (
+		small, large chan *request
+		idle         <-chan struct{}
+	)
+	if wait {
+		small, large = d.reqs, d.reqsLarge
+	} else {
+		// Nothing waits on a closed channel, so the select below returns
+		// at once when no other source is ready. When one is, the select
+		// may still take this case; the source is then served a turn later.
+		idle = neverWaits
+	}
+	select {
+	case <-idle:
+		return false, "", false
+	case r := <-small:
+		d.smallRun++
+		d.process(r)
+	case r := <-large:
+		d.smallRun = 0
+		d.process(r)
+	case drafts := <-d.obsOut:
+		d.appendAll(drafts)
+	case sd := <-d.side:
+		d.appendSide(sd)
+	case r := <-d.readings:
+		d.applySpace(r, 0)
+	case p := <-d.prunes:
+		d.recordPrune(p)
+	case <-d.poke:
+		d.limitsDue = true
+	case <-t.lim.C:
+		d.limitsDue = true
+	case <-t.skip.C:
+		t.telling = false
+	case <-t.hb.C:
+		if d.untilHeartbeat() <= 0 {
+			// The attempt counts even when the store refuses it, so a
+			// broken store gets one heartbeat attempt per interval and
+			// the timer never fires in a tight loop.
+			d.lastBeat = time.Now()
+			d.append(store.Draft{Kind: entry.KindHeartbeat})
+		}
+	case <-t.sync.C:
+		t.armed = false
+		d.unsynced = false
+		if err := d.st.Sync(); err != nil {
+			if ok, held := d.syncErrs.allow(time.Now()); ok {
+				d.log.Printf("sync log: %v%s", err, heldNote(held))
+			}
+		}
+		d.storeNotes()
+	case s := <-sigs:
+		if s != syscall.SIGHUP {
+			return true, s.String(), true
+		}
+		// The pending key is taken before the reload, so the config_load
+		// entries the reload writes are the first under the new key:
+		// orangebox rekey confirms the handover from one of them, and a
+		// configuration that fails to load cannot hold up the rekey.
+		d.takePendingKey()
+		d.reload()
+	case <-ctx.Done():
+		return true, ctx.Err().Error(), true
+	}
+	return true, "", false
+}
+
+// serveAhead serves one waiting message ahead of everything else the
+// pipeline waits on, and reports whether it did.
+//
+// Every other turn it takes a small message if one waits. A hook's event
+// that arrives while a large message is being written is therefore the
+// next message written: it waits behind one large append, not behind a
+// queue of them. Once smallPerLarge small messages have gone by, a large
+// one that waits is taken first, so a steady stream of small messages
+// cannot starve the large ones.
+func (d *Daemon) serveAhead() bool {
+	if d.smallRun >= smallPerLarge {
+		d.smallRun = 0
+		select {
+		case r := <-d.reqsLarge:
+			d.process(r)
+			return true
+		default:
+		}
+	}
+	if d.ahead {
+		d.ahead = false
+		return false
+	}
+	d.ahead = d.serveSmall()
+	return d.ahead
+}
+
+// serveSmall serves a small message if one waits.
+func (d *Daemon) serveSmall() bool {
+	select {
+	case r := <-d.reqs:
+		d.smallRun++
+		d.process(r)
+		return true
+	default:
+		return false
 	}
 }
 
@@ -381,6 +500,8 @@ func (d *Daemon) drain() {
 	for {
 		select {
 		case r := <-d.reqs:
+			d.process(r)
+		case r := <-d.reqsLarge:
 			d.process(r)
 		case drafts := <-d.obsOut:
 			d.appendAll(drafts)
@@ -624,7 +745,7 @@ func (d *Daemon) reloadConfig() {
 	next.StateDir, next.RunDir, next.RulesDir, next.SegmentMaxBytes = d.cfg.StateDir, d.cfg.RunDir, d.cfg.RulesDir, d.cfg.SegmentMaxBytes
 	d.cfg = next
 	d.msgMax.Store(int64(next.MessageMaxBytes))
-	d.maxConns.Store(int64(next.Flood.MaxConnsPerUID))
+	d.setMaxConns(next.Flood.MaxConnsPerUID)
 	if d.retention.Swap(int64(next.RetentionDays)) != int64(next.RetentionDays) {
 		select {
 		case d.pruneNow <- struct{}{}:
@@ -642,6 +763,7 @@ func (d *Daemon) append(dr store.Draft) (entry.Body, bool) {
 	}
 	d.lastAppend = time.Now()
 	d.unsynced = true
+	d.wrote(dr)
 	if dr.Kind == entry.KindFinding {
 		d.alert(b, dr.Data)
 	}

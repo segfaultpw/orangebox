@@ -34,6 +34,9 @@ const (
 	ruleStorageLow       = "storage-low"
 	ruleStorageRecovered = "storage-recovered"
 	ruleIntakeFlood      = "intake-flood"
+	// floodEnded ends the evidence of the intake-flood finding the daemon
+	// writes once a flood is over.
+	floodEnded = " ended"
 )
 
 // check is one line of orangebox status.
@@ -183,16 +186,69 @@ type logScan struct {
 	// entries is how many entries were read. start is the newest
 	// daemon_start among them, storage the newest storage-low or
 	// storage-recovered finding and flood the newest intake-flood finding;
-	// each is nil when there is none.
+	// each is nil when there is none. event is the newest event, and
+	// eventDegraded says it was stored without its raw, as the daemon
+	// stores events below the free-space floor.
 	entries               uint64
 	start, storage, flood *store.Record
+	event                 *store.Record
+	eventDegraded         bool
+}
+
+// degraded reports whether the newest thing the log says about the storage
+// floor is that the daemon is below it: the newest of the last event, which
+// carries the mark itself, the last storage-low or storage-recovered
+// finding, and the last daemon_start, since the daemon reads the free space
+// when it starts and says so again when it is still low.
+func (sc *logScan) degraded() bool {
+	var newest uint64
+	low := false
+	for _, c := range []struct {
+		rec *store.Record
+		low bool
+	}{
+		{sc.start, false},
+		{sc.event, sc.eventDegraded},
+		{sc.storage, sc.storage != nil && findingOf(sc.storage).Rule == ruleStorageLow},
+	} {
+		if c.rec != nil && c.rec.Body.Seq > newest {
+			newest, low = c.rec.Body.Seq, c.low
+		}
+	}
+	return low
+}
+
+// needsCause says the log is degraded and nothing read so far tells since
+// when: neither the finding nor a daemon_start, before which it is not to
+// be looked for.
+func (sc *logScan) needsCause() bool {
+	return sc.degraded() && sc.storage == nil && sc.start == nil
+}
+
+// degradedMark reports whether raw is what the daemon stores in place of an
+// event's raw below the free-space floor.
+func degradedMark(raw json.RawMessage) bool {
+	if len(raw) > 512 {
+		return false
+	}
+	var m struct {
+		Degraded bool   `json:"degraded"`
+		SHA256   string `json:"sha256"`
+	}
+	return json.Unmarshal(raw, &m) == nil && m.Degraded && m.SHA256 != ""
+
 }
 
 // take keeps r when it is newer than what the scan holds of its kind.
-// Segments are read newest first, and each from its start.
-func (sc *logScan) take(r *store.Record) {
+// Segments are read newest first, and each from its start. degraded is
+// degradedMark of its raw, which r no longer holds.
+func (sc *logScan) take(r *store.Record, degraded bool) {
 	newer := func(have *store.Record) bool { return have == nil || r.Body.Seq > have.Body.Seq }
 	switch r.Body.Kind {
+	case entry.KindEvent:
+		if newer(sc.event) {
+			sc.event, sc.eventDegraded = r, degraded
+		}
 	case entry.KindDaemonStart:
 		if newer(sc.start) {
 			sc.start = r
@@ -313,8 +369,9 @@ func (n *notifierScan) merge(sn segmentNotifiers) {
 // checkLog returns the log, notifier, last entry, chain, storage, intake
 // and retention checks. It reads segments newest first and stops once it
 // has the chain window and the newest entry that decides whether a
-// notifier is attached; the storage and intake checks tell of the entries
-// read for that.
+// notifier is attached; the intake check tells of the entries read for
+// that. When the newest event shows the daemon is degraded, it reads on
+// back to the finding that says since when.
 func checkLog(dir string, heartbeat time.Duration, retentionDays int, now time.Time) []check {
 	logCh := check{name: "log"}
 	sc, err := scanLog(dir)
@@ -334,30 +391,37 @@ func checkLog(dir string, heartbeat time.Duration, retentionDays int, now time.T
 }
 
 // storageCheck tells whether the daemon is in degraded mode, in which it
-// stores events without their raw: the newest of its storage-low and
-// storage-recovered findings is a storage-low. One from before the newest
-// daemon_start does not count, because the daemon reads the free space when
-// it starts and says so again when it is still below the floor.
+// stores events without their raw, see logScan.degraded, and since when:
+// the storage-low finding that began it, for which scanLog reads as far
+// back as it takes.
 func storageCheck(sc logScan) check {
 	ch := check{name: "storage", ok: true}
 	rec := sc.storage
-	if rec != nil && sc.start != nil && sc.start.Body.Seq > rec.Body.Seq {
-		ch.text = "raw event bodies are stored; no storage-low since the daemon started at " + at(sc.start)
+	if sc.degraded() {
+		ch.ok = false
+		f := statusFinding{}
+		if rec != nil {
+			f = findingOf(rec)
+		}
+		if f.Rule != ruleStorageLow || (sc.start != nil && sc.start.Body.Seq > rec.Body.Seq) {
+			ch.text = "degraded: the newest event, at " + at(sc.event) + ", is stored without its raw event; the storage-low finding for it is not among the entries of the log"
+			return ch
+		}
+		ch.text = "degraded since " + at(rec) + ": free space is below the floor, so event entries are stored without their raw event"
+		if f.Evidence != "" {
+			ch.text += " (" + clean(f.Evidence) + ")"
+		}
 		return ch
 	}
-	if rec == nil {
+	switch {
+	case rec == nil:
 		ch.text = "raw event bodies are stored; no storage-low among the last " + count(sc.entries, "entry", "entries")
-		return ch
-	}
-	f := findingOf(rec)
-	if f.Rule == ruleStorageRecovered {
+	case sc.start != nil && sc.start.Body.Seq > rec.Body.Seq:
+		ch.text = "raw event bodies are stored; no storage-low since the daemon started at " + at(sc.start)
+	case findingOf(rec).Rule == ruleStorageRecovered:
 		ch.text = "raw event bodies are stored again since " + at(rec) + "; free space was below the floor before"
-		return ch
-	}
-	ch.ok = false
-	ch.text = "degraded since " + at(rec) + ": free space is below the floor, so event entries are stored without their raw event"
-	if f.Evidence != "" {
-		ch.text += " (" + clean(f.Evidence) + ")"
+	default:
+		ch.text = "raw event bodies are stored; the newest event, at " + at(sc.event) + ", has its raw event"
 	}
 	return ch
 }
@@ -369,6 +433,12 @@ func intakeCheck(sc logScan, now time.Time) check {
 	rec := sc.flood
 	if rec == nil {
 		ch.text = "no intake flood among the last " + count(sc.entries, "entry", "entries")
+		return ch
+	}
+	evidence := findingOf(rec).Evidence
+	// The finding the daemon writes when a flood is over says so.
+	if strings.HasSuffix(evidence, floodEnded) {
+		ch.text = "no flood now; the last ended by " + at(rec)
 		return ch
 	}
 	ts, err := time.Parse(time.RFC3339Nano, rec.Body.TS)
@@ -433,11 +503,12 @@ func scanLog(dir string) (logScan, error) {
 			if err == nil {
 				it = chainItem{seq: rec.Body.Seq, hash: rec.Line.Hash, prev: rec.Body.Prev, hashOK: rec.Line.HashOK()}
 				r := rec
+				degraded := rec.Body.Kind == entry.KindEvent && degradedMark(rec.Body.Raw)
 				r.Line.Body, r.Body.Norm, r.Body.Raw = nil, nil, nil
 				last = &r
 				notifiers.add(&r)
 				sc.entries++
-				sc.take(&r)
+				sc.take(&r, degraded)
 			}
 			keep(it)
 			return true
@@ -457,7 +528,7 @@ func scanLog(dir string) (logScan, error) {
 			sc.last = last
 		}
 		sc.notifier.merge(notifiers)
-		if sc.notifier.done && len(sc.window) >= chainWindow {
+		if sc.notifier.done && len(sc.window) >= chainWindow && !sc.needsCause() {
 			break
 		}
 	}

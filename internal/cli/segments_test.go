@@ -159,8 +159,8 @@ func TestFollowerRestartsAShrunkSegment(t *testing.T) {
 		}
 		return n
 	}
-	if n := count(); n != 5 {
-		t.Fatalf("first poll read %d entries", n)
+	if n := count(); n != 6 {
+		t.Fatalf("first poll read %d entries, want the header and the five events", n)
 	}
 	segs, err := store.ListSegments(l.dir)
 	if err != nil {

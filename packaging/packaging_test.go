@@ -190,6 +190,7 @@ func TestUnitsDeclareRequiredSettings(t *testing.T) {
 			"RuntimeDirectory=orangebox",
 			"RuntimeDirectoryPreserve=yes",
 			"UMask=0027",
+			"LimitNOFILE=16384",
 			"ProtectSystem=strict",
 			"ProtectHome=yes",
 			"NoNewPrivileges=yes",

@@ -760,9 +760,11 @@ func TestHubSaysWhatItDropsAtTheStop(t *testing.T) {
 	go h.run()
 	hubEnd, sub := net.Pipe()
 	defer func() { _ = sub.Close() }()
+	// add returns once the hub has taken the subscriber, and the hub then
+	// admits it and tries to hand over its connect entry before it looks at
+	// anything else. So the stop always finds the hub at or before that
+	// handover, with the entry still in its hands.
 	h.add(hubEnd, &entry.Peer{UID: 1000, PID: 7})
-	// The hub is now waiting to hand over the connect entry.
-	time.Sleep(50 * time.Millisecond)
 	h.stop(alertsStopLimit)
 	if !strings.Contains(logs.String(), "the alert stream is stopping: 1 notifier_connect entry was not recorded") {
 		t.Fatalf("log = %q", logs.String())

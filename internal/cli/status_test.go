@@ -288,7 +288,7 @@ func TestStatusLastEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ch := lastEntryCheck(sc.last, time.Minute, logStart.Add(2*time.Minute)); !ch.ok || !strings.HasPrefix(ch.text, "2 minutes ago (seq 1, ") {
+	if ch := lastEntryCheck(sc.last, time.Minute, logStart.Add(2*time.Minute)); !ch.ok || !strings.HasPrefix(ch.text, "2 minutes ago (seq 2, ") {
 		t.Fatalf("recent: %+v", ch)
 	}
 	ch := lastEntryCheck(sc.last, time.Minute, logStart.Add(time.Hour))
@@ -335,9 +335,9 @@ func TestStatusCommand(t *testing.T) {
 		"ok    hooks       " + settings + " runs orangebox on 1 hook event",
 		"ok    notifier    attached since ",
 		"ok    last entry  ",
-		"ok    chain       the last 2 entries link up",
-		"ok    storage     raw event bodies are stored; no storage-low among the last 2 entries",
-		"ok    intake      no intake flood among the last 2 entries",
+		"ok    chain       the last 3 entries link up",
+		"ok    storage     raw event bodies are stored; no storage-low among the last 3 entries",
+		"ok    intake      no intake flood among the last 3 entries",
 		"ok    retention   the log is kept forever; the oldest segment is from 2026-12-19",
 	} {
 		if !strings.HasPrefix(lines[k], prefix) {
@@ -349,43 +349,104 @@ func TestStatusCommand(t *testing.T) {
 	}
 }
 
+// degradedEvent appends an event stored as the daemon stores one below the
+// free-space floor.
+func (l *testLog) degradedEvent() uint64 {
+	l.t.Helper()
+	return l.event(event.Event{Event: event.Stop}, `{"degraded":true,"size":12,"sha256":"`+strings.Repeat("ab", 32)+`"}`)
+}
+
 func TestStatusStorage(t *testing.T) {
 	low := detect.Finding{Rule: "storage-low", Severity: detect.Critical, Message: "free space is low", Evidence: "free=1 floor=2 total=3"}
 	back := detect.Finding{Rule: "storage-recovered", Severity: detect.Info, Message: "free space is back"}
 	other := detect.Finding{Rule: "pipe-to-shell", Severity: detect.High, Message: "m"}
+	whole := func(l *testLog) { l.event(event.Event{Event: event.Stop}, "") }
+	const withoutRaw = "event entries are stored without their raw event (free=1 floor=2 total=3)"
 	for _, tc := range []struct {
 		name  string
 		build func(l *testLog)
 		ok    bool
 		want  string
+		has   string
 	}{
-		{"never low", func(l *testLog) { l.finding(other) }, true, "raw event bodies are stored; no storage-low among the last 3 entries"},
-		{"low", func(l *testLog) { l.finding(low); l.finding(other) }, false, "degraded since 20"},
-		{"recovered", func(l *testLog) { l.finding(low); l.finding(back) }, true, "raw event bodies are stored again since 20"},
-		{"low again", func(l *testLog) { l.finding(low); l.finding(back); l.finding(low) }, false, "degraded since 20"},
+		// The header, the first event, the finding and the last event.
+		{"never low", func(l *testLog) { l.finding(other); whole(l) }, true, "raw event bodies are stored; no storage-low among the last 4 entries", ""},
+		{"low", func(l *testLog) { l.finding(low); l.finding(other); l.degradedEvent() }, false, "degraded since 20", withoutRaw},
+		{"low, no event since", func(l *testLog) { l.finding(low) }, false, "degraded since 20", withoutRaw},
+		{"recovered", func(l *testLog) { l.finding(low); l.degradedEvent(); l.finding(back); whole(l) }, true, "raw event bodies are stored again since 20", ""},
+		{"recovered, no event since", func(l *testLog) { l.finding(low); l.degradedEvent(); l.finding(back) }, true, "raw event bodies are stored again since 20", ""},
+		{"low again", func(l *testLog) { l.finding(low); l.finding(back); l.finding(low); l.degradedEvent() }, false, "degraded since 20", withoutRaw},
 		// The daemon reads the free space when it starts and says so again
 		// when it is still low.
-		{"low before a restart", func(l *testLog) { l.finding(low); l.kind(entry.KindDaemonStart, "") }, true, "raw event bodies are stored; no storage-low since the daemon started"},
-		{"low after a restart", func(l *testLog) { l.kind(entry.KindDaemonStart, ""); l.finding(low) }, false, "degraded since 20"},
+		{"low before a restart", func(l *testLog) { l.finding(low); l.kind(entry.KindDaemonStart, ""); whole(l) }, true, "raw event bodies are stored; no storage-low since the daemon started", ""},
+		{"low before a restart, no event since", func(l *testLog) { l.finding(low); l.kind(entry.KindDaemonStart, "") }, true, "raw event bodies are stored; no storage-low since the daemon started", ""},
+		{"low after a restart", func(l *testLog) { l.kind(entry.KindDaemonStart, ""); l.finding(low); l.degradedEvent() }, false, "degraded since 20", withoutRaw},
+		// The newest event says it outright, whatever else is found.
+		{"an event without its raw and no finding", func(l *testLog) { l.degradedEvent() }, false,
+			"degraded: the newest event, at 20", "is stored without its raw event; the storage-low finding for it is not among the entries of the log"},
+		{"an event without its raw after a recovery", func(l *testLog) { l.finding(low); l.finding(back); l.degradedEvent() }, false,
+			"degraded: the newest event, at 20", "is stored without its raw event"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := newTestLog(t)
-			l.event(event.Event{Event: event.Stop}, "")
+			whole(l)
 			tc.build(l)
-			l.event(event.Event{Event: event.Stop}, "")
 			l.close()
 			sc, err := scanLog(l.dir)
 			if err != nil {
 				t.Fatal(err)
 			}
 			ch := storageCheck(sc)
-			if ch.name != "storage" || ch.ok != tc.ok || !strings.HasPrefix(ch.text, tc.want) {
-				t.Fatalf("%+v, want ok %v and %q", ch, tc.ok, tc.want)
-			}
-			if !tc.ok && !strings.Contains(ch.text, "event entries are stored without their raw event (free=1 floor=2 total=3)") {
-				t.Fatalf("degraded text %q", ch.text)
+			if ch.name != "storage" || ch.ok != tc.ok || !strings.HasPrefix(ch.text, tc.want) || !strings.Contains(ch.text, tc.has) {
+				t.Fatalf("%+v, want ok %v, %q and %q", ch, tc.ok, tc.want, tc.has)
 			}
 		})
+	}
+}
+
+// TestStatusStorageDegradedSinceAnEarlierSegment: the daemon has been below
+// the floor since yesterday, and today's segment alone holds more entries
+// than status reads for its other checks. The newest event says the daemon
+// is degraded, and status reads back to the finding that says since when.
+func TestStatusStorageDegradedSinceAnEarlierSegment(t *testing.T) {
+	low := detect.Finding{Rule: "storage-low", Severity: detect.Critical, Message: "free space is low", Evidence: "free=1 floor=2 total=3"}
+	l := newTestLog(t)
+	l.kind(entry.KindDaemonStart, "")
+	cause := l.finding(low)
+	l.degradedEvent()
+	for d := 1; d <= 3; d++ {
+		l.at(time.Duration(d) * 24 * time.Hour)
+		l.notice(entry.KindNotifierConnect, 1000, 1, 1)
+		for range chainWindow + 100 {
+			l.degradedEvent()
+		}
+	}
+	l.close()
+	sc, err := scanLog(l.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := storageCheck(sc)
+	want := "degraded since " + logStart.Local().Format(time.DateTime) + " (seq " + thousands(cause) + "): free space is below the floor, so event entries are stored without their raw event (free=1 floor=2 total=3)"
+	if ch.ok || ch.text != want {
+		t.Fatalf("storage check: ok %v %q, want %q", ch.ok, ch.text, want)
+	}
+	// A log that is not degraded is not read further back for it.
+	l2 := newTestLog(t)
+	l2.kind(entry.KindDaemonStart, "")
+	for d := 1; d <= 3; d++ {
+		l2.at(time.Duration(d) * 24 * time.Hour)
+		l2.notice(entry.KindNotifierConnect, 1000, 1, 1)
+		for range chainWindow + 100 {
+			l2.event(event.Event{Event: event.Stop}, "")
+		}
+	}
+	l2.close()
+	if sc, err = scanLog(l2.dir); err != nil {
+		t.Fatal(err)
+	}
+	if ch := storageCheck(sc); !ch.ok || sc.entries != chainWindow+102 {
+		t.Fatalf("a healthy log: %+v after %d entries, want only the newest segment read", ch, sc.entries)
 	}
 }
 
@@ -398,7 +459,7 @@ func TestStatusIntake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ch := intakeCheck(sc, logStart); ch.name != "intake" || !ch.ok || ch.text != "no intake flood among the last 1 entry" {
+	if ch := intakeCheck(sc, logStart); ch.name != "intake" || !ch.ok || ch.text != "no intake flood among the last 2 entries" {
 		t.Fatalf("no flood: %+v", ch)
 	}
 
@@ -420,6 +481,23 @@ func TestStatusIntake(t *testing.T) {
 	ch = intakeCheck(sc, logStart.Add(10*time.Minute))
 	if !ch.ok || !strings.HasPrefix(ch.text, "no flood now; the last was reported at ") || !strings.Contains(ch.text, "(seq "+strconv.FormatUint(seq, 10)+")") {
 		t.Fatalf("old flood: %+v", ch)
+	}
+
+	// The daemon's last finding of a flood says that it ended, and that is
+	// not a flood going on, however recent.
+	l = newTestLog(t)
+	l.finding(flood)
+	l.at(70 * time.Second)
+	ended := flood
+	ended.Evidence = "uid=1000 rate=400 threshold=200 seconds=10 ended"
+	seq = l.finding(ended)
+	l.close()
+	if sc, err = scanLog(l.dir); err != nil {
+		t.Fatal(err)
+	}
+	ch = intakeCheck(sc, logStart.Add(75*time.Second))
+	if !ch.ok || !strings.HasPrefix(ch.text, "no flood now; the last ended by ") || !strings.Contains(ch.text, "(seq "+strconv.FormatUint(seq, 10)+")") {
+		t.Fatalf("a flood that ended a moment ago: %+v", ch)
 	}
 }
 

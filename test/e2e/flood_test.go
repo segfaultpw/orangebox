@@ -176,7 +176,8 @@ func TestPruneThenVerify(t *testing.T) {
 		fmt.Sprintf("History:     starts at seq %d (earlier entries were pruned or are missing)\n", first.Body.Seq),
 		"Signatures:  OK (",
 		" using 2 keys from ",
-		"\n             1 key belongs to chains that were pruned\n",
+		"\n             key number 1 is the key of chain 0, which was pruned\n",
+		"\n             the newest prune entry, seq ",
 		"Gaps:        1 clean (stop), 0 unclean\n",
 	} {
 		if !strings.Contains(all.Stdout, want) {
@@ -184,12 +185,27 @@ func TestPruneThenVerify(t *testing.T) {
 		}
 	}
 	left := i.CLI("verify", "--key-file", writeKeyFile(t, second))
-	if left.Code != 0 || strings.Contains(left.Stdout, "pruned\n") || !strings.Contains(left.Stdout, " using key from ") {
+	if left.Code != 0 || strings.Contains(left.Stdout, ", which was pruned") || !strings.Contains(left.Stdout, " using key from ") {
 		t.Fatalf("verify with the key of what is left: exit %d\n%s%s", left.Code, left.Stdout, left.Stderr)
 	}
 	gone := i.CLI("verify", "--key-file", writeKeyFile(t, i.Root))
 	if gone.Code != 1 || !strings.Contains(gone.Stdout, "do not verify with any key given") {
 		t.Fatalf("verify with only the pruned chain's key: exit %d\n%s", gone.Code, gone.Stdout)
+	}
+	// A key of another log is not taken for the pruned chain's.
+	other, err := seal.NewRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign := i.CLI("verify", "--key-file", writeKeyFile(t, other, second))
+	if foreign.Code != 1 || !strings.Contains(foreign.Stdout, "key number 1 matches nothing in this log") || strings.Contains(foreign.Stdout, ", which was pruned") {
+		t.Fatalf("verify with a key of another log in place of the pruned chain's: exit %d\n%s", foreign.Code, foreign.Stdout)
+	}
+	// Without a terminal and without a key the command asks for one of
+	// the two, and checks nothing.
+	bare0 := i.CLI("verify")
+	if bare0.Code != 1 || bare0.Stdout != "" || !strings.Contains(bare0.Stderr, "pass --key-file <path>, or --no-key") {
+		t.Fatalf("verify with neither a key nor --no-key: exit %d %q %q", bare0.Code, bare0.Stdout, bare0.Stderr)
 	}
 	// Without a key the chain still holds from the first entry left.
 	bare := i.CLI("verify", "--no-key")

@@ -138,7 +138,7 @@ func TestHookRecordsEveryFixture(t *testing.T) {
 		}
 	}
 	got := kinds(recs)
-	if !slices.Equal(got[:2], []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad}) || got[len(got)-1] != entry.KindDaemonStop {
+	if !slices.Equal(got[:3], []entry.Kind{entry.KindSegmentHeader, entry.KindDaemonStart, entry.KindConfigLoad}) || got[len(got)-1] != entry.KindDaemonStop {
 		t.Fatalf("kinds = %v", got)
 	}
 	assertSeqsContinuous(t, recs)
@@ -285,6 +285,7 @@ func TestRestartContinuesChain(t *testing.T) {
 	// are those of the three commands, one each; a clean restart has no
 	// recovery finding, which would refer to its daemon_start entry.
 	want := []entry.Kind{
+		entry.KindSegmentHeader,
 		entry.KindDaemonStart, entry.KindConfigLoad, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent, entry.KindEvent, entry.KindDaemonStop,
 		entry.KindDaemonStart, entry.KindConfigLoad, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent, entry.KindEvent, entry.KindDaemonStop,
 	}

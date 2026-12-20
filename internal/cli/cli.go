@@ -26,7 +26,10 @@ commands:
                  progress, not damage, and leaves the status at 0
   verify         check the hash chain, the signatures and the time gaps
                  [--key-file <path> | --no-key] [--max-ratchet <steps>]
-                 exit status 0: passed, 1: failed, 2: passed with unclean gaps
+                 on a terminal it asks for the keys; anywhere else it needs
+                 --key-file, or --no-key to check the hash chain only
+                 exit status 0: passed, 1: failed or used wrongly, 2: passed
+                 with unclean gaps or a rekey that did not take effect
   status         check the daemon, the log, the hooks and the notifier
   init           as root: create the key, print it once, add the sudo user
                  to group orangebox and enable the units

@@ -638,11 +638,12 @@ func TestVerifyExitCodes(t *testing.T) {
 		}
 	}
 
-	for _, args := range [][]string{{"verify", "--no-key"}, {"verify"}} {
-		r := i.CLI(args...)
-		if r.Code != 0 || !strings.Contains(r.Stdout, "Signatures:  not checked (no key supplied)\n") || !strings.Contains(r.Stdout, "Hash chain:  OK") {
-			t.Fatalf("%v: %+v", args, r)
-		}
+	if r := i.CLI("verify", "--no-key"); r.Code != 0 || !strings.Contains(r.Stdout, "Signatures:  not checked (no key supplied)\n") || !strings.Contains(r.Stdout, "Hash chain:  OK") {
+		t.Fatalf("--no-key: %+v", r)
+	}
+	// Without a terminal, checking the chain alone has to be asked for.
+	if r := i.CLI("verify"); r.Code != 1 || r.Stdout != "" || !strings.Contains(r.Stderr, "no key given and no terminal to ask on; pass --key-file <path>, or --no-key") {
+		t.Fatalf("neither a key nor --no-key: %+v", r)
 	}
 
 	wrong, err := seal.NewRoot()
@@ -731,7 +732,7 @@ func TestVerifyGapExitCodes(t *testing.T) {
 	})
 	r := RunCLI(t, nil, "verify", "--dir", dir, "--config", noConfig, "--key-file", writeKeyFile(t, root))
 	if r.Code != 2 || !strings.Contains(r.Stdout, "Gaps:        0 clean, 1 unclean\n") ||
-		!strings.Contains(r.Stdout, "unclean after seq 2: 2026-12-19 ") || !strings.Contains(r.Stdout, "Signatures:  OK (4 entries)") {
+		!strings.Contains(r.Stdout, "unclean after seq 3: 2026-12-19 ") || !strings.Contains(r.Stdout, "Signatures:  OK (5 entries)") {
 		t.Fatalf("unclean gap: %+v", r)
 	}
 
@@ -741,7 +742,7 @@ func TestVerifyGapExitCodes(t *testing.T) {
 	})
 	r = RunCLI(t, nil, "verify", "--dir", dir, "--config", noConfig, "--no-key")
 	if r.Code != 0 || !strings.Contains(r.Stdout, "Gaps:        2 clean (1 suspend, 1 stop), 0 unclean\n") ||
-		!strings.Contains(r.Stdout, "suspend after seq 2: ") || !strings.Contains(r.Stdout, "stop    after seq 4: ") {
+		!strings.Contains(r.Stdout, "suspend after seq 3: ") || !strings.Contains(r.Stdout, "stop    after seq 5: ") {
 		t.Fatalf("clean gaps: %+v", r)
 	}
 
@@ -797,7 +798,7 @@ func TestStatusReportsEachCheck(t *testing.T) {
 		regexp.MustCompile(`^ok    daemon      ` + regexp.QuoteMeta(i.Socket()) + ` accepts events$`),
 		regexp.MustCompile(`^ok    log         ` + regexp.QuoteMeta(i.StateDir) + ` is readable$`),
 		regexp.MustCompile(`^ok    hooks       ` + regexp.QuoteMeta(settings) + ` runs orangebox on 2 hook events$`),
-		regexp.MustCompile(`^FAIL  notifier    no notifier has connected since the daemon started at .* \(seq 1\)$`),
+		regexp.MustCompile(`^FAIL  notifier    no notifier has connected since the daemon started at .* \(seq 2\)$`),
 		regexp.MustCompile(`^ok    last entry  (just now|\d+ seconds? ago) \(seq \d+, .*\)$`),
 		regexp.MustCompile(`^ok    chain       the last \d+ entries link up$`),
 		regexp.MustCompile(`^ok    storage     raw event bodies are stored; no storage-low among the last \d+ entries$`),

@@ -1,9 +1,13 @@
 package daemon
 
 import (
+	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
@@ -153,6 +157,11 @@ func (u *uidRate) tell(now time.Time, ended bool) store.Draft {
 		Rule: ruleIntakeFlood, Severity: detect.Critical, Message: msg,
 		Evidence: "uid=" + who + " rate=" + strconv.Itoa(u.peak) + " threshold=" + strconv.Itoa(u.threshold) + " seconds=" + strconv.Itoa(secs),
 	}
+	if ended {
+		// orangebox status tells a flood that goes on from one that ended
+		// by this word.
+		f.Evidence += " ended"
+	}
 	u.told, u.untold, u.peak = now, 0, 0
 	return findingDraft(f)
 }
@@ -189,104 +198,199 @@ func (m *floodMeter) due(now time.Time, all bool) (out []store.Draft, next time.
 }
 
 // connCap bounds the connections one uid may have open to the ingest
-// socket and counts the ones closed for it. The accept loop takes and
-// refuses, the connection handlers release, and the pipeline asks for the
-// findings, so it locks.
+// socket. The hooks and the agent they watch share a uid, so a cap that
+// turned new connections away would let the agent shut the hooks out by
+// holding the cap of connections open and silent. At the cap the oldest
+// connection that has not yet delivered a whole message is closed to make
+// room instead: the hook, which sends at once, gets in, and the silent
+// connection pays. Only when every connection of the uid has delivered its
+// message and waits for the store is a new one closed unread.
+//
+// The accept loop admits, the connection handlers deliver and release, and
+// the pipeline asks for the findings, so it locks.
 type connCap struct {
 	every time.Duration
 
-	mu       sync.Mutex
-	open     map[uint64]int
-	refusals map[uint64]*connRefusals
+	mu     sync.Mutex
+	conns  map[uint64][]*ingestConn
+	counts map[uint64]*connCounts
 }
 
-type connRefusals struct {
-	// peer is the newest connection refused.
-	peer  *entry.Peer
-	limit int
-	told  time.Time
-	held  int
+// ingestConn is one admitted connection. Its fields belong to connCap.
+type ingestConn struct {
+	c   *net.UnixConn
+	key uint64
+	// delivered says its message was read whole, after which it is not
+	// evicted; evicted says it was closed to make room.
+	delivered, evicted bool
+}
+
+// connCounts counts the connections of one uid closed at its cap since
+// the last finding that told of them.
+type connCounts struct {
+	// peer is the newest connection that met the cap.
+	peer             *entry.Peer
+	limit            int
+	told             time.Time
+	evicted, refused int
 }
 
 func newConnCap(every time.Duration) *connCap {
-	return &connCap{every: every, open: map[uint64]int{}, refusals: map[uint64]*connRefusals{}}
+	return &connCap{every: every, conns: map[uint64][]*ingestConn{}, counts: map[uint64]*connCounts{}}
 }
 
-// acquire takes a slot of the uid key, or reports false when it has limit
-// open.
-func (c *connCap) acquire(key uint64, limit int) bool {
+// admit gives the connection nc of the uid key a slot. With limit open it
+// takes the slot of the oldest connection that has not delivered, which is
+// returned for the caller to close; when there is none, ic is nil and nc
+// has no place.
+func (c *connCap) admit(key uint64, limit int, nc *net.UnixConn) (ic, evict *ingestConn) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.open[key] >= limit {
+	open := c.conns[key]
+	if len(open) >= limit {
+		at := slices.IndexFunc(open, func(o *ingestConn) bool { return !o.delivered })
+		if at < 0 {
+			return nil, nil
+		}
+		evict = open[at]
+		evict.evicted = true
+		open = slices.Delete(open, at, at+1)
+	}
+	ic = &ingestConn{c: nc, key: key}
+	c.conns[key] = append(open, ic)
+	return ic, evict
+}
+
+// deliver marks ic as having sent its whole message. It reports false when
+// ic was evicted meanwhile: what it sent is then not recorded, and its
+// sender, who gets no ack, sends it again.
+func (c *connCap) deliver(ic *ingestConn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ic.evicted {
 		return false
 	}
-	c.open[key]++
+	ic.delivered = true
 	return true
 }
 
-func (c *connCap) release(key uint64) {
+// release gives back the slot of ic, unless an eviction took it already.
+func (c *connCap) release(ic *ingestConn) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.open[key]--; c.open[key] <= 0 {
-		delete(c.open, key)
+	open := c.conns[ic.key]
+	if at := slices.Index(open, ic); at >= 0 {
+		open = slices.Delete(open, at, at+1)
+	}
+	if len(open) == 0 {
+		delete(c.conns, ic.key)
+	} else {
+		c.conns[ic.key] = open
 	}
 }
 
-// refuse counts a connection of peer that was closed because its uid had
-// limit open.
-func (c *connCap) refuse(peer *entry.Peer, limit int) {
+// note counts a connection that was closed because the uid of peer had
+// limit open: an older one that was evicted for peer, or peer's own, which
+// was refused.
+func (c *connCap) note(peer *entry.Peer, limit int, evicted bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := peerKey(peer)
-	r, ok := c.refusals[key]
+	r, ok := c.counts[key]
 	if !ok {
-		r = &connRefusals{}
-		c.refusals[key] = r
+		r = &connCounts{}
+		c.counts[key] = r
 	}
 	r.peer, r.limit = peer, limit
-	r.held++
+	if evicted {
+		r.evicted++
+	} else {
+		r.refused++
+	}
 }
 
-// due returns the findings of the refusals not told yet whose uid's last
-// finding is connsEvery old, or with all set of all of them, and when the
-// next is due.
+// due returns the findings of the closed connections not told yet whose
+// uid's last finding is connsEvery old, or with all set of all of them,
+// and when the next is due.
 func (c *connCap) due(now time.Time, all bool) (out []store.Draft, next time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for key, r := range c.refusals {
+	for key, r := range c.counts {
 		end := r.told.Add(c.every)
 		ended := r.told.IsZero() || !now.Before(end)
+		held := r.evicted+r.refused > 0
 		switch {
-		case r.held > 0 && (all || ended):
+		case held && (all || ended):
 			out = append(out, connsFinding(r, !r.told.IsZero()))
-			r.told, r.held = now, 0
-		case r.held > 0:
+			r.told, r.evicted, r.refused = now, 0, 0
+		case held:
 			if next.IsZero() || end.Before(next) {
 				next = end
 			}
 		case ended:
-			delete(c.refusals, key)
+			delete(c.counts, key)
 		}
 	}
 	return out, next
 }
 
-// connsFinding is the finding of the refusals held of r; again says an
-// earlier one was told.
-func connsFinding(r *connRefusals, again bool) store.Draft {
+// connsFinding is the finding of the connections closed for r; again says
+// an earlier one was told.
+func connsFinding(r *connCounts, again bool) store.Draft {
 	who, pid := "unknown", "unknown"
 	if r.peer != nil {
 		who, pid = strconv.FormatUint(uint64(r.peer.UID), 10), strconv.FormatInt(int64(r.peer.PID), 10)
 	}
-	msg := "a connection to the ingest socket (uid " + who + ", pid " + pid + ") was closed unread: its uid already had the " +
-		strconv.Itoa(r.limit) + " connections open that one uid may have; an event sent on it was not recorded"
-	if again || r.held > 1 {
-		msg += "; " + strconv.Itoa(r.held) + " connections of this uid were refused since the last such finding, this was the newest"
+	msg := "uid " + who + " had the " + strconv.Itoa(r.limit) + " connections open to the ingest socket that one uid may have (the newest came from pid " + pid + "). "
+	if r.evicted > 0 {
+		msg += strconv.Itoa(r.evicted) + " of its oldest connections that had not sent a whole message were closed to let new ones in"
+	}
+	if r.refused > 0 {
+		if r.evicted > 0 {
+			msg += ", and "
+		}
+		msg += strconv.Itoa(r.refused) + " new connections were closed unread, because every open one had sent its message and was waiting for the log"
+	}
+	msg += ". An event on a closed connection is not recorded unless its sender sends it again, as orangebox hook does once"
+	if again {
+		msg += "; the counts are since the last such finding"
 	}
 	return findingDraft(detect.Finding{
 		Rule: ruleConnsFull, Severity: detect.High, Message: msg,
-		Evidence: "uid=" + who + " refused=" + strconv.Itoa(r.held) + " limit=" + strconv.Itoa(r.limit),
+		Evidence: "uid=" + who + " evicted=" + strconv.Itoa(r.evicted) + " refused=" + strconv.Itoa(r.refused) + " limit=" + strconv.Itoa(r.limit),
 	})
+}
+
+// reservedFDs are the descriptors the daemon keeps for everything but
+// ingest connections: its sockets, the log, the alert subscribers, the
+// webhook and the system bus.
+const reservedFDs = 256
+
+// clampConns is the connection cap in force for a configured cap and a
+// limit of nofile open files: no uid may hold more connections than the
+// process can have open at all.
+func clampConns(configured int, nofile uint64) int {
+	if nofile <= reservedFDs {
+		return 1
+	}
+	if room := nofile - reservedFDs; uint64(max(configured, 1)) > room {
+		return int(room) //nolint:gosec // below a descriptor limit
+	}
+	return max(configured, 1)
+}
+
+// setMaxConns puts the configured connection cap in force, lowered to what
+// the process's limit of open files allows, and says so when it is.
+func (d *Daemon) setMaxConns(configured int) {
+	limit := configured
+	var rl unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &rl); err == nil {
+		if limit = clampConns(configured, rl.Cur); limit != configured {
+			d.log.Printf("flood.max_conns_per_uid is %d, more than the %d open files this process may have leave room for; at most %d connections of one uid are held open",
+				configured, rl.Cur, limit)
+		}
+	}
+	d.maxConns.Store(int64(limit))
 }
 
 // limits records the findings of the flood meter and the connection cap

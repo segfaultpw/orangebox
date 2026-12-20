@@ -12,15 +12,18 @@ import (
 	"github.com/segfaultpw/orangebox/internal/store"
 )
 
-// lostRekey appends a rekey entry whose key is then lost: the store goes on
-// with the old chain ratcheted past the entry, as it does when it starts
-// with the rekey entry on record and its key file gone.
+// lostRekey appends a rekey entry whose key is then lost: the key file is
+// put back on the first chain at the rekey entry, as a crash before the
+// switch leaves it, and the temporary key file is not there. The store that
+// starts on this goes on with the old chain ratcheted past the entry, and
+// first writes a segment header, at the seq after the rekey entry, that
+// says so. The log must still be in its first chain.
 func (l *testLog) lostRekey() uint64 {
 	l.t.Helper()
 	l.rekey(testRoot(0xEE))
 	l.close()
 	seq, _, _ := l.s.Last()
-	st := seal.State{Seq: seq + 1, Key: seal.At(l.root, seq+1)}
+	st := seal.State{Seq: seq, Key: seal.At(l.root, seq)}
 	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), st); err != nil {
 		l.t.Fatal(err)
 	}
@@ -48,13 +51,14 @@ func assertChains(t *testing.T, r Report, want ...KeyChain) {
 	}
 }
 
-// lostKeyLog is: two events, a rekey at seq 3 whose key is lost, what
-// noted appends, an event, a rekey at the returned seq to r3, three events.
+// lostKeyLog is: the first header, an event, a rekey at seq 3 whose key is
+// lost, the header the next start writes at seq 4, what noted appends, an
+// event, a rekey at the returned seq to r3, three events.
 func lostKeyLog(t *testing.T, noted func(l *testLog)) (l *testLog, r3 seal.Key, second uint64) {
 	t.Helper()
 	l = newLog(t, 0)
 	r3 = testRoot(0x33)
-	l.events(2)
+	l.events(1)
 	if got := l.lostRekey(); got != 3 {
 		t.Fatalf("lost rekey at seq %d, want 3", got)
 	}
@@ -74,8 +78,8 @@ func lostKeyLog(t *testing.T, noted func(l *testLog)) (l *testLog, r3 seal.Key, 
 // placeholder for the lost one.
 func TestLostRekeyKeyCostsNoOtherChain(t *testing.T) {
 	l, r3, second := lostKeyLog(t, func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 3) })
-	if second != 6 {
-		t.Fatalf("second rekey at seq %d, want 6", second)
+	if second != 7 {
+		t.Fatalf("second rekey at seq %d, want 7", second)
 	}
 	r := l.verify(l.root, r3)
 	if r.BadMACCount != 0 || r.MACUncheckedFrom != 0 || !r.OK() {
@@ -89,8 +93,8 @@ func TestLostRekeyKeyIsReportedAsContinued(t *testing.T) {
 	l, r3, _ := lostKeyLog(t, func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 3) })
 	want := []KeyChain{
 		{Start: 1, End: 3, State: ChainVerified},
-		{Start: 4, End: 6, State: ChainContinued, NotedSeq: 4},
-		{Start: 7, End: 9, State: ChainVerified},
+		{Start: 4, End: 7, State: ChainContinued, NotedSeq: 5},
+		{Start: 8, End: 10, State: ChainVerified},
 	}
 	for name, tc := range map[string]struct {
 		roots  []seal.Key
@@ -115,10 +119,10 @@ func TestLostRekeyKeyIsReportedAsContinued(t *testing.T) {
 
 	t.Run("first key only", func(t *testing.T) {
 		r := l.verify(l.root)
-		if r.OK() || !r.MACOK || r.MACUncheckedFrom != 7 || len(r.UnusedRoots) != 0 {
+		if r.OK() || !r.MACOK || r.MACUncheckedFrom != 8 || len(r.UnusedRoots) != 0 {
 			t.Fatalf("OK %v MACOK %v unchecked from %d unused roots %v, want a failure with only the last chain unchecked", r.OK(), r.MACOK, r.MACUncheckedFrom, r.UnusedRoots)
 		}
-		assertChains(t, r, want[0], want[1], KeyChain{Start: 7, End: 9, State: ChainUnchecked})
+		assertChains(t, r, want[0], want[1], KeyChain{Start: 8, End: 10, State: ChainUnchecked})
 	})
 	t.Run("last key only", func(t *testing.T) {
 		r := l.verify(r3)
@@ -126,7 +130,7 @@ func TestLostRekeyKeyIsReportedAsContinued(t *testing.T) {
 			t.Fatalf("OK %v MACOK %v unchecked from %d, want a failure with the chains before the last unchecked", r.OK(), r.MACOK, r.MACUncheckedFrom)
 		}
 		// Without the first chain's key nothing shows that it continued.
-		assertChains(t, r, KeyChain{Start: 1, End: 3, State: ChainUnchecked}, KeyChain{Start: 4, End: 6, State: ChainUnchecked, NotedSeq: 4}, want[2])
+		assertChains(t, r, KeyChain{Start: 1, End: 3, State: ChainUnchecked}, KeyChain{Start: 4, End: 7, State: ChainUnchecked, NotedSeq: 5}, want[2])
 	})
 }
 
@@ -139,16 +143,17 @@ func TestFindingAboutARekeyThatDidNotTakeEffect(t *testing.T) {
 		noted    func(l *testLog)
 		notedSeq uint64
 	}{
-		"no finding":            {noted: nil},
-		"rekey-incomplete":      {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 3) }, notedSeq: 4},
-		"rekey-rejected":        {noted: func(l *testLog) { l.finding(ruleRekeyRejected, 3) }, notedSeq: 4},
-		"another rule":          {noted: func(l *testLog) { l.finding(store.RuleTornTail, 3) }},
-		"about another entry":   {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 2) }},
-		"last entry in reach":   {noted: func(l *testLog) { l.events(noteWindow - 1); l.finding(store.RuleRekeyIncomplete, 3) }, notedSeq: 3 + noteWindow},
-		"first entry too late":  {noted: func(l *testLog) { l.events(noteWindow); l.finding(store.RuleRekeyIncomplete, 3) }},
+		"no finding":          {noted: nil},
+		"rekey-incomplete":    {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 3) }, notedSeq: 5},
+		"rekey-rejected":      {noted: func(l *testLog) { l.finding(ruleRekeyRejected, 3) }, notedSeq: 5},
+		"another rule":        {noted: func(l *testLog) { l.finding(store.RuleTornTail, 3) }},
+		"about another entry": {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 2) }},
+		// The header the start wrote is the first entry after the rekey.
+		"last entry in reach":   {noted: func(l *testLog) { l.events(noteWindow - 2); l.finding(store.RuleRekeyIncomplete, 3) }, notedSeq: 3 + noteWindow},
+		"first entry too late":  {noted: func(l *testLog) { l.events(noteWindow - 1); l.finding(store.RuleRekeyIncomplete, 3) }},
 		"not a finding's data":  {noted: func(l *testLog) { l.add(entry.KindHeartbeat) }},
-		"two findings, first":   {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 3); l.finding(store.RuleRekeyIncomplete, 3) }, notedSeq: 4},
-		"a later rekey's entry": {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 6) }},
+		"two findings, first":   {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 3); l.finding(store.RuleRekeyIncomplete, 3) }, notedSeq: 5},
+		"a later rekey's entry": {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 7) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l, r3, second := lostKeyLog(t, tc.noted)
@@ -167,7 +172,7 @@ func TestFindingAboutARekeyThatDidNotTakeEffect(t *testing.T) {
 func TestRootsMatchChainsInAnyOrder(t *testing.T) {
 	l := newLog(t, 0)
 	r2, r3 := testRoot(0x22), testRoot(0x33)
-	l.events(2)
+	l.events(1)
 	l.rekey(r2)
 	l.events(2)
 	l.rekey(r3)
@@ -211,7 +216,7 @@ func TestAlteredChainStartIsBadNotUnchecked(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			l := newLog(t, 0)
 			r2 := testRoot(0x22)
-			l.events(2)
+			l.events(1)
 			l.rekey(r2)
 			l.events(4)
 			l.close()
@@ -244,13 +249,18 @@ func TestAlteredChainStartIsBadNotUnchecked(t *testing.T) {
 // continued. It is bad all the same, as it is after a rekey that did.
 func TestReplayedEntryInAContinuedChainIsBad(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(2)
+	l.events(1)
 	l.lostRekey()
 	l.events(2)
 	l.close()
-	path := onlySegment(t, l.dir)
-	lines := readLines(t, path)
-	writeLines(t, path, append(lines, slices.Clone(lines[1])))
+	// The start after the lost rekey began a new segment at seq 4.
+	segs, err := store.ListSegments(l.dir)
+	if err != nil || len(segs) != 2 {
+		t.Fatalf("segments %v %v", segs, err)
+	}
+	replayed := readLines(t, filepath.Join(l.dir, segs[0].Name))[1]
+	path := filepath.Join(l.dir, segs[1].Name)
+	writeLines(t, path, append(readLines(t, path), slices.Clone(replayed)))
 
 	r := l.verify(l.root)
 	if r.OK() || !slices.Equal(r.BadMACs, []uint64{2}) {
@@ -261,7 +271,7 @@ func TestReplayedEntryInAContinuedChainIsBad(t *testing.T) {
 
 func TestRekeyAsLastEntryOpensNoChain(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(2)
+	l.events(1)
 	l.rekey(testRoot(0x22))
 	l.close()
 	r := l.verify(l.root)
@@ -275,10 +285,8 @@ func TestRekeyAsLastEntryOpensNoChain(t *testing.T) {
 // a pruned log is charged to the budget once for each root tried.
 func TestEveryRootTriedPaysForThePrunedStart(t *testing.T) {
 	const first = 50001
-	l := newLogAt(t, 0, first)
-	l.events(3)
-	l.close()
-	roots := []seal.Key{testRoot(0x99), l.root}
+	l := prunedAt(t, testRoot(0x11), first)
+	roots := []seal.Key{testRoot(0x99), testRoot(0x11)}
 	r, err := Run(Options{Dir: l.dir, Roots: roots, MaxRatchet: 2 * (first - 1)})
 	if err != nil {
 		t.Fatal(err)

@@ -44,8 +44,8 @@ type rekeyLog struct {
 func newRekeyLog(t *testing.T) *rekeyLog {
 	t.Helper()
 	l := newTestLog(t)
+	// The first segment's header and one event, so a rekey lands at seq 3.
 	l.event(bash("ls", "s"), "")
-	l.event(bash("pwd", "s"), "")
 	holdLock(t, l.dir)
 	return &rekeyLog{testLog: l, pending: filepath.Join(l.dir, daemon.RekeyPendingName)}
 }
@@ -191,7 +191,8 @@ func TestRekeyThroughSystemd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Two events, then the rekey at 3; the new chain starts at 4.
+	// The header and an event, then the rekey at 3; the new chain starts
+	// at 4.
 	if out != wantRekeyBlock(next, 4) {
 		t.Fatalf("stdout:\n%s\nwant:\n%s", out, wantRekeyBlock(next, 4))
 	}

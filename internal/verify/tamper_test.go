@@ -207,7 +207,7 @@ func TestReplaceMAC(t *testing.T) {
 
 func TestRewriteEarlierEntryWithLaterKey(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(20)
+	l.events(19)
 	l.close()
 	path := onlySegment(t, l.dir)
 	lines := readLines(t, path)
@@ -246,7 +246,7 @@ func TestCutTailThenAppendWithCurrentKey(t *testing.T) {
 	cut := func(t *testing.T) (*testLog, seal.State) {
 		t.Helper()
 		l := newLog(t, 0)
-		l.events(20)
+		l.events(19)
 		l.close()
 		st, err := seal.LoadState(filepath.Join(l.dir, store.KeyFileName))
 		if err != nil || st.Seq != 21 {
@@ -306,17 +306,18 @@ func TestCutTailOnlyShowsOldLastEntry(t *testing.T) {
 	if !r.OK() {
 		t.Fatalf("a cut tail with nothing appended must verify: %+v", r)
 	}
-	if r.Entries != 10 || r.LastSeq != 10 || !r.LastTS.Equal(ts(t, bodies[9])) {
-		t.Fatalf("entries %d last seq %d at %v, want 10 entries ending at seq 10 %s", r.Entries, r.LastSeq, r.LastTS, bodies[9].TS)
+	// The first of the ten is the segment's header.
+	if r.Entries != 10 || r.LastSeq != 10 || !r.LastTS.Equal(ts(t, bodies[8])) {
+		t.Fatalf("entries %d last seq %d at %v, want 10 entries ending at seq 10 %s", r.Entries, r.LastSeq, r.LastTS, bodies[8].TS)
 	}
-	if want := l.clk.Now().Sub(ts(t, bodies[9])); r.LastAge != want {
+	if want := l.clk.Now().Sub(ts(t, bodies[8])); r.LastAge != want {
 		t.Fatalf("LastAge = %v, want %v", r.LastAge, want)
 	}
 }
 
 func TestForgedEntriesAfterKeyBehindRecoveryFailMAC(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(5)
+	l.events(4)
 	l.close()
 	path := onlySegment(t, l.dir)
 	lines := readLines(t, path)
@@ -363,7 +364,7 @@ func TestHugeSeqJumpDoesNotStallOrBlindLaterChecks(t *testing.T) {
 
 func TestReportListsEveryProblemUpToALimit(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(3)
+	l.events(2)
 	l.close()
 	path := onlySegment(t, l.dir)
 	lines := readLines(t, path)
@@ -469,7 +470,7 @@ func assertBudgetExhausted(t *testing.T, r Report, at uint64) {
 
 func TestAddedSegmentWithHugeSeqDoesNotHang(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(3)
+	l.events(2)
 	l.close()
 	const huge = math.MaxUint64 / 2
 	writeLines(t, filepath.Join(l.dir, "20261219-000000000000.jsonl"), [][]byte{forgedLine(t, huge, entry.KindHeartbeat, "")})

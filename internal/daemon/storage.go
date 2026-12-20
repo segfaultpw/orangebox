@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -27,16 +26,13 @@ const (
 	// spaceEvery is how often the free space is read.
 	spaceEvery = 10 * time.Second
 	// largeAppend is the size of an event above which the free space is
-	// read again before it is written.
+	// read again before it is written, whatever the estimate says.
 	largeAppend = 64 << 10
 	// spaceWait is how long a large event waits for that reading, and
 	// spaceStartWait how long the start waits for the first one. The read
 	// is a statfs, which answers at once unless the filesystem hangs.
 	spaceWait      = 25 * time.Millisecond
 	spaceStartWait = 2 * time.Second
-	// pruneEvery is how often segments past the retention are looked for,
-	// after the look at start.
-	pruneEvery = 6 * time.Hour
 )
 
 // spaceFunc reads the free and the total bytes of the filesystem that
@@ -86,6 +82,12 @@ type upkeep struct {
 	// degraded says free space is below the floor: event entries are
 	// stored without their raw, see degradedRaw.
 	degraded bool
+	// spaceKnown says a reading was taken; lastFree and lastTotal are its,
+	// and written counts the bytes appended to the log since. The free
+	// space is taken to be lastFree less written until the next reading.
+	spaceKnown          bool
+	lastFree, lastTotal uint64
+	written             uint64
 	// stalled says a reading that was asked for did not come in time, so
 	// the next large event does not wait for one again.
 	stalled   bool
@@ -97,15 +99,12 @@ type upkeep struct {
 	tellingLost bool
 
 	// retention is retention_days, for the goroutine that prunes; prunes
-	// carries its plans to the pipeline and pruneNow wakes it.
-	retention atomic.Int64
-	prunes    chan pruneReq
-	pruneNow  chan struct{}
-}
-
-type pruneReq struct {
-	plan store.PrunePlan
-	done chan error
+	// carries its plans to the pipeline and pruneNow wakes it. stalledTold
+	// is when that goroutine last raised retention-stalled.
+	retention   atomic.Int64
+	prunes      chan pruneReq
+	pruneNow    chan struct{}
+	stalledTold time.Time
 }
 
 // degradedRaw is the raw of an event entry written while free space is
@@ -264,6 +263,7 @@ func (d *Daemon) applySpace(r spaceReading, need uint64) {
 		}
 		return
 	}
+	d.spaceKnown, d.lastFree, d.lastTotal, d.written = true, r.free, r.total, 0
 	floor := spaceFloor(d.cfg.Storage, r.total)
 	evidence := "free=" + strconv.FormatUint(r.free, 10) + " floor=" + strconv.FormatUint(floor, 10) + " total=" + strconv.FormatUint(r.total, 10)
 	switch {
@@ -287,39 +287,100 @@ func (d *Daemon) applySpace(r spaceReading, need uint64) {
 	}
 }
 
-// checkSpaceFor reads the free space before an entry of size bytes is
-// written, waiting at most spaceWait for the answer: the hook is waiting
-// for its ack. When none comes, later entries do not wait again until a
-// reading arrives.
+// entryOverhead is what an entry takes in the log besides its norm, raw
+// and data: the hash, the MAC, the seq, the time and the link.
+const entryOverhead = 400
+
+// wrote counts an entry of the given draft as written, for the estimate
+// of the free space.
+func (d *Daemon) wrote(dr store.Draft) {
+	d.written += uint64(len(dr.Norm)+len(dr.Raw)+len(dr.Data)) + entryOverhead //nolint:gosec // lengths are not negative
+}
+
+// estimatedFree is the last reading of the free space less what the daemon
+// wrote since.
+func (d *Daemon) estimatedFree() uint64 {
+	if d.written >= d.lastFree {
+		return 0
+	}
+	return d.lastFree - d.written
+}
+
+// checkSpaceFor makes sure of the free space before an event of size bytes
+// is written. Most events cost nothing here: the space was read at most ten
+// seconds ago, and the daemon knows what it wrote since. The space is read
+// again when that estimate says the event no longer fits above the floor,
+// which bounds what the daemon itself writes below the floor to about one
+// event, and before any event of more than largeAppend bytes.
+//
+// The reading is waited for at most spaceWait: the hook is waiting for its
+// ack. When none comes, later events do not wait again until one arrives,
+// and an event the estimate has no room for puts the daemon into degraded
+// mode on the estimate alone.
 func (d *Daemon) checkSpaceFor(size int) {
-	if d.degraded || d.stalled {
+	if d.degraded {
+		return
+	}
+	need := uint64(size) //nolint:gosec // a length is not negative
+	crossing := func() bool {
+		if !d.spaceKnown {
+			return false
+		}
+		floor, free := spaceFloor(d.cfg.Storage, d.lastTotal), d.estimatedFree()
+		return free < floor || free-floor < need
+	}
+	if size <= largeAppend && !crossing() {
 		return
 	}
 	// A reading that is waiting is older than the one asked for next, but
 	// it may be the one that says the space is gone.
 	select {
 	case r := <-d.readings:
-		if d.applySpace(r, 0); d.degraded {
+		d.applySpace(r, 0)
+		if d.degraded || (size <= largeAppend && !crossing()) {
 			return
 		}
 	default:
 	}
-	select {
-	case d.askSpace <- struct{}{}:
-	default:
-	}
-	limit := orDefault(d.spaceWait, spaceWait)
-	t := time.NewTimer(limit)
-	defer t.Stop()
-	select {
-	case r := <-d.readings:
-		d.applySpace(r, uint64(size)) //nolint:gosec // a length is not negative
-	case <-t.C:
-		d.stalled = true
-		if ok, held := d.spaceErrs.allow(time.Now()); ok {
-			d.log.Printf("free space of %s could not be read within %v; the storage floor is not checked until it can%s", d.cfg.StateDir, limit, heldNote(held))
+	if !d.stalled {
+		select {
+		case d.askSpace <- struct{}{}:
+		default:
+		}
+		limit := orDefault(d.spaceWait, spaceWait)
+		t := time.NewTimer(limit)
+		defer t.Stop()
+		select {
+		case r := <-d.readings:
+			d.applySpace(r, need)
+			return
+		case <-t.C:
+			d.stalled = true
+			if ok, held := d.spaceErrs.allow(time.Now()); ok {
+				d.log.Printf("free space of %s could not be read within %v; the storage floor is kept on an estimate until it can%s", d.cfg.StateDir, limit, heldNote(held))
+			}
 		}
 	}
+	if crossing() {
+		d.degradeOnEstimate(need)
+	}
+}
+
+// degradeOnEstimate enters degraded mode because the estimate of the free
+// space has no room above the floor for an entry of need bytes, and the
+// filesystem does not say otherwise.
+func (d *Daemon) degradeOnEstimate(need uint64) {
+	floor, free := spaceFloor(d.cfg.Storage, d.lastTotal), d.estimatedFree()
+	msg := "free space on the filesystem of " + d.cfg.StateDir + " is estimated at " + sizeText(free) + ": the last reading, " + sizeText(d.lastFree) +
+		", less the " + sizeText(d.written) + " the daemon wrote since. That leaves no room above the floor of " + sizeText(floor) +
+		" for an entry of " + sizeText(need) + ", and the filesystem did not answer when asked. Until a reading says the space is back above the floor, " +
+		"event entries keep their normalized fields and store only the size and the SHA-256 of the raw event"
+	d.log.Printf("storage low: %s", msg)
+	d.degraded = true
+	d.append(findingDraft(detect.Finding{
+		Rule: ruleStorageLow, Severity: detect.Critical, Message: msg,
+		Evidence: "free=" + strconv.FormatUint(free, 10) + " floor=" + strconv.FormatUint(floor, 10) + " total=" + strconv.FormatUint(d.lastTotal, 10) + " estimated",
+	}))
 }
 
 // sizeText is n bytes in the largest binary unit that leaves it at least 1.
@@ -334,81 +395,4 @@ func sizeText(n uint64) string {
 		i++
 	}
 	return strconv.FormatFloat(v, 'f', 1, 64) + " " + units[i]
-}
-
-// retain prunes the segments older than retention_days: once at start,
-// then every pruneEvery and when a reload changes the setting.
-//
-// Finding what to prune reads every segment that goes, and removing them
-// can take as long, so both happen here; only the prune entry, which must
-// be in the log and on disk before a file is removed, is written by the
-// pipeline goroutine, which owns the store.
-func (d *Daemon) retain(ctx context.Context, dir string) {
-	t := time.NewTimer(0)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		case <-d.pruneNow:
-		}
-		d.prune(ctx, dir)
-		t.Reset(pruneEvery)
-	}
-}
-
-func (d *Daemon) prune(ctx context.Context, dir string) {
-	days := d.retention.Load()
-	if days <= 0 {
-		return
-	}
-	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
-	plan, err := store.PlanPrune(ctx, dir, cutoff)
-	if ctx.Err() != nil {
-		return
-	}
-	if err != nil {
-		d.log.Printf("prune: %v", err)
-	}
-	if len(plan.Segments) == 0 {
-		return
-	}
-	req := pruneReq{plan: plan, done: make(chan error, 1)}
-	select {
-	case d.prunes <- req:
-	case <-ctx.Done():
-		return
-	}
-	// The pipeline answers every request it took.
-	if err := <-req.done; err != nil {
-		d.log.Printf("prune: nothing was removed: %v", err)
-		return
-	}
-	removed, err := store.RemovePruned(dir, plan)
-	if err != nil {
-		d.log.Printf("prune: %d of %d segments removed, the rest at the next prune: %v", len(removed), len(plan.Segments), err)
-		return
-	}
-	d.log.Printf("pruned %s older than %s, entries %d to %d", segmentsText(len(removed)), cutoff.UTC().Format(time.RFC3339),
-		plan.Segments[0].FirstSeq, plan.Segments[len(plan.Segments)-1].LastSeq)
-}
-
-func segmentsText(n int) string {
-	if n == 1 {
-		return "1 segment"
-	}
-	return fmt.Sprintf("%d segments", n)
-}
-
-// recordPrune writes the prune entry of a plan the retention goroutine
-// made and tells it the outcome.
-func (d *Daemon) recordPrune(p pruneReq) {
-	err := d.st.RecordPrune(p.plan)
-	if err == nil {
-		d.lastAppend = time.Now()
-		d.storeNotes()
-		d.tellLost()
-	}
-	p.done <- err
 }
