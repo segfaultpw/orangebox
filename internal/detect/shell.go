@@ -49,18 +49,42 @@ type Script struct {
 	// What is set there is afterwards either there or not, see
 	// catState.endTail.
 	tails []bool
-	// feeds gives, for such a scope, the command of the stage before it,
-	// whose output is what a read in the scope is given.
+	// feeds gives, for a scope among those owners that is a stage of a
+	// pipeline or stands in the words of one, the command of the stage
+	// before it, whose output is what a read in the scope is given.
 	feeds map[int]Cmd
-	// clears are the points where a while or until loop ends whose
-	// condition has a read, in order: the read that ended the loop left its
-	// variables empty.
+	// clears are the points where a loop ends that a read which found no
+	// more input ended, in order: that read left its variables empty.
 	clears []loopEnd
+	// docs gives, for the scope of a compound command whose standard input
+	// is a here-string or a here-document written out with no expansion in
+	// it, that text: what a read in the scope is given.
+	docs map[int]hereDoc
+	// funcs are the function definitions that stand in no other, in order,
+	// those with no command in them left out.
+	funcs []funcSpan
 }
 
-// loopEnd says that from pipeline at on, the variables names, which a read
-// in the condition of a loop set, have no value; scope is the list the
-// loop stands in.
+// hereDoc is the standard input a compound command is given by its own
+// redirections: text when seen says it is written out, and otherwise a
+// file or something else that is not read.
+type hereDoc struct {
+	text string
+	seen bool
+}
+
+// funcSpan is a function definition: its name, the pipelines from to to,
+// to left out, that its body holds, and the scope of the body. What the
+// body sets is set where the function is called, not where it is defined.
+type funcSpan struct {
+	name     string
+	from, to int
+	scope    int
+}
+
+// loopEnd says that from pipeline at on, the variables names, which the
+// read in the condition of a loop set, have no value; scope is the list
+// the loop stands in.
 type loopEnd struct {
 	at, scope int
 	names     []string
@@ -221,12 +245,16 @@ func parseTree(src string, r *run) (Script, bool) {
 	if err != nil {
 		return Script{}, false
 	}
-	b := &builder{src: src, r: r, vars: map[string]wordInfo{}, parents: []int{-1}, seeds: [][]int{nil}, owners: []int{0}, ends: []int{0}, tails: []bool{false}}
+	b := &builder{
+		src: src, r: r, vars: map[string]wordInfo{}, parents: []int{-1}, seeds: [][]int{nil}, owners: []int{0}, ends: []int{0},
+		tails: []bool{false}, brokenTo: noBreak,
+	}
 	b.stmts(f.Stmts)
 	b.ends[0] = b.scopes
 	return Script{
 		Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta, parents: b.parents, seeds: b.seeds, joins: b.joins,
-		owners: b.owners, ends: b.ends, tails: b.tails, feeds: b.feeds, clears: b.clears,
+		owners: b.owners, ends: b.ends, tails: b.tails, feeds: b.feeds, clears: b.clears, docs: b.docs,
+		funcs: b.funcs,
 	}, true
 }
 
@@ -251,9 +279,17 @@ type builder struct {
 	tails   []bool
 	feeds   map[int]Cmd
 	clears  []loopEnd
+	docs    map[int]hereDoc
 	// feed, when set, is the stage before the one being read, for the
 	// scope that stage opens if it is a compound command.
-	feed *Cmd
+	feed  *Cmd
+	funcs []funcSpan
+	// inFunc says the body of a function is being read.
+	inFunc bool
+	// depth counts the loops around what is being read, and brokenTo is the
+	// outermost of them, counted from 1, that a break read so far inside the
+	// innermost leaves; noBreak when there is none.
+	depth, brokenTo int
 	// scope is the list being read, scopes the number handed out so far;
 	// orRight, sub and async describe the pipeline being read, see
 	// pipeMeta.
@@ -303,7 +339,7 @@ func (b *builder) enter(kind scopeKind, f func()) {
 	b.owners = append(b.owners, owner)
 	b.ends = append(b.ends, n)
 	b.tails = append(b.tails, kind == scopeTail)
-	if kind == scopeTail && b.feed != nil {
+	if kind != scopeList && b.feed != nil {
 		if b.feeds == nil {
 			b.feeds = map[int]Cmd{}
 		}
@@ -417,7 +453,7 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped, last bool) []Cmd {
 			p = b.stage(c.X, p, true, false)
 			markSub(p[min(n, len(p)):])
 			n = len(p)
-			if last && n > 0 {
+			if n > 0 {
 				before := p[n-1]
 				b.feed = &before
 			}
@@ -470,14 +506,52 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped, last bool) []Cmd {
 		}
 		p = b.opaque(s, p, piped)
 	default:
+		doc, hasDoc := hereText(s.Redirs)
+		span := funcSpan{from: len(b.out)}
+		if fd, ok := c.(*syntax.FuncDecl); ok && fd.Name != nil && !b.inFunc {
+			span.name, b.inFunc = fd.Name.Value, true
+		}
+		w, _ := c.(*syntax.WhileClause)
+		f, _ := c.(*syntax.ForClause)
+		loop := w != nil || f != nil
+		outer := b.brokenTo
+		if loop {
+			b.depth++
+			b.brokenTo = noBreak
+		}
 		b.enter(stageKind(piped, last), func() {
-			if f, ok := c.(*syntax.ForClause); ok {
+			span.scope = b.scope
+			if hasDoc {
+				if b.docs == nil {
+					b.docs = map[int]hereDoc{}
+				}
+				b.docs[b.scope] = doc
+			}
+			if f != nil {
 				b.loop(f)
 			}
 			b.nested(c)
 		})
-		if w, ok := c.(*syntax.WhileClause); ok {
-			if names := readNames(w.Cond); len(names) > 0 {
+		if span.name != "" {
+			b.inFunc = false
+			if span.to = len(b.out); span.to > span.from {
+				b.funcs = append(b.funcs, span)
+			}
+		}
+		broken := false
+		if loop {
+			broken = b.brokenTo <= b.depth
+			b.depth--
+			// A break that leaves this loop may leave those around it too.
+			if b.brokenTo > b.depth {
+				b.brokenTo = noBreak
+			}
+			b.brokenTo = min(b.brokenTo, outer)
+		}
+		// A stage other than the last is a subshell in every shell: what its
+		// read did to a variable is gone with it.
+		if w != nil && !broken && (!piped || last) {
+			if names := endOfInput(w); len(names) > 0 {
 				b.clears = append(b.clears, loopEnd{at: len(b.out), scope: b.scope, names: names, tail: piped && last})
 			}
 		}
@@ -486,36 +560,203 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped, last bool) []Cmd {
 	return p
 }
 
-// maxReadNames bounds the variables of the reads of one loop condition
-// that are noted.
+// noBreak is builder.brokenTo when no break has been read.
+const noBreak = int(^uint(0) >> 1)
+
+// breaks notes a break with the arguments args, which leaves that many of
+// the loops around it, one when it gives no number. A number that is not
+// written out may be any.
+func (b *builder) breaks(args []string) {
+	n := 1
+	if len(args) > 0 {
+		n = b.depth
+		if v, ok := smallNumber(args[0]); ok {
+			n = v
+		}
+	}
+	b.brokenTo = min(b.brokenTo, max(b.depth-n+1, 1))
+}
+
+// smallNumber reads a decimal number of a few digits, the count of a
+// break.
+func smallNumber(s string) (int, bool) {
+	if s == "" || len(s) > 6 {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n, true
+}
+
+// maxReadNames bounds the variables of the read of one loop condition that
+// are noted.
 const maxReadNames = 16
 
-// readNames is the variables that the read commands of the statements ss,
-// the condition of a loop, read into.
-func readNames(ss []*syntax.Stmt) []string {
-	var names []string
-	for _, s := range ss {
-		syntax.Walk(s, func(n syntax.Node) bool {
-			call, ok := n.(*syntax.CallExpr)
-			if !ok {
-				return true
-			}
-			ws := make([]word, 0, len(call.Args))
-			for i, a := range call.Args {
-				ws = append(ws, word{val: a.Lit(), pos: i})
-			}
-			if len(ws) < 2 || ws[0].val != "read" {
-				return true
-			}
-			for _, o := range operands(ws[1:], "adinNptu") {
-				if len(names) < maxReadNames && isAssignment(o.val+"=") {
-					names = append(names, o.val)
-				}
-			}
-			return true
-		})
+// endOfInput is the variables that the read in the condition of the loop w
+// reads into, when the loop goes on for as long as that read finds input:
+// while read, or until ! read, alone or on the left of && with no read on
+// the right. Such a loop ends, unless a break leaves it, with the read that
+// found nothing, which empties its variables. A loop of the other sense,
+// until read or while ! read, ends with a read that found something, and
+// in any other condition what ended the loop is not known: nil for both.
+func endOfInput(w *syntax.WhileClause) []string {
+	if len(w.Cond) == 0 {
+		return nil
 	}
-	return names
+	s := w.Cond[len(w.Cond)-1]
+	for {
+		and, ok := s.Cmd.(*syntax.BinaryCmd)
+		if !ok {
+			break
+		}
+		if and.Op != syntax.AndStmt || s.Negated || s.Background || s.Coprocess || hasRead(and.Y) {
+			return nil
+		}
+		s = and.X
+	}
+	call, ok := s.Cmd.(*syntax.CallExpr)
+	if !ok || s.Negated != w.Until || s.Background || s.Coprocess || len(call.Args) < 2 || call.Args[0].Lit() != "read" {
+		return nil
+	}
+	ws := make([]word, 0, len(call.Args)-1)
+	for i, a := range call.Args[1:] {
+		ws = append(ws, word{val: a.Lit(), pos: i})
+	}
+	names, _ := readVars(ws)
+	return names[:min(len(names), maxReadNames)]
+}
+
+// maxCondNodes bounds the nodes of the right of an && in a loop condition
+// that hasRead looks at: conditions nest, and looking through each in full
+// would cost the square of the depth.
+const maxCondNodes = 64
+
+// hasRead reports a read command anywhere in n, or more of n than is
+// looked at.
+func hasRead(n syntax.Node) bool {
+	found, seen := false, 0
+	syntax.Walk(n, func(x syntax.Node) bool {
+		if seen++; seen > maxCondNodes {
+			found = true
+		}
+		if call, ok := x.(*syntax.CallExpr); ok && len(call.Args) > 0 && call.Args[0].Lit() == "read" {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// readVars is the variables a read with the arguments args reads into: its
+// operands, or the array that -a names, for which array is true. The
+// options are bash's; a cluster ends at the letter that takes a value, the
+// rest of the word or the next word.
+func readVars(args []word) (names []string, array bool) {
+	add := func(v string) {
+		if isAssignment(v + "=") {
+			names = append(names, v)
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		v := args[i].val
+		if v == "--" {
+			for _, a := range args[i+1:] {
+				add(a.val)
+			}
+			break
+		}
+		if len(v) < 2 || v[0] != '-' {
+			add(v)
+			continue
+		}
+		for j := 1; j < len(v); j++ {
+			if strings.IndexByte("adinNptu", v[j]) < 0 {
+				continue
+			}
+			val := v[j+1:]
+			if val == "" && i+1 < len(args) {
+				i++
+				val = args[i].val
+			}
+			if v[j] == 'a' {
+				add(val)
+				array = true
+			}
+			break
+		}
+	}
+	return names, array
+}
+
+// hereText is what the redirections rs of a compound command make its
+// standard input, ok when one of them sets it: the last that does. A
+// here-string or a here-document with no expansion in it and of at most
+// maxFedText bytes is text that is seen.
+func hereText(rs []*syntax.Redirect) (doc hereDoc, ok bool) {
+	for _, r := range rs {
+		if r.N != nil && r.N.Value != "0" {
+			continue
+		}
+		switch {
+		case r.Op == syntax.WordHdoc:
+			doc.text, doc.seen = literalWord(r.Word, quoteNone)
+			ok = true
+		case r.Hdoc != nil:
+			q := quoteHeredoc
+			if r.Word != nil && quotedDelimiter(r.Word) {
+				q = quoteSingle
+			}
+			if doc.text, doc.seen = literalWord(r.Hdoc, q); doc.seen && r.Op == syntax.DashHdoc {
+				doc.text = stripTabs(doc.text)
+			}
+			ok = true
+		case r.Op == syntax.RdrIn || r.Op == syntax.RdrInOut || r.Op == syntax.DplIn:
+			doc, ok = hereDoc{}, true
+		}
+	}
+	if len(doc.text) > maxFedText {
+		doc = hereDoc{}
+	}
+	return doc, ok
+}
+
+// literalWord is the text of a word with no expansion in it, after quote
+// removal.
+func literalWord(w *syntax.Word, q quoting) (string, bool) {
+	if w == nil {
+		return "", false
+	}
+	var sb strings.Builder
+	var lits func(ps []syntax.WordPart, q quoting) bool
+	lits = func(ps []syntax.WordPart, q quoting) bool {
+		for _, p := range ps {
+			switch x := p.(type) {
+			case *syntax.Lit:
+				sb.WriteString(unquoteLit(x.Value, q))
+			case *syntax.SglQuoted:
+				if x.Dollar {
+					return false
+				}
+				sb.WriteString(x.Value)
+			case *syntax.DblQuoted:
+				if x.Dollar || !lits(x.Parts, quoteDouble) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if !lits(w.Parts, q) {
+		return "", false
+	}
+	return sb.String(), true
 }
 
 // caseClause reads a case statement. Each item is a list of its own, and
@@ -669,11 +910,15 @@ func (b *builder) call(c *syntax.CallExpr, redirs []*syntax.Redirect) Cmd {
 		if start+1 < len(infos) {
 			cmd.args = infos[start+1:]
 		}
+		if cmd.Name == "break" {
+			b.breaks(cmd.Args)
+		}
 	}
 	b.redirects(&cmd, redirs)
 	if baseName(cmd.Name) == "read" && (cmd.doc.decoded || cmd.doc.fetched) {
-		for _, o := range operands(argWords(&cmd), "adinNptu") {
-			b.vars[o.val] = wordInfo{decoded: cmd.doc.decoded, fetched: cmd.doc.fetched}
+		names, _ := readVars(argWords(&cmd))
+		for _, name := range names {
+			b.vars[name] = wordInfo{decoded: cmd.doc.decoded, fetched: cmd.doc.fetched}
 		}
 	}
 	return cmd

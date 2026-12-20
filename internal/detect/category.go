@@ -190,7 +190,7 @@ func categoryInto(rs *rules, l Layer, s Script, ind *indicators, fail failFunc, 
 
 // read gives cs the pipelines of s in order, each placed in its scope.
 func (cs *catState) read(s Script) {
-	loops, joins, clears := s.loops, s.joins, s.clears
+	loops, joins, clears, funcs := s.loops, s.joins, s.clears, s.funcs
 	placed := len(s.meta) == len(s.Pipelines)
 	for i, p := range s.Pipelines {
 		what := cutCategory
@@ -204,14 +204,26 @@ func (cs *catState) read(s Script) {
 			cs.join(joins[0])
 			joins = joins[1:]
 		}
+		// A loop has ended in the shell it stands in, before whatever the
+		// pipeline stands in begins: the subshells inside the loop are over.
+		for len(clears) > 0 && clears[0].at <= i {
+			if placed {
+				cs.enter(clears[0].scope)
+			}
+			cs.endLoop(clears[0])
+			clears = clears[1:]
+		}
 		var m pipeMeta
 		if placed {
 			m = s.meta[i]
+			if cs.fn != nil && cs.fn.to <= i {
+				cs.endFn()
+			}
+			if cs.fn == nil && len(funcs) > 0 && funcs[0].from <= i {
+				cs.startFn(&funcs[0])
+				funcs = funcs[1:]
+			}
 			cs.enter(m.scope)
-		}
-		for len(clears) > 0 && clears[0].at <= i {
-			cs.endLoop(clears[0])
-			clears = clears[1:]
 		}
 		for len(loops) > 0 && loops[0].at <= i {
 			cs.loop(loops[0])

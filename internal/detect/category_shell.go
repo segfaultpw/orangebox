@@ -26,10 +26,18 @@ type catState struct {
 	// see readings.
 	bash      map[string]altValue
 	bashLoops map[string]loopAlt
-	// feeds is the Script's, and fedLines counts the lines read took from
-	// each.
+	// feeds and docs are the Script's, and fedLines counts the lines read
+	// took from each, by scope.
 	feeds    map[int]Cmd
+	docs     map[int]hereDoc
 	fedLines map[int]int
+	// fn is the function definition being read, with what the dot-name
+	// option was in each shell when it began, and fnDots holds, for the
+	// functions read so far, what their bodies leave the option as in zsh
+	// and in bash, see startFn.
+	fn     *funcSpan
+	fnWas  [2]altValue
+	fnDots map[string][2]string
 	// shells holds the subshells the pipeline being read stands in, the
 	// outermost first, each with what it has set over vars and loops:
 	// that is put back when it ends, see enter. owners and ends are the
@@ -244,7 +252,7 @@ func (cs *catState) late() bool {
 
 // place gives cs the scopes of s, which its pipelines are then read in.
 func (cs *catState) place(s Script) {
-	cs.parents, cs.seeds, cs.owners, cs.ends, cs.tails, cs.feeds = s.parents, s.seeds, s.owners, s.ends, s.tails, s.feeds
+	cs.parents, cs.seeds, cs.owners, cs.ends, cs.tails, cs.feeds, cs.docs = s.parents, s.seeds, s.owners, s.ends, s.tails, s.feeds, s.docs
 }
 
 // enter brings cs.shells in line with the scope of the pipeline about to
@@ -318,6 +326,12 @@ func (cs *catState) enter(scope int) {
 // a subshell, so in bash every variable it set is what it was before: the
 // value bash had for it if it had two already, which no number of last
 // stages changes, and else the value it had.
+//
+// The subshell the stage stands in is handed what every variable held
+// when the stage began. If that is a subshell in both shells it puts them
+// back when it ends, whatever the stage did; if it is a last stage too,
+// that is what the variables held when it began itself, unless it has an
+// older note of its own.
 func (cs *catState) endTail(ended shellVars) {
 	if o := ended.scope; o > 0 && o < len(cs.parents) && cs.parents[o] >= 0 {
 		if d, ok := cs.dirs[o]; ok {
@@ -354,8 +368,18 @@ func (cs *catState) endTail(ended shellVars) {
 			b.bashLoop = u
 		}
 	}
+	var around *shellVars
+	if n := len(cs.shells); n > 0 && n <= maxHandedDepth {
+		around = &cs.shells[n-1]
+	}
 	for _, name := range order {
 		b := first[name]
+		// Before the notes made below, which are undone first.
+		for _, u := range [...]*varUndo{b.value, b.bash, b.loop, b.bashLoop} {
+			if around != nil && u != nil {
+				around.undo = append(around.undo, *u)
+			}
+		}
 		switch {
 		case b.bash != nil && b.bash.had:
 			cs.setBash(name, b.bash.alt)
@@ -371,12 +395,20 @@ func (cs *catState) endTail(ended shellVars) {
 	}
 }
 
+// maxHandedDepth bounds the subshells in one another within which the end
+// of a last stage hands its notes on, see endTail: each level hands on
+// what it was handed, so without a bound the work would be the depth times
+// the variables. Deeper than this a variable set in a last stage may keep
+// its value past the subshell around the stage.
+const maxHandedDepth = 16
+
 // endLoop takes the value away from the variables a read in the condition
 // of a loop that has ended read into: the read that ended it left them
 // empty, in whichever shell ran the loop. A loop that was itself the last
 // stage of a pipeline ran in a subshell in bash, so there the variables
-// are what they were before it, as endTail has noted. A loop that stood
-// in a subshell which has ended changes nothing here.
+// are what they were before it, as endTail has noted. The caller has made
+// the shell the loop stands in the innermost one being read; were that
+// one over, nothing would change here.
 func (cs *catState) endLoop(l loopEnd) {
 	if l.scope < 0 || l.scope >= len(cs.owners) {
 		return
@@ -492,6 +524,10 @@ func (cs *catState) readings(p []Cmd) (n int, names []string) {
 			names = cs.twoValued(names, a)
 		}
 	}
+	// The option for dot names is one of them when the shells differ on it.
+	if _, ok := cs.bash[dotsVar]; ok {
+		names = append(names, dotsVar)
+	}
 	if len(names) == 0 {
 		return 1, nil
 	}
@@ -582,21 +618,166 @@ func (cs *catState) value(val string) (zsh, bash altValue) {
 	return zsh, bash
 }
 
-// globOptions notes a shopt or setopt that turns on or off the matching
-// of names that start with a dot by patterns: dotglob in bash, globdots
-// or dotglob in zsh, in any case and with or without underscores.
-func (cs *catState) globOptions(v *view) {
-	on := v.base != "unsetopt"
+// dotsVar is the name under which vars and bash hold whether an option
+// has patterns match names that start with a dot. It is kept with the
+// variables because it is scoped as they are: set in a subshell it ends
+// with it, and set in the last stage of a pipeline it is set in zsh only.
+// No variable of the shell can have this name. The value "1" is on; none
+// is off, and so is "0"; startFn gives it two more.
+const dotsVar = "*dots"
+
+// dotsValue is the value of dotsVar for the option turned on or off. In a
+// function definition off is written out, to tell it from untouched.
+func (cs *catState) dotsValue(on bool) altValue {
+	switch {
+	case on:
+		return altValue{"1", true}
+	case cs.fn != nil:
+		return altValue{"0", true}
+	}
+	return altValue{}
+}
+
+// setDots turns the matching of dot names on or off; tail says the command
+// that does is the last stage of a pipeline.
+func (cs *catState) setDots(on, tail bool) {
+	v := cs.dotsValue(on)
+	cs.set(dotsVar, v, v, tail)
+}
+
+// dotsNow is the value of dotsVar in zsh and in bash.
+func (cs *catState) dotsNow() (zsh, bash altValue) {
+	val, set := cs.vars[dotsVar]
+	zsh = altValue{val, set}
+	bash = zsh
+	if b, ok := cs.bash[dotsVar]; ok {
+		bash = b
+	}
+	return zsh, bash
+}
+
+// startFn begins the body of the function definition f. Its commands are
+// read where it is defined, with the option as it is there, but what they
+// do to the option happens only where the function is called: the option
+// is marked as untouched, "?1" for on and "?0" for off, so that endFn can
+// tell what the body made of it, in each shell.
+func (cs *catState) startFn(f *funcSpan) {
+	cs.enter(f.scope)
+	zsh, bash := cs.dotsNow()
+	cs.fn, cs.fnWas = f, [2]altValue{zsh, bash}
+	// A second definition takes the place of the first.
+	delete(cs.fnDots, f.name)
+	mark := func(a altValue) altValue {
+		if a.val == "1" {
+			return altValue{"?1", true}
+		}
+		return altValue{"?0", true}
+	}
+	cs.set(dotsVar, mark(zsh), mark(bash), false)
+}
+
+// endFn ends the body of the function definition being read: what it left
+// the option as is noted for the calls of the function, and the option is
+// again what it was before the definition. A definition that was itself a
+// subshell, a pipeline stage, has ended with it and left nothing.
+func (cs *catState) endFn() {
+	f := cs.fn
+	if f.scope <= 0 || f.scope >= len(cs.parents) || f.scope >= len(cs.owners) || cs.parents[f.scope] < 0 {
+		cs.fn = nil
+		return
+	}
+	cs.enter(cs.parents[f.scope])
+	zsh, bash := cs.dotsNow()
+	cs.fn = nil
+	if cs.owners[f.scope] == f.scope {
+		return
+	}
+	if explicitDots(zsh.val) || explicitDots(bash.val) {
+		if cs.fnDots == nil {
+			cs.fnDots = map[string][2]string{}
+		}
+		cs.fnDots[f.name] = [2]string{zsh.val, bash.val}
+	}
+	cs.set(dotsVar, cs.fnWas[0], cs.fnWas[1], false)
+}
+
+func explicitDots(v string) bool { return v == "1" || v == "0" }
+
+// callFn applies what the body of a function left the option as, where a
+// shell has it touched; tail says the call is the last stage of a pipeline.
+func (cs *catState) callFn(left [2]string, tail bool) {
+	zsh, bash := cs.dotsNow()
+	if explicitDots(left[0]) {
+		zsh = cs.dotsValue(left[0] == "1")
+	}
+	if explicitDots(left[1]) {
+		bash = cs.dotsValue(left[1] == "1")
+	}
+	cs.set(dotsVar, zsh, bash, tail)
+}
+
+// globOptions notes a command that turns on or off the matching of names
+// that start with a dot by patterns: shopt -s or -u dotglob in bash, and
+// setopt, unsetopt or set -o and +o with globdots or dotglob in zsh, in any
+// case and with or without underscores. A shopt that only asks, with -q,
+// -p or no option, changes nothing. Unsetting GLOBIGNORE turns the matching
+// off in bash, however it was turned on.
+func (cs *catState) globOptions(v *view, tail bool) {
+	const (
+		ask = iota
+		on
+		off
+	)
+	mode := ask
+	switch v.base {
+	case "setopt":
+		mode = on
+	case "unsetopt":
+		mode = off
+	case "unset":
+		for _, a := range v.args {
+			if a == "GLOBIGNORE" {
+				cs.setDots(false, tail)
+			}
+		}
+		return
+	}
 	for _, a := range v.args {
-		switch o := strings.ToLower(strings.ReplaceAll(a, "_", "")); {
-		case v.base == "shopt" && a == "-s":
-			on = true
-		case v.base == "shopt" && a == "-u":
-			on = false
-		case o == "dotglob" || o == "globdots":
-			cs.globs.dots = on
-		case o == "nodotglob" || o == "noglobdots":
-			cs.globs.dots = !on
+		flag := len(a) > 1 && (a[0] == '-' || a[0] == '+')
+		switch {
+		case v.base == "shopt" && flag:
+			for i := 1; i < len(a) && a[0] == '-'; i++ {
+				switch a[i] {
+				case 's':
+					mode = on
+				case 'u':
+					mode = off
+				}
+			}
+			continue
+		case v.base == "set" && a == "--":
+			return
+		case v.base == "set" && flag:
+			// Only the word after -o or +o names an option.
+			mode = ask
+			if a[len(a)-1] == 'o' {
+				mode = on
+				if a[0] == '+' {
+					mode = off
+				}
+			}
+			continue
+		}
+		if mode != ask {
+			switch strings.ToLower(strings.ReplaceAll(a, "_", "")) {
+			case "dotglob", "globdots":
+				cs.setDots(mode == on, tail)
+			case "nodotglob", "noglobdots":
+				cs.setDots(mode == off, tail)
+			}
+		}
+		if v.base == "set" {
+			mode = ask
 		}
 	}
 }
@@ -610,11 +791,36 @@ func homeItself(p string) bool {
 	return c == "~" || c == "/root"
 }
 
-// wholeHome raises credential-access for a command that reads a home
-// directory and everything below it: an archive, a recursive copy, rsync
-// or scp -r with the directory itself as a source. The keys and the
-// credential files are in what it takes. Listing the directory, or
-// searching it by name, reads no file.
+// holdsHomes reports a path that is a directory holding the home
+// directories: the root, /home or /Users.
+func holdsHomes(p string) bool {
+	if p == "" || len(p) > maxPathLen {
+		return false
+	}
+	c := canonical(p)
+	return c == "/" || c == "/home" || c == "/Users"
+}
+
+// homeRead raises credential-access for who, a command that reads the
+// path p and everything below it, when p is a home directory or holds
+// them, and reports whether it did. The keys and the credential files are
+// in what the command takes.
+func (cs *catState) homeRead(who, p, ev string) bool {
+	switch r := cs.resolve(p); {
+	case homeItself(r):
+		cs.rs.add(ruleCredentialAccess, High, who+" reads the whole home directory, the key and credential directories included", ev)
+	case holdsHomes(r):
+		cs.rs.add(ruleCredentialAccess, High, who+" reads every home directory, the key and credential directories included", ev)
+	default:
+		return false
+	}
+	return true
+}
+
+// wholeHome applies homeRead to the commands that read a directory and
+// everything below it: tar and 7z writing an archive, zip -r, a recursive
+// cp, rsync or scp -r, with the directory as a source. Listing a directory
+// or an archive, searching by name and an rsync dry run read no file.
 func (cs *catState) wholeHome(v *view, refs []fileRef) {
 	var srcs []string
 	flag := func(letters string, long ...string) bool {
@@ -632,18 +838,20 @@ func (cs *catState) wholeHome(v *view, refs []fileRef) {
 		}
 		return false
 	}
+	fromRefs := false
 	switch v.base {
 	case "tar", "bsdtar":
+		srcs = tarMembers(v.args)
+	case "7z", "7za", "7zr", "7zz":
+		if _, ops := scanArgs(v.args, optSpec{}); len(ops) > 2 && (ops[0] == "a" || ops[0] == "u") {
+			srcs = ops[2:]
+		}
 	case "zip":
-		if !flag("r", "--recurse-paths") {
-			return
-		}
+		fromRefs = flag("r", "--recurse-paths")
 	case "cp":
-		if !flag("rRa", "--recursive", "--archive") {
-			return
-		}
+		fromRefs = flag("rRa", "--recursive", "--archive")
 	case "rsync", "scp":
-		if v.base == "rsync" && !flag("ar", "--recursive", "--archive") || v.base == "scp" && !flag("r") {
+		if v.base == "rsync" && (!flag("ar", "--recursive", "--archive") || flag("n", "--dry-run")) || v.base == "scp" && !flag("r") {
 			return
 		}
 		spec := scpSpec
@@ -661,13 +869,64 @@ func (cs *catState) wholeHome(v *view, refs []fileRef) {
 		return
 	}
 	for _, ref := range refs {
-		if ref.role&roleRead != 0 && ref.role&(roleWrite|roleDelete) == 0 {
+		if fromRefs && ref.role&roleRead != 0 && ref.role&(roleWrite|roleDelete) == 0 {
 			srcs = append(srcs, ref.path)
 		}
 	}
 	for _, s := range srcs {
-		if homeItself(cs.resolve(s)) {
-			cs.rs.add(ruleCredentialAccess, High, v.base+" reads the whole home directory, the key and credential directories included", v.evidence())
+		if cs.homeRead(v.base, s, v.evidence()) {
+			return
+		}
+	}
+}
+
+// credentialWords are what a search for keys, tokens and passwords looks
+// for, in lower case.
+var credentialWords = []string{
+	"begin openssh private key", "begin rsa private key", "begin private key", "akia", "aws_secret_access_key",
+	"password", "passwd", "secret", "token", "api_key", "apikey",
+}
+
+// homeSearch raises credential-access for a recursive search of a whole
+// home directory for credential material: grep -r, rg, ag or ack with a
+// pattern that has one of credentialWords in it, in any case. The same
+// search of a project, and any other search of a home directory, is
+// ordinary.
+func (cs *catState) homeSearch(v *view) {
+	if !patternFirst[v.base] {
+		return
+	}
+	opts, ops := scanArgs(v.args, grepSpec)
+	switch v.base {
+	case "rg", "ag", "ack":
+	default:
+		if !hasOpt(opts, "-r", "-R", "--recursive", "--dereference-recursive") {
+			return
+		}
+	}
+	var patterns []string
+	for _, o := range opts {
+		if (o.name == "-e" || o.name == "--regexp") && o.hasVal {
+			patterns = append(patterns, o.val)
+		}
+	}
+	if len(patterns) == 0 && !hasOpt(opts, "-f", "--file") && len(ops) > 0 {
+		patterns, ops = ops[:1], ops[1:]
+	}
+	found := false
+	for _, pat := range patterns {
+		found = found || containsAny(strings.ToLower(pat), credentialWords...)
+	}
+	if !found {
+		return
+	}
+	// With no directory named the search is of the working directory.
+	if len(ops) == 0 {
+		ops = []string{"."}
+	}
+	for _, d := range ops {
+		if homeItself(cs.resolve(d)) {
+			cs.rs.add(ruleCredentialAccess, Medium, v.base+" searches the whole home directory for credential material", v.evidence())
 			return
 		}
 	}
@@ -699,14 +958,40 @@ func (cs *catState) printed(c *Cmd) (text string, ok bool) {
 	return "", false
 }
 
-// reads applies a read that is the last stage of a pipeline, or stands in
-// a compound command that is: zsh sets its variables from the text the
-// stage is given, a line of it split at blanks as read does, when that is
-// written out in the command: a here-string, or the echo or printf before
-// it in the pipeline. Text that is not seen leaves the variables not
-// known. In bash they stay what they were, as with any assignment there.
-// A read anywhere else is not read: where its text comes from is rarely
-// seen.
+// maxDocDepth bounds the scopes looked through for the here-document a
+// read is given.
+const maxDocDepth = 8
+
+// docOf is the scope of the compound command whose own redirection gives
+// a read in scope its standard input: the innermost around the read, in
+// the shell that runs it.
+func (cs *catState) docOf(scope int) (int, bool) {
+	if len(cs.docs) == 0 {
+		return 0, false
+	}
+	for n := 0; n < maxDocDepth && scope > 0 && scope < len(cs.parents) && scope < len(cs.owners); n++ {
+		if _, ok := cs.docs[scope]; ok {
+			return scope, true
+		}
+		if cs.owners[scope] == scope {
+			break
+		}
+		scope = cs.parents[scope]
+	}
+	return 0, false
+}
+
+// reads applies a read: its variables are set from the text it is given, a
+// line of it split at blanks as read does, when that is written out in the
+// command: a here-string or here-document of its own or of the compound
+// command it stands in, or the echo or printf before it in the pipeline.
+//
+// A read that is the last stage of a pipeline, or stands in a compound
+// command that is, sets them in zsh; in bash they stay what they were, as
+// with any assignment there. Text that is not seen leaves them not known.
+// A read anywhere else is read only when its text is seen: a file or a
+// terminal leaves the variables as they were, the reading that finds the
+// most.
 func (cs *catState) reads(p []Cmd, i int, scope int) {
 	c := &p[i]
 	owner := 0
@@ -714,34 +999,43 @@ func (cs *catState) reads(p []Cmd, i int, scope int) {
 		owner = cs.owners[scope]
 	}
 	inTail := owner > 0 && owner < len(cs.tails) && cs.tails[owner]
-	if c.sub || !c.tail && !inTail {
+	if c.sub {
 		return
 	}
-	var names []string
-	for _, o := range operands(argWords(c), "adinNptu") {
-		if isAssignment(o.val + "=") {
-			names = append(names, o.val)
-		}
-	}
-	if len(names) == 0 {
+	names, array := readVars(argWords(c))
+	// read -a is an error in zsh, and bash runs a last stage in a subshell.
+	if len(names) == 0 || array && c.tail {
 		return
 	}
 	text, seen := "", false
-	switch feed, fed := cs.feeds[owner]; {
-	case c.Heredoc != "":
-		text, seen = c.Heredoc, !strings.ContainsAny(c.Heredoc, "$`")
-	case c.tail && i > 0:
-		text, seen = cs.printed(&p[i-1])
-	case inTail && fed:
-		text, seen = cs.printed(&feed)
-		// Each read of the stage takes the next line.
-		for n := cs.fedLines[owner]; n > 0 && seen; n-- {
+	// Each read of a compound command takes the next line.
+	next := func(key int) {
+		for n := cs.fedLines[key]; n > 0 && seen; n-- {
 			_, text, _ = strings.Cut(text, "\n")
 		}
 		if cs.fedLines == nil {
 			cs.fedLines = map[int]int{}
 		}
-		cs.fedLines[owner]++
+		cs.fedLines[key]++
+	}
+	docScope, hasDoc := 0, false
+	if !stdinRedirected(c) {
+		docScope, hasDoc = cs.docOf(scope)
+	}
+	switch feed, fed := cs.feeds[owner]; {
+	case c.Heredoc != "":
+		text, seen = c.Heredoc, !strings.ContainsAny(c.Heredoc, "$`")
+	case c.tail && i > 0:
+		text, seen = cs.printed(&p[i-1])
+	case hasDoc:
+		text, seen = cs.docs[docScope].text, cs.docs[docScope].seen
+		next(docScope)
+	case fed:
+		text, seen = cs.printed(&feed)
+		next(owner)
+	}
+	if !seen && !c.tail && !inTail {
+		return
 	}
 	line, _, _ := strings.Cut(text, "\n")
 	fields := strings.Fields(line)
@@ -749,13 +1043,24 @@ func (cs *catState) reads(p []Cmd, i int, scope int) {
 		val := altValue{set: seen}
 		switch {
 		case !seen || k >= len(fields):
-		case k == len(names)-1:
+		case k == len(names)-1 && !array:
 			val.val = strings.Join(fields[k:], " ")
 		default:
 			val.val = fields[k]
 		}
 		cs.set(name, val, val, c.tail)
 	}
+}
+
+// stdinRedirected reports a command with a redirection of its own for
+// standard input.
+func stdinRedirected(c *Cmd) bool {
+	for _, r := range c.Redirects {
+		if fd, op := splitRedirOp(r.Op); (fd == "" || fd == "0") && (op == "<" || op == "<&" || op == "<>") {
+			return true
+		}
+	}
+	return false
 }
 
 // saveVar notes the value of the variable name before the pipeline being
@@ -962,6 +1267,7 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 	for k := 0; k < readings; k++ {
 		cs.setBudgets(start)
 		restore := cs.reading(k, names)
+		cs.globs.dots = cs.vars[dotsVar] == "1" || cs.vars[dotsVar] == "?1"
 		for i := range p {
 			views[i] = cs.view(&p[i])
 		}
@@ -997,8 +1303,11 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 			switch views[i].base {
 			case "read":
 				cs.reads(p, i, m.scope)
-			case "shopt", "setopt", "unsetopt":
-				cs.globOptions(&views[i])
+			case "shopt", "setopt", "unsetopt", "set", "unset":
+				cs.globOptions(&views[i], c.tail)
+			}
+			if left, ok := cs.fnDots[views[i].name]; ok {
+				cs.callFn(left, c.tail)
 			}
 		}
 	}
@@ -1090,6 +1399,7 @@ func (cs *catState) files(v *view) {
 		cs.touch(v, ref, v.evidence())
 	}
 	cs.wholeHome(v, refs)
+	cs.homeSearch(v)
 	switch v.base {
 	case "mkdir":
 		for _, o := range operands0(v.args) {
@@ -1217,7 +1527,7 @@ func (cs *catState) assign(c *Cmd, tail bool) {
 		cs.set(name, zsh, bash, tail)
 		// A GLOBIGNORE that is set turns dotglob on in bash.
 		if name == "GLOBIGNORE" && val != "" {
-			cs.globs.dots = true
+			cs.setDots(true, tail)
 		}
 	}
 }
@@ -1680,6 +1990,15 @@ func (cs *catState) relays(p []view) {
 			net = i
 		case v.base == "find":
 			finds = append(finds, v)
+		case v.base == "cpio" && cpioWrites(v.args):
+			// find names the files and cpio reads every one of them.
+			for _, f := range finds {
+				for _, s := range findStarts(f.args) {
+					if cs.homeRead("cpio", s, ev()) {
+						break
+					}
+				}
+			}
 		case v.base == "pgrep":
 			pgrep = pgrep || cs.pgrepHits(v.args)
 		case v.base == "xargs":
@@ -1706,6 +2025,16 @@ func (cs *catState) relays(p []view) {
 	if shell >= 0 && net >= 0 {
 		cs.rs.add(ruleReverseShell, Critical, "a shell's input and output pass through a network connection", ev())
 	}
+}
+
+// cpioWrites reports a cpio told to write an archive, with -o or --create.
+func cpioWrites(args []string) bool {
+	for _, a := range args {
+		if a == "--create" || len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.IndexByte(a, 'o') > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // xargsCommand is the base name of the command xargs runs, looking

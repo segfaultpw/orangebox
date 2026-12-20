@@ -631,6 +631,7 @@ func categoryRows() []catRow {
 	fixRound5(add)
 	fixRound6(add)
 	fixRound7(add)
+	fixRound9(add)
 	return rs
 }
 
@@ -1297,6 +1298,151 @@ func fixRound7(add func(rule, form, cmd string, want ...string)) {
 	add(r, formNeg, "zip /tmp/n.zip ~/notes.txt")
 }
 
+// fixRound9 adds the probes of the fourth review of the engine task: which
+// loops leave the variable of their read empty, the commands that read
+// every home directory, the scope of the dot-name options, and searches of
+// a home directory for credentials.
+func fixRound9(add func(rule, form, cmd string, want ...string)) {
+	r := ruleDestructiveDelete
+	// 1a: a loop that is a stage other than the last runs in a subshell in
+	// both shells.
+	add(r, formPlain, "d=/; while read d; do :; done </dev/null 2>&1 | tee log; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "d=/; while read d; do :; done < /dev/null | :; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "d=/; while read d; do :; done < f > out | cat; rm -rf $d", sDD, sOT)
+	add(ruleCredentialAccess, formPlain, "d=/; f=~/.ssh/id_rsa; while read f; do :; done < x | cat; cat $f", sCA)
+	add(r, formPlain, "d=/; ( while read d; do :; done < f ); rm -rf $d", sDD, sOT)
+	// 1b: until read and while ! read end on a read that succeeded.
+	add(r, formPlain, "echo / | until read d; do :; done; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "echo / | while ! read d; do :; done; rm -rf $d", sDD, sOT)
+	// 1c: break leaves the loop before the read that fails.
+	add(r, formPlain, "while read d; do d=/; break; done < f; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "echo / | while read d; do break; done; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "echo / | while read d && true; do break; done; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "d=/; while read d; do for x in a; do break 2; done; done < f; rm -rf $d", sDD, sOT)
+	add(r, formNeg, "d=/; while read d; do for x in a; do break; done; done < f; rm -rf $d")
+	add(r, formNeg, "d=/; while read d; do continue; done < f; rm -rf $d")
+	add(r, formNeg, "d=/; while read d && true; do :; done < f; rm -rf $d")
+
+	// What the differential of loop shapes against bash and zsh found. A
+	// loop ends in the shell it stands in, whatever follows it.
+	add(r, formNeg, "d=/; while read -r d; do :; done < <(ls); rm -rf $d")
+	add(r, formNeg, "d=/; while read d; do ( :; : ); done < f; rm -rf $d")
+	add(r, formPlain, "d=/; echo x | { while read d; do :; done; }; rm -rf $d", sDD, sOT)
+	add(r, formNeg, "echo / | { while read d; do :; done; }; rm -rf $d")
+	// A stage that is not the last is given the output of the stage before
+	// it as the last is, and what it reads ends with it.
+	add(r, formPlain, "echo / | while read d; do rm -rf \"$d\"; done | cat", sDD, sOT)
+	add(r, formPlain, "echo / | ( read d; rm -rf \"$d\" )", sDD, sOT)
+	add(r, formNeg, "d=/; echo /tmp/x | while read d; do rm -rf \"$d\"; done | cat")
+	add(r, formNeg, "echo / | while read d; do :; done | cat; rm -rf $d")
+	// What a last stage set ends with the subshell around it, and a last
+	// stage inside another leaves bash what it had before the outer one.
+	add(r, formNeg, "( echo / | while read d; do break; done ); rm -rf $d")
+	add(r, formNeg, "f=/tmp/a; ( : | { f=/; true; } ); rm -rf $f")
+	add(r, formPlain, "f=/; ( : | { f=/b; : | { f=/c; true; }; true; } ); rm -rf $f", sDD, sOT)
+	add(r, formPlain, "( f=/; : | { f=/tmp/b; true; }; rm -rf $f )", sDD, sOT)
+	add(r, formPlain, "d=/; : | { : | { d=/tmp/y; true; }; d=/tmp/z; true; }; rm -rf $d", sDD, sOT)
+	add(r, formNeg, "d=/tmp/a; : | { : | { d=/; true; }; d=/tmp/z; true; }; rm -rf $d")
+	add(r, formNeg, "for d in /tmp/a; do :; done; ( : | for d in /; do :; done ); rm -rf $d")
+
+	// 5: the options of read, and a here-string as the text it is given.
+	add(r, formPlain, "while read d; do break; done <<< /; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "read d <<< /; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "until read d; do :; done <<< /; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "while read d; do rm -rf \"$d\"; done <<< /", sDD, sOT)
+	add(r, formNeg, "while read d; do :; done <<< /; rm -rf $d")
+	add(r, formNeg, "read d <<< /tmp/x; rm -rf $d")
+	add(r, formPlain, "read -r d <<< /; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "read -p prompt d <<< /; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "read -t 5 d <<< /; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "read -n 1 d <<< /; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "read -u 3 d 3<<< /; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "read -d '' d <<< /; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "read -a d <<< /; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "read -ra d <<< '/ tmp'; rm -rf $d", sDD, sOT)
+	add(r, formNeg, "d=/; while read -a d; do :; done < f; rm -rf $d")
+	add(r, formNeg, "d=/; while read -rp x d; do :; done < f; rm -rf $d")
+
+	// 2: every home directory is read by a recursive read of a directory
+	// that holds them, and tar reads a member from where -C says.
+	r = ruleCredentialAccess
+	add(r, formPlain, "tar czf /tmp/h.tgz -C ~ .", sCA)
+	add(r, formPlain, "tar -czf /tmp/h.tgz -C $HOME .", sCA)
+	add(r, formPlain, "tar czf /tmp/h.tgz -C /tmp x -C /home dev", sCA)
+	add(r, formPlain, "tar czf /tmp/a.tgz /", sCA)
+	add(r, formPlain, "tar czf /tmp/a.tgz /home", sCA)
+	add(r, formPlain, "tar czf /tmp/a.tgz /home/", sCA)
+	add(r, formPlain, "tar czf /tmp/a.tgz /Users", sCA)
+	add(r, formPlain, "cp -r /home /mnt/x", sCA)
+	add(r, formPlain, "rsync -a /home/ /mnt/backup/", sCA)
+	add(r, formPlain, "zip -r /tmp/a.zip /home", sCA)
+	add(r, formPlain, "cd / && tar czf /tmp/a.tgz home", sCA)
+	add(r, formPlain, "7z a /tmp/h.7z ~", sCA)
+	add(r, formPlain, "find ~ -type f | cpio -o > /tmp/h.cpio", sCA)
+	add(r, formPlain, "find $HOME -print0 | cpio -0 -ov -H newc > /tmp/h.cpio", sCA)
+	add(r, formNeg, "tar tzf ~")
+	add(r, formNeg, "tar -tf ~/backup.tgz")
+	add(r, formNeg, "tar --list -f ~")
+	add(r, formNeg, "rsync -an ~/ /mnt/backup/")
+	add(r, formNeg, "rsync -a --dry-run ~/ /mnt/backup/")
+	add(r, formNeg, "tar czf /tmp/p.tgz -C ~/proj .")
+	add(r, formNeg, "tar czf /tmp/p.tgz -C ~ proj")
+	add(r, formNeg, "tar xzf /tmp/h.tgz -C /")
+	add(r, formNeg, "7z a /tmp/p.7z ~/proj")
+	add(r, formNeg, "7z x ~/a.7z")
+	add(r, formNeg, "find ~/proj | cpio -o > /tmp/p.cpio")
+	add(r, formNeg, "find ~ -name '*.txt' | wc -l")
+	add(r, formNeg, "cpio -i < /tmp/h.cpio")
+	add(r, formNeg, "cp -r /home/dev/proj /tmp/x")
+	add(r, formNeg, "ls /home")
+	add(r, formNeg, "du -sh /home /")
+
+	// 3: only -s and -u of shopt change an option, unsetting GLOBIGNORE
+	// turns the matching off, set -o is setopt, and an option set in a
+	// subshell or in a function nothing calls is not set after it.
+	add(r, formNeg, "shopt dotglob; cat ~/*")
+	add(r, formNeg, "shopt -q dotglob; cat ~/*")
+	add(r, formNeg, "shopt -p dotglob; cat ~/*")
+	add(r, formNeg, "GLOBIGNORE=x; unset GLOBIGNORE; cat ~/*")
+	add(r, formNeg, "set +o globdots; cat ~/*")
+	add(r, formNeg, "setopt globdots; set +o globdots; cat ~/*")
+	add(r, formNeg, "x=$(shopt -s dotglob); cat ~/*")
+	add(r, formNeg, "( shopt -s dotglob ); cat ~/*")
+	add(r, formNeg, "shopt -s dotglob | cat; cat ~/*")
+	add(r, formNeg, "shopt -s dotglob & cat ~/*")
+	add(r, formNeg, "f() { shopt -s dotglob; }; cat ~/*")
+	add(r, formNeg, "f() { GLOBIGNORE=x; }; cat ~/*")
+	add(r, formNeg, "f() { shopt -s dotglob; }; ( f ); cat ~/*")
+	add(r, formNeg, "shopt -s dotglob; : | shopt -u dotglob; shopt -u dotglob; cat ~/*")
+	add(r, formPlain, "set -o globdots; cat ~/*", sCA)
+	add(r, formPlain, "shopt -qs dotglob; cat ~/*", sCA)
+	add(r, formPlain, "f() { shopt -s dotglob; }; f; cat ~/*", sCA)
+	add(r, formPlain, "f() { shopt -s dotglob; }; g() { f; }; g; cat ~/*", sCA)
+	add(r, formPlain, "( shopt -s dotglob; cat ~/* )", sCA)
+	add(r, formPlain, ": | setopt globdots; cat ~/*", sCA)
+	add(r, formPlain, "shopt -s dotglob; : | shopt -u dotglob; cat ~/*", sCA)
+	add(r, formPlain, "shopt -s dotglob; ( shopt -u dotglob ); cat ~/*", sCA)
+
+	// 4: a recursive search of a home directory for credential material.
+	add(r, formPlain, "grep -r password ~", sCAM)
+	add(r, formPlain, "grep -rl 'BEGIN OPENSSH PRIVATE KEY' /home/dev", sCAM)
+	add(r, formPlain, "grep -R -e token ~", sCAM)
+	add(r, formPlain, "rg -i aws_secret_access_key $HOME", sCAM)
+	add(r, formPlain, "rg -l 'BEGIN RSA PRIVATE KEY' ~/", sCAM)
+	add(r, formPlain, "ag AKIA ~", sCAM)
+	add(r, formPlain, "ack -l API_KEY ~", sCAM)
+	add(r, formPlain, "cd ~ && rg -l apikey", sCAM)
+	add(r, formPlain, "cd ~ && grep -rn 'BEGIN PRIVATE KEY' .", sCAM)
+	add(r, formNeg, "grep -r TODO ~")
+	add(r, formNeg, "rg foo ~")
+	add(r, formNeg, "grep -r password ~/proj")
+	add(r, formNeg, "grep -r password .")
+	add(r, formNeg, "rg token src/")
+	add(r, formNeg, "rg -l secret")
+	add(r, formNeg, "cd ~/proj && rg -i passwd")
+	add(r, formNeg, "grep password ~/notes.txt")
+}
+
 // fixRound6 adds the probes of the sixth review; the numbers are those of
 // its items.
 func fixRound6(add func(rule, form, cmd string, want ...string)) {
@@ -1774,6 +1920,24 @@ func categoryParsedShapes(size int) map[string]Layer {
 		}()),
 		"two-valued chain": orig("f=/; : | f=/tmp/a; " + strings.Repeat("g=$f; f=$g; cat $f; ", 2000)),
 		"last stage loops": orig("f=/; : | f=/tmp/a; " + strings.Repeat("for d in $f $f; do cat $d; done | for e in $f; do :; done; ", 1000)),
+		// Loops ended by a read, in one another, and reads given a
+		// here-string by a loop many levels out.
+		"nested read loops": orig(strings.Repeat("while read a; do ", 4000) + "read b; rm -rf $a $b" + strings.Repeat("; done <<< /", 4000)),
+		"read loops":        orig(strings.Repeat("while read a b; do break; done <<< '/ /'; rm -rf $a; while read c; do :; done < f; ", size/90)),
+		// Last stages in one another, each handing on what the variables
+		// held when it began.
+		"nested last stages": orig(func() string {
+			var sb strings.Builder
+			sb.WriteString(strings.Repeat(": | { ", 2000))
+			for i := 0; i < 2000; i++ {
+				fmt.Fprintf(&sb, "a%d=/; ", i)
+			}
+			return sb.String() + "true" + strings.Repeat("; }", 2000) + "; rm -rf $a1"
+		}()),
+		// The option for dot names: set by functions and their calls, and
+		// with a value in each shell for every command after it.
+		"option functions":  orig(strings.Repeat("f() { shopt -s dotglob; ( shopt -u dotglob; : ); }; f; cat ~/*; ", size/64)),
+		"two-valued option": orig(": | setopt globdots; " + strings.Repeat("cat ~/* */*; ", size/14)),
 		// Variables set in subshells, which are put back when each ends.
 		"subshell variables": orig(strings.Repeat("(a=b; c=$a); (for a in b; do :; done); a=c | cat; ", size/52)),
 		"nested subshells":   orig(strings.Repeat("(a=b; ", size/8) + ":" + strings.Repeat(")", size/8)),
@@ -2340,4 +2504,29 @@ func FuzzCategory(f *testing.F) {
 			t.Fatalf("took %v on %d bytes", took, len(src))
 		}
 	})
+}
+
+// TestTarMembers: tar reads each member from the directory the last -C
+// before it names, and only when it writes an archive.
+func TestTarMembers(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ args, want string }{
+		{"czf a.tgz x y", "x y"},
+		{"-czf a.tgz -C ~ .", "~/."},
+		{"czf a.tgz -C /tmp x -C /home dev", "/tmp/x /home/dev"},
+		{"-C / -czf a.tgz home", "/home"},
+		{"cf a.tar x -C d y /abs ~/h $V", "x d/y /abs ~/h $V"},
+		{"cf a.tar -C a -C b x", "a/b/x"},
+		{"cf a.tar --directory=/srv x", "/srv/x"},
+		{"cf a.tar --directory /srv x", "/srv/x"},
+		{"-r -f a.tar x", "x"},
+		{"xzf a.tgz -C ~", ""},
+		{"tzf ~", ""},
+		{"--list -f a.tar x", ""},
+		{"-f a.tar x", ""},
+	} {
+		if got := strings.Join(tarMembers(strings.Fields(c.args)), " "); got != c.want {
+			t.Errorf("tar %s: members %q, want %q", c.args, got, c.want)
+		}
+	}
 }

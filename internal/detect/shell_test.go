@@ -268,9 +268,13 @@ func hostileShell(size int) map[string]string {
 		"unbalanced":           strings.Repeat(`"$(`, size/3),
 		// The parser refuses nesting deeper than 10000 levels, so these stop
 		// at 4000 and 3000, which at full size is about 250 KB.
-		"nested names":    strings.Repeat(strings.Repeat("abcdefghij", 6)+"$(", min(4000, size/63)) + "y" + strings.Repeat(")", min(4000, size/63)),
-		"nested options":  strings.Repeat("bash -c$(", min(4000, size/10)) + "y" + strings.Repeat(")", min(4000, size/10)),
-		"nested defaults": strings.Repeat("echo ${x:-$(", min(3000, size/14)) + "y" + strings.Repeat(")}", min(3000, size/14)),
+		"nested names": strings.Repeat(strings.Repeat("abcdefghij", 6)+"$(", min(4000, size/63)) + "y" + strings.Repeat(")", min(4000, size/63)),
+		// Loops whose conditions and bodies hold further loops, each of them
+		// ended by a read, left by a break or fed by a here-string.
+		"nested read conditions": strings.Repeat("while read a && ", 2000) + "true" + strings.Repeat("; do break 3; done", 2000),
+		"nested read loops":      strings.Repeat("while read a; do ", 4000) + "break 9" + strings.Repeat("; done <<< /", 4000),
+		"nested options":         strings.Repeat("bash -c$(", min(4000, size/10)) + "y" + strings.Repeat(")", min(4000, size/10)),
+		"nested defaults":        strings.Repeat("echo ${x:-$(", min(3000, size/14)) + "y" + strings.Repeat(")}", min(3000, size/14)),
 	}
 }
 
@@ -409,6 +413,125 @@ func TestCaseItemScopes(t *testing.T) {
 		s := ParseShell(src)
 		if len(s.joins) != 1 || s.joins[0].into == 0 {
 			t.Errorf("%q: joins %+v", src, s.joins)
+		}
+	}
+}
+
+// TestReadVars: the variables a read names, whatever options stand before
+// them, and the array of -a.
+func TestReadVars(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		args  string
+		want  string
+		array bool
+	}{
+		{"d", "d", false},
+		{"-r d", "d", false},
+		{"-p prompt d", "d", false},
+		{"-t 5 d", "d", false},
+		{"-n 1 d", "d", false},
+		{"-N 4 d", "d", false},
+		{"-u 3 d", "d", false},
+		{"-d x d", "d", false},
+		{"-i text d", "d", false},
+		{"-rp prompt a b", "a b", false},
+		{"-rpprompt a", "a", false},
+		{"-a d", "d", true},
+		{"-ra d", "d", true},
+		{"-rs -- a b", "a b", false},
+		{"-r", "", false},
+		{"-p", "", false},
+		{"a $b c-d", "a", false},
+	} {
+		var ws []word
+		for i, f := range strings.Fields(c.args) {
+			ws = append(ws, word{val: f, pos: i})
+		}
+		names, array := readVars(ws)
+		if got := strings.Join(names, " "); got != c.want || array != c.array {
+			t.Errorf("read %s: got %q, array %v; want %q, array %v", c.args, got, array, c.want, c.array)
+		}
+	}
+}
+
+// TestLoopsEndedByRead checks which loops the parser notes as ended by a
+// read that found no more input, and the text it notes as their input.
+func TestLoopsEndedByRead(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		src  string
+		want string
+	}{
+		{"while read d; do :; done", "d"},
+		{"while IFS=, read -r a b; do :; done < f", "a b"},
+		{"while read d && true; do :; done", "d"},
+		{"while true; read d; do :; done", "d"},
+		{"until ! read d; do :; done", "d"},
+		{"echo x | while read d; do :; done", "d"},
+		{"while read d; do continue; done", "d"},
+		{"while read d; do for x in a; do break; done; done", "d"},
+		{"while read d; do while read e; do break; done; done", "d"},
+		{"while read d; do :; done; break", "d"},
+		{"until read d; do :; done", ""},
+		{"while ! read d; do :; done", ""},
+		{"while read d || true; do :; done", ""},
+		{"while read a && read d; do :; done", ""},
+		{"while read d; true; do :; done", ""},
+		{"while read d & do :; done", ""},
+		{"while read d; do break; done", ""},
+		{"while read d; do if x; then break; fi; done", ""},
+		{"while read d; do for x in a; do break 2; done; done", ""},
+		{"while read d; do for x in a; do break $n; done; done", ""},
+		{"while read d; do :; done | cat", ""},
+		{"while read; do :; done", ""},
+		{"while cat; do :; done", ""},
+	} {
+		s, ok := parseTree(c.src, newRun(testLimits))
+		if !ok {
+			t.Fatalf("%q is not parsed", c.src)
+		}
+		var got []string
+		for _, l := range s.clears {
+			got = append(got, l.names...)
+		}
+		if strings.Join(got, " ") != c.want {
+			t.Errorf("%q: loops ended by a read of %q, want %q", c.src, got, c.want)
+		}
+	}
+	// Of two loops in one another, a break leaves the one it stands in.
+	s, _ := parseTree("while read a; do while read b; do break; done; while read c; do :; done; done", newRun(testLimits))
+	var got []string
+	for _, l := range s.clears {
+		got = append(got, l.names...)
+	}
+	if strings.Join(got, " ") != "c a" {
+		t.Errorf("nested loops: %q, want c and a", got)
+	}
+	for _, c := range []struct {
+		src  string
+		want hereDoc
+		none bool
+	}{
+		{"while read d; do :; done <<< /", hereDoc{"/", true}, false},
+		{"while read d; do :; done <<< '/ a'\"b\"", hereDoc{"/ ab", true}, false},
+		{"while read d; do :; done <<< $x", hereDoc{}, false},
+		{"while read d; do :; done <<EOF\n/a\n/b\nEOF", hereDoc{"/a\n/b\n", true}, false},
+		{"while read d; do :; done <<EOF\n$x\nEOF", hereDoc{}, false},
+		{"while read d; do :; done <<'EOF'\n$x\nEOF", hereDoc{"$x\n", true}, false},
+		{"while read d; do :; done <<-EOF\n\t/a\nEOF", hereDoc{"/a\n", true}, false},
+		{"while read d; do :; done <<< / < f", hereDoc{}, false},
+		{"while read d; do :; done < f <<< /", hereDoc{"/", true}, false},
+		{"while read d; do :; done 3<<< /", hereDoc{}, true},
+		{"while read d; do :; done", hereDoc{}, true},
+	} {
+		s, ok := parseTree(c.src, newRun(testLimits))
+		if !ok {
+			t.Fatalf("%q is not parsed", c.src)
+		}
+		got, has := s.docs[1]
+		if has == c.none || got != c.want {
+			t.Errorf("%q: input %+v, noted %v; want %+v, noted %v", c.src, got, has, c.want, !c.none)
 		}
 	}
 }

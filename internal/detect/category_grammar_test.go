@@ -28,7 +28,7 @@ bash sh zsh dash deno psql mysql mariadb sqlite3 sqlcmd clickhouse-client clickh
 mongosh mongo cqlsh env nohup timeout watch exec command builtin time nice stdbuf setsid flock chroot
 ionice taskset grep rg vi nano less head tail strings od hexdump cmp diff ls stat realpath readlink test
 [ [[ useradd usermod passwd chpasswd ssh-keygen ssh-add ssh-copy-id sftp git-crypt gh aws gcloud az
-terraform make go
+terraform make go read shopt setopt unsetopt set break cpio 7z ag ack
 `)
 
 // grammarArgs are the words the grammar gives them: empty and quoted
@@ -45,14 +45,16 @@ var grammarArgs = []string{
 	"/*", "/.*", "~/*", "~/.claude", ".claude", ".claude/*", "~/.claude/settings.json", "000", "-w", "u-w", "a=", "-p", "-d",
 	"'o[r]ange[b]oxd**'", "'orangeboxd|q'", "'|'", "'||x|'", "'[o]rangeboxd'", "'[[:alpha:]]rangeb[o]xd'", "'(?i)O['",
 	"'[]'", "'(?'", "--target", "--target=/", "--bind", "/home", "/etc", "/var/lib", "~/.claude/hooks", ".claude/x", "none",
-	"-m", "-o", "-g", "-b", "-k", "p", "a/b", "../..", "''",
+	"-m", "-o", "-g", "-b", "-k", "p", "a/b", "../..", "''", "-s", "-u", "-a", "-C", "+o", "dotglob", "globdots", "GLOBIGNORE",
+	"a", "password", "/home", "-n", "--dry-run", "czf", "tzf",
 }
 
 // grammarForms are the arguments every program is run with in every
 // wrapper.
 var grammarForms = []string{
 	"", "$f", "$@", "\"$@\"", "${a[@]}", "$f $f", "--", "-", "*", "/*", "-R x *", "x /*", "-d ~/.claude",
-	"--bind /tmp/x ~", "-t x none --target", "-d -m -o x .claude", "-b", "../.. x",
+	"--bind /tmp/x ~", "-t x none --target", "-d -m -o x .claude", "-b", "../.. x", "-a f", "-s dotglob", "-o globdots",
+	"czf x -C ~ . -C", "a x ~", "-r password ~",
 }
 
 // grammarRand is a small deterministic generator.
@@ -175,6 +177,21 @@ var grammarWraps = []func(c string) string{
 		return "case x in a) case y in b) cd / ;& c) ;; esac ;;& d) " + c + " ;; esac & " + c
 	},
 	func(c string) string { return "case x in esac; case $(" + c + ") in *) ;& esac; " + c },
+	func(c string) string { return "while read f; do " + c + " $f; done <<< /; " + c + " $f" },
+	func(c string) string {
+		return "until read -a f g && " + c + "; do break 2; done <<EOF\n/ a\nEOF\n" + c + " $f"
+	},
+	func(c string) string { return "echo / a | while read f g; do " + c + " $g; break; done | " + c + " $f" },
+	func(c string) string { return "( : | { : | { f=/; " + c + "; }; " + c + " $f; } ); " + c + " $f" },
+	func(c string) string {
+		return "f() { shopt -s dotglob; " + c + "; }; g() { ( f ); : | f; }; g; " + c + " ~/*"
+	},
+	func(c string) string {
+		return "f() { " + c + "; } | f() { setopt globdots; }; f; : | " + c + "; " + c + " ~/*"
+	},
+	func(c string) string {
+		return "find ~ / | " + c + " | cpio -o; while read f; do " + c + "; done < <(" + c + ")"
+	},
 }
 
 // grammarCaseWraps are case statements with every pair of terminators,

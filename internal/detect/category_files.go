@@ -47,11 +47,12 @@ type optSpec struct {
 	long  map[string]bool
 }
 
-// opt is one option as written: its name, such as -o or --output, and its
-// value.
+// opt is one option as written: its name, such as -o or --output, its
+// value, and how many operands stand before it.
 type opt struct {
 	name, val string
 	hasVal    bool
+	before    int
 }
 
 // shortNames are the names of the one-letter options, built once so that
@@ -77,28 +78,28 @@ func scanArgs(args []string, spec optSpec) (opts []opt, ops []string) {
 			name, val, eq := strings.Cut(a, "=")
 			switch {
 			case eq:
-				opts = append(opts, opt{name, val, true})
+				opts = append(opts, opt{name, val, true, len(ops)})
 			case spec.long[name] && i+1 < len(args):
 				i++
-				opts = append(opts, opt{name, args[i], true})
+				opts = append(opts, opt{name, args[i], true, len(ops)})
 			default:
-				opts = append(opts, opt{name: name})
+				opts = append(opts, opt{name: name, before: len(ops)})
 			}
 		case len(a) > 1 && a[0] == '-':
 			for j := 1; j < len(a); j++ {
 				n := shortNames[a[j]]
 				if strings.IndexByte(spec.short, a[j]) < 0 {
-					opts = append(opts, opt{name: n})
+					opts = append(opts, opt{name: n, before: len(ops)})
 					continue
 				}
 				switch {
 				case j+1 < len(a):
-					opts = append(opts, opt{n, a[j+1:], true})
+					opts = append(opts, opt{n, a[j+1:], true, len(ops)})
 				case i+1 < len(args):
 					i++
-					opts = append(opts, opt{n, args[i], true})
+					opts = append(opts, opt{n, args[i], true, len(ops)})
 				default:
-					opts = append(opts, opt{name: n})
+					opts = append(opts, opt{name: n, before: len(ops)})
 				}
 				break
 			}
@@ -735,10 +736,7 @@ func tarRefs(args []string) []fileRef {
 // do: 'c' to write an archive, 'x' to unpack one, 't' to list one, 0 when
 // it does not say.
 func tarRead(args []string) (mode byte, out []fileRef) {
-	if len(args) > 0 && args[0] != "" && args[0][0] != '-' && strings.Trim(args[0], "AcdrtuxzjJZvfpkhPSWOoaC") == "" {
-		args = append([]string{"-" + args[0]}, args[1:]...)
-	}
-	opts, ops := scanArgs(args, tarSpec)
+	opts, ops := tarArgs(args)
 	archive, dir := "", ""
 	for _, o := range opts {
 		switch o.name {
@@ -775,6 +773,45 @@ func tarRead(args []string) (mode byte, out []fileRef) {
 		}
 	}
 	return mode, out
+}
+
+// tarArgs reads the arguments of tar, whose first word may be a cluster of
+// options without a dash.
+func tarArgs(args []string) ([]opt, []string) {
+	if len(args) > 0 && args[0] != "" && args[0][0] != '-' && strings.Trim(args[0], "AcdrtuxzjJZvfpkhPSWOoaC") == "" {
+		args = append([]string{"-" + args[0]}, args[1:]...)
+	}
+	return scanArgs(args, tarSpec)
+}
+
+// tarMembers is the files a tar that writes an archive is given, each read
+// from the directory that the last -C before it names, as tar does; nil
+// for a tar that unpacks or lists.
+func tarMembers(args []string) []string {
+	if mode, _ := tarRead(args); mode != 'c' {
+		return nil
+	}
+	opts, ops := tarArgs(args)
+	out := make([]string, 0, len(ops))
+	dir := ""
+	for i, o := range ops {
+		for len(opts) > 0 && opts[0].before <= i {
+			if (opts[0].name == "-C" || opts[0].name == "--directory") && opts[0].hasVal {
+				// Each -C is read from where the one before it led.
+				if d := opts[0].val; dir != "" && d != "" && strings.IndexByte("/~$", d[0]) < 0 {
+					dir = joinDir(dir, d)
+				} else {
+					dir = d
+				}
+			}
+			opts = opts[1:]
+		}
+		if dir != "" && o != "" && strings.IndexByte("/~$", o[0]) < 0 {
+			o = joinDir(dir, o)
+		}
+		out = append(out, o)
+	}
+	return out
 }
 
 // interpreterRefs reads a shell or interpreter: code given on the command
