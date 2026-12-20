@@ -3,5 +3,20 @@ post_install() {
 }
 
 post_remove() {
-  echo '/var/lib/orangebox, which holds the log and its key, was left in place.'
+  cat <<'MSG'
+pacman stops and disables no units. If orangeboxd ran, stop it and remove
+the links that enabled it:
+  sudo systemctl stop orangeboxd.service orangeboxd.socket orangeboxd-alerts.socket
+  sudo systemctl disable orangeboxd.service orangeboxd.socket orangeboxd-alerts.socket
+disable reports the units as missing and removes their links all the same.
+In each desktop session that ran the notifier:
+  systemctl --user stop orangebox-notify.service
+  systemctl --user disable orangebox-notify.service
+Left in place:
+  /var/lib/orangebox, which holds the log and its key
+  /etc/orangebox/config.toml.pacsave if the configuration was changed, and
+  any rules in /etc/orangebox/rules.d
+  the orangebox user and group: sudo userdel orangebox, then
+  sudo groupdel orangebox if the group remains
+MSG
 }
