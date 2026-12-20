@@ -25,6 +25,8 @@ func TestDefaultsMatchSpec(t *testing.T) {
 		Desktop:          Desktop{MinSeverity: "high"},
 		Webhook:          Webhook{URL: "", MinSeverity: "high"},
 		DedupSeconds:     60,
+
+		ManagedSettingsPath: "/etc/claude-code/managed-settings.d/50-orangebox.json",
 	}
 	if got := Default(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Default() = %+v\nwant        %+v", got, want)
@@ -59,6 +61,7 @@ response_max_bytes = 512
 message_max_bytes = 65536
 retention_days = 30
 dedup_seconds = 10
+managed_settings_path = "/srv/obx/managed/50-orangebox.json"
 
 [flood]
 events_per_second = 50
@@ -96,6 +99,8 @@ min_severity = "medium"
 		Desktop:          Desktop{MinSeverity: "critical"},
 		Webhook:          Webhook{URL: "https://hooks.example.com/obx", MinSeverity: "medium"},
 		DedupSeconds:     10,
+
+		ManagedSettingsPath: "/srv/obx/managed/50-orangebox.json",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load = %+v\nwant   %+v", got, want)
@@ -152,6 +157,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"dedup_seconds = -1\n",
 		"state_dir = \"relative/state\"\n",
 		"run_dir = \"\"\n",
+		"managed_settings_path = \"managed/50-orangebox.json\"\n",
 		"[flood]\nmax_conns_per_uid = 0\n",
 		"[storage]\nfloor_percent = 101\n",
 		"[desktop]\nmin_severity = \"urgent\"\n",
