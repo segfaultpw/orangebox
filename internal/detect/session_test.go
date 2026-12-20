@@ -419,6 +419,7 @@ func sessionRows() []sessRow {
 	fixRound3Rows(add)
 	fixRound4Rows(add)
 	fixRound5Rows(add)
+	scopeRows(add)
 	return rs
 }
 
@@ -1481,6 +1482,30 @@ func TestSessionIsLinear(t *testing.T) {
 				}
 			})
 		}
+	}
+	// Commands that each set sixteen variables and more: every one is read
+	// in a subshell, and what it set is put back, not written out again.
+	many := manyNames("a%d=1", " ") + " f=./deploy.sh"
+	for name, c := range map[string][3]string{
+		"recipe assignments":  {sessCWD + "/Makefile", "a:\n\t" + many + "\n\tbash $$f\n", "make"},
+		"recipe exports":      {sessCWD + "/Makefile", "a:\n\texport " + many + "\n\trm -rf $$a0/\n", "make"},
+		"recipe loops":        {sessCWD + "/Makefile", "a:\n\t" + manyNames("for a%d in 1; do :; done", "; ") + "\n", "make"},
+		"step assignments":    {sessCWD + "/Dockerfile", "RUN " + many + "\nRUN bash $f\n", "docker build ."},
+		"crontab assignments": {"/tmp/cron", "* * * * * " + many + "; bash $f\n", "crontab /tmp/cron"},
+	} {
+		t.Run("content "+name+" 250000", func(t *testing.T) {
+			s := newSessions(256, 2048)
+			s.observe(1, wrEv(sessCWD+"/deploy.sh", flagged), fullAnalysis)
+			text := strings.Repeat(c[1], 250_000/len(c[1]))
+			start := time.Now()
+			s.observe(2, wrEv(c[0], text), fullAnalysis)
+			fs := s.observe(3, shEv(c[2]), fullAnalysis)
+			took := time.Since(start)
+			t.Logf("%d bytes, %v, took %v", len(text), keys(pairs(fs)), took)
+			if took > bound {
+				t.Fatalf("took %v, bound %v", took, bound)
+			}
+		})
 	}
 	// A program text of quotes that never close, each escaped: a scan for
 	// the end of a string from every one of them reads the rest each time.

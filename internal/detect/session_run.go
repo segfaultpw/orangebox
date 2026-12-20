@@ -1220,7 +1220,7 @@ func (w *walk) shellEach(cmds []string, st *site, deep bool, drop map[string]boo
 			}
 		}
 		var g *group
-		whole, stateless, names := scope(cmd)
+		whole, stateless := scoped(cmd)
 		if whole {
 			for _, o := range groups {
 				if o.dir == dir {
@@ -1240,13 +1240,6 @@ func (w *walk) shellEach(cmds []string, st *site, deep bool, drop map[string]boo
 			// The line break keeps a comment at the end of the command
 			// from taking the parenthesis.
 			g.text.WriteString("( " + cmd + "\n)\n")
-			// The analysis keeps a variable past a subshell; the shell of
-			// the next command has none of this one's. A value that is
-			// not known takes the one that was set away, and a loop over
-			// nothing the words of a loop.
-			for _, n := range names {
-				g.text.WriteString(n + "=$(:); for " + n + " in; do :; done\n")
-			}
 		case *spent < maxEventLines:
 			*spent++
 			found = addStored(found, without(w.shellFound(cmd, deep, st, dir), drop))

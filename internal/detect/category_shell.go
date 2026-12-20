@@ -16,6 +16,12 @@ type catState struct {
 	vars map[string]string
 	// loops holds the word lists of the for loops seen so far.
 	loops map[string]loopWords
+	// shells holds the subshells the pipeline being read stands in, the
+	// outermost first, each with what it has set over vars and loops:
+	// that is put back when it ends, see enter. owners and ends are the
+	// Script's.
+	shells       []shellVars
+	owners, ends []int
 	// expand is how many more bytes variable expansion may produce; it
 	// keeps expansion linear in the layer.
 	expand int
@@ -151,6 +157,109 @@ func echoSubst(a string) (string, bool) {
 	return f[1], true
 }
 
+// shellVars is a subshell being read: its scope, and the values that the
+// variables and loop variables it set had before, in the order it set
+// them.
+type shellVars struct {
+	scope int
+	undo  []varUndo
+}
+
+// varUndo is the value a variable, or with loop a loop variable, had
+// before a subshell set it; had is false when it had none.
+type varUndo struct {
+	name  string
+	loop  bool
+	had   bool
+	val   string
+	words loopWords
+}
+
+// place gives cs the scopes of s, which its pipelines are then read in.
+func (cs *catState) place(s Script) {
+	cs.parents, cs.seeds, cs.owners, cs.ends = s.parents, s.seeds, s.owners, s.ends
+}
+
+// enter brings cs.shells in line with the scope of the pipeline about to
+// be read. A subshell that scope is not inside has ended: the variables
+// it set go back to what they were, the last set first. Bash gives a
+// subshell a copy of the variables of the shell around it, so what was set
+// before it is seen inside, and nothing set inside is seen after it. Each
+// scope is entered and left once, in the order the pipelines come, so the
+// work is linear in what was set.
+func (cs *catState) enter(scope int) {
+	if scope < 0 || scope >= len(cs.owners) || scope >= len(cs.parents) || len(cs.ends) != len(cs.owners) {
+		return
+	}
+	for n := len(cs.shells); n > 0; n-- {
+		top := &cs.shells[n-1]
+		if top.scope <= scope && scope <= cs.ends[top.scope] {
+			break
+		}
+		for i := len(top.undo) - 1; i >= 0; i-- {
+			u := &top.undo[i]
+			switch {
+			case u.loop && u.had:
+				cs.loops[u.name] = u.words
+			case u.loop:
+				delete(cs.loops, u.name)
+			case u.had:
+				cs.vars[u.name] = u.val
+			default:
+				delete(cs.vars, u.name)
+			}
+		}
+		cs.shells = cs.shells[:n-1]
+	}
+	top := 0
+	if n := len(cs.shells); n > 0 {
+		top = cs.shells[n-1].scope
+	}
+	// The subshells between the innermost one being read and scope, found
+	// from the inside out: an owner's number is at most its scope's and a
+	// parent's is lower, so this ends.
+	at := len(cs.shells)
+	for o := cs.owners[scope]; o > top && o < len(cs.parents); {
+		cs.shells = append(cs.shells, shellVars{scope: o})
+		up := cs.parents[o]
+		if up < 0 || up >= o {
+			break
+		}
+		o = cs.owners[up]
+	}
+	for i, j := at, len(cs.shells)-1; i < j; i, j = i+1, j-1 {
+		cs.shells[i], cs.shells[j] = cs.shells[j], cs.shells[i]
+	}
+}
+
+// saveVar notes the value of the variable name before the pipeline being
+// read sets it, when that pipeline stands in a subshell.
+func (cs *catState) saveVar(name string) {
+	n := len(cs.shells)
+	if n == 0 {
+		return
+	}
+	val, had := cs.vars[name]
+	cs.shells[n-1].undo = append(cs.shells[n-1].undo, varUndo{name: name, had: had, val: val})
+}
+
+// saveLoop notes the words of the loop variable name before a loop whose
+// body is the list scope sets it. It reports false for a loop in a
+// subshell that has ended, whose variable nothing read from here on sees.
+func (cs *catState) saveLoop(name string, scope int) bool {
+	if scope < 0 || scope >= len(cs.owners) || cs.owners[scope] == 0 {
+		return true
+	}
+	for i := len(cs.shells) - 1; i >= 0; i-- {
+		if sh := &cs.shells[i]; sh.scope == cs.owners[scope] {
+			words, had := cs.loops[name]
+			sh.undo = append(sh.undo, varUndo{name: name, loop: true, had: had, words: words})
+			return true
+		}
+	}
+	return false
+}
+
 // looped reports a variable that a for loop has set.
 func (cs *catState) looped(name string) bool {
 	_, ok := cs.loops[name]
@@ -159,6 +268,9 @@ func (cs *catState) looped(name string) bool {
 
 // loop records the word list of a for loop.
 func (cs *catState) loop(l loopVar) {
+	if !cs.saveLoop(l.name, l.scope) {
+		return
+	}
 	items := make([]string, 0, len(l.items))
 	size := len(l.items)
 	for _, it := range l.items {
@@ -317,7 +429,10 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 	}
 	cs.setBudgets(left)
 	for i := range views {
-		cs.assign(views[i].c)
+		// What a command run in a subshell of its own assigns ends with it.
+		if !views[i].c.sub {
+			cs.assign(views[i].c)
+		}
 	}
 	if placed && len(p) == 1 && !m.sub && !m.async {
 		switch views[0].base {
@@ -497,6 +612,7 @@ func (cs *catState) assign(c *Cmd) {
 		if !ok || strings.HasSuffix(name, "+") {
 			continue
 		}
+		cs.saveVar(name)
 		if strings.Contains(val, "$(") || strings.IndexByte(val, '`') >= 0 || len(val) > maxPathLen {
 			delete(cs.vars, name)
 			continue

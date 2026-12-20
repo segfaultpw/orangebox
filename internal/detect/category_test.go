@@ -1635,6 +1635,12 @@ func TestCategoryIsLinear(t *testing.T) {
 			"pattern classes":      orig("pkill -f '" + strings.Repeat("[[:a]", size/5) + "'"),
 			"long candidate dirs": orig("case $1 in a) cd /" + dir("a") + " ;; b) cd /" + dir("b") + " ;; c) cd /" + dir("c") +
 				" ;; esac; cat " + strings.Repeat("x ", size/2-1600)),
+			// Variables set in subshells, which are put back when each ends.
+			"subshell variables": orig(strings.Repeat("(a=b; c=$a); (for a in b; do :; done); a=c | cat; ", size/52)),
+			"nested subshells":   orig(strings.Repeat("(a=b; ", size/8) + ":" + strings.Repeat(")", size/8)),
+			"nested loops":       orig(strings.Repeat("(for a in b; do ", size/24) + ":" + strings.Repeat("; done)", size/24)),
+			"nested conditions":  orig("(" + strings.Repeat("if a; then ", size/24) + strings.Repeat("a=b; ", size/24) + strings.Repeat("fi; ", size/24) + ")"),
+			"one variable deep":  orig(strings.Repeat("(", size/12) + strings.Repeat("a=b; ", size/12) + strings.Repeat(")", size/12)),
 		}
 	}
 	type sized struct {

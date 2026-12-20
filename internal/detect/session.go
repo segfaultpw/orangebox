@@ -890,7 +890,8 @@ func (w *walk) shell(cmd string) {
 		if cs.ind == nil {
 			cs.ind = builtinIndicators
 		}
-		cs.parents, cs.seeds, cs.sess = sc.parents, sc.seeds, w
+		cs.sess = w
+		cs.place(sc)
 		if !w.raw {
 			cs.fail = w.fail
 		}

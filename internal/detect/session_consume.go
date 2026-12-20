@@ -258,20 +258,8 @@ func selfContained(cmd string) bool {
 // subshell, and one that is not complete is analysed alone, see
 // shellEach.
 func scoped(cmd string) (whole, stateless bool) {
-	whole, stateless, _ = scope(cmd)
-	return whole, stateless
-}
-
-// maxScopeNames bounds the variables of one command that are taken away
-// again after it.
-const maxScopeNames = 16
-
-// scope is scoped, with the variables the command sets or loops over:
-// the analysis keeps those past a subshell, so the reading of the
-// commands after it has to take them away, see shellEach.
-func scope(cmd string) (whole, stateless bool, names []string) {
 	if strings.HasSuffix(cmd, "\\") || strings.Contains(cmd, "<<") {
-		return false, false, nil
+		return false, false
 	}
 	first, _, _ := strings.Cut(strings.TrimLeft(cmd, " \t"), " ")
 	if !strings.ContainsAny(cmd, "'\"`$(){}\\|&;\n#") && !reservedWords[first] {
@@ -281,39 +269,30 @@ func scope(cmd string) (whole, stateless bool, names []string) {
 		_, wraps := precommands[baseName(first)]
 		if !strings.Contains(cmd, "cd") && !strings.Contains(cmd, "pushd") && !strings.Contains(cmd, "popd") &&
 			(strings.IndexByte(cmd, '=') < 0 || strings.IndexByte(first, '=') < 0 && !wraps && !declarations[first]) {
-			return true, true, nil
+			return true, true
 		}
 	}
 	if len(cmd) > maxFileText {
-		return false, false, nil
+		return false, false
 	}
 	s, ok := parseRecovered(cmd)
 	if !ok {
-		return false, false, nil
+		return false, false
 	}
-	stateless = true
-	name := func(n string) {
-		if stateless = false; len(names) < maxScopeNames && isAssignment(n+"=") {
-			names = append(names, n)
-		}
-	}
-	for _, l := range s.loops {
-		name(l.name)
+	if len(s.loops) > 0 {
+		return true, false
 	}
 	for _, p := range s.Pipelines {
 		for i := range p {
 			switch b := baseName(p[i].Name); {
 			case b == "cd" || b == "pushd" || b == "popd":
-				stateless = false
-			case b == "" || declarations[b]:
-				for _, a := range p[i].Assigns {
-					n, _, _ := strings.Cut(a, "=")
-					name(strings.TrimSuffix(n, "+"))
-				}
+				return true, false
+			case len(p[i].Assigns) > 0 && (b == "" || declarations[b]):
+				return true, false
 			}
 		}
 	}
-	return true, stateless, names
+	return true, true
 }
 
 // afterUser is cmd without its first word when that word may be the user

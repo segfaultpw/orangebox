@@ -178,7 +178,8 @@ func categoryInto(rs *rules, l Layer, s Script, ind *indicators, fail failFunc) 
 		return
 	}
 	cs := newCatState(rs, ind, len(l.Text))
-	cs.parents, cs.seeds, cs.fail = s.parents, s.seeds, fail
+	cs.fail = fail
+	cs.place(s)
 	cs.read(s)
 	runFamily(fail, familyHooks, "", func() { rs.hookSwitch(l.Text, cs.settingsWrite || cs.claudeConfig) })
 }
@@ -192,13 +193,14 @@ func (cs *catState) read(s Script) {
 			cs.join(joins[0])
 			joins = joins[1:]
 		}
-		for len(loops) > 0 && loops[0].at <= i {
-			cs.loop(loops[0])
-			loops = loops[1:]
-		}
 		var m pipeMeta
 		if placed {
 			m = s.meta[i]
+			cs.enter(m.scope)
+		}
+		for len(loops) > 0 && loops[0].at <= i {
+			cs.loop(loops[0])
+			loops = loops[1:]
 		}
 		cs.pipeline(p, m, placed)
 	}

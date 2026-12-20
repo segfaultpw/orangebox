@@ -36,6 +36,14 @@ type Script struct {
 	// another, in order: after esac the shell may be wherever an item left
 	// it.
 	joins []scopeJoin
+	// owners gives, for each list scope, the innermost scope around it, or
+	// itself, that bash runs in a subshell: a subshell, a substitution, a
+	// list run in the background or as a coprocess, or a compound command
+	// that is a stage of a pipeline other than the last. The variables set
+	// there end with it. 0, the top level, stands for none. ends gives the
+	// last scope opened inside each scope: scopes are numbered in the order
+	// they open, so those inside one are the numbers up to that.
+	owners, ends []int
 }
 
 // scopeJoin says that from pipeline at on, scope into may also be in any
@@ -61,11 +69,14 @@ type pipeMeta struct {
 }
 
 // loopVar is a for loop: its variable, the words it takes, as written
-// after quote removal, and the index of the first pipeline the loop holds.
+// after quote removal, the index of the first pipeline the loop holds, and
+// the scope of its body, which says in which subshell, if any, the
+// variable is set.
 type loopVar struct {
 	name  string
 	items []string
 	at    int
+	scope int
 }
 
 // Cmd is one simple command.
@@ -103,6 +114,10 @@ type Cmd struct {
 	// doc describes standard input when it is a here-document, a
 	// here-string or a process substitution read through <.
 	doc wordInfo
+	// sub: bash runs the command in a subshell of its own, as a stage of
+	// its pipeline other than the last, in the background, as a coprocess
+	// or as the one command of ( ). What it assigns ends with it.
+	sub bool
 }
 
 // Redirect is a redirection. Op is the operator with its file descriptor
@@ -180,9 +195,13 @@ func parseTree(src string, r *run) (Script, bool) {
 	if err != nil {
 		return Script{}, false
 	}
-	b := &builder{src: src, r: r, vars: map[string]wordInfo{}, parents: []int{-1}, seeds: [][]int{nil}}
+	b := &builder{src: src, r: r, vars: map[string]wordInfo{}, parents: []int{-1}, seeds: [][]int{nil}, owners: []int{0}, ends: []int{0}}
 	b.stmts(f.Stmts)
-	return Script{Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta, parents: b.parents, seeds: b.seeds, joins: b.joins}, true
+	b.ends[0] = b.scopes
+	return Script{
+		Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta, parents: b.parents, seeds: b.seeds, joins: b.joins,
+		owners: b.owners, ends: b.ends,
+	}, true
 }
 
 // builder turns a syntax tree into a Script.
@@ -201,6 +220,8 @@ type builder struct {
 	parents []int
 	seeds   [][]int
 	joins   []scopeJoin
+	owners  []int
+	ends    []int
 	// scope is the list being read, scopes the number handed out so far;
 	// orRight, sub and async describe the pipeline being read, see
 	// pipeMeta.
@@ -208,15 +229,39 @@ type builder struct {
 	orRight, sub, async bool
 }
 
-// enter reads f in a list scope of its own.
-func (b *builder) enter(f func()) {
+// enter reads f in a list scope of its own. shell says bash runs the list
+// in a subshell, see Script.owners.
+func (b *builder) enter(shell bool, f func()) {
 	saved := b.scope
 	b.scopes++
-	b.scope = b.scopes
+	n := b.scopes
+	b.scope = n
 	b.parents = append(b.parents, saved)
 	b.seeds = append(b.seeds, nil)
+	owner := b.owners[saved]
+	if shell {
+		owner = n
+	}
+	b.owners = append(b.owners, owner)
+	b.ends = append(b.ends, n)
 	f()
+	b.ends[n] = b.scopes
 	b.scope = saved
+}
+
+// subshell reads f, which appends the commands of a stage to p, in a
+// subshell scope, and marks the commands it added as run there.
+func (b *builder) subshell(p []Cmd, f func([]Cmd) []Cmd) []Cmd {
+	n := len(p)
+	b.enter(true, func() { p = f(p) })
+	markSub(p[min(n, len(p)):])
+	return p
+}
+
+func markSub(cmds []Cmd) {
+	for i := range cmds {
+		cmds[i].sub = true
+	}
 }
 
 // gather hands out a scope that holds no pipeline and stands for the
@@ -225,6 +270,8 @@ func (b *builder) gather(from ...int) int {
 	b.scopes++
 	b.parents = append(b.parents, b.scope)
 	b.seeds = append(b.seeds, from)
+	b.owners = append(b.owners, b.owners[b.scope])
+	b.ends = append(b.ends, b.scopes)
 	return b.scopes
 }
 
@@ -242,9 +289,9 @@ func (b *builder) stmt(s *syntax.Stmt) {
 	if detached {
 		// The lists inside run in a subshell: { cd /; x; } & and
 		// cd / && x & leave the directory of what follows alone.
-		b.enter(func() { p = b.stage(s, nil, false) })
+		p = b.subshell(nil, func(p []Cmd) []Cmd { return b.stage(s, p, false, true) })
 	} else {
-		p = b.stage(s, nil, false)
+		p = b.stage(s, nil, false, true)
 	}
 	m := pipeMeta{scope: b.scope, orRight: b.orRight, sub: b.sub, async: b.async || detached}
 	b.sub, b.async = sub, async
@@ -283,8 +330,9 @@ func flows(p []Cmd) (decoded, fetched bool) {
 }
 
 // stage appends the commands of s to the pipeline p. piped reports that s
-// is a stage of a pipeline with more than one stage.
-func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
+// is a stage of a pipeline with more than one stage, and last that no
+// stage follows it: every other stage runs in a subshell.
+func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped, last bool) []Cmd {
 	switch c := s.Cmd.(type) {
 	case nil:
 		if len(s.Redirs) > 0 {
@@ -298,8 +346,10 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 		p = append(p, b.decl(c, s.Redirs))
 	case *syntax.BinaryCmd:
 		if c.Op == syntax.Pipe || c.Op == syntax.PipeAll {
-			p = b.stage(c.X, p, true)
-			return b.stage(c.Y, p, true)
+			n := len(p)
+			p = b.stage(c.X, p, true, false)
+			markSub(p[min(n, len(p)):])
+			return b.stage(c.Y, p, true, last)
 		}
 		b.stmt(c.X)
 		if c.Op == syntax.OrStmt {
@@ -312,39 +362,41 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 		}
 	case *syntax.Block:
 		if piped {
-			// A pipeline stage runs in a subshell.
-			b.enter(func() { p = b.group(s, c.Stmts, p, piped) })
+			// A pipeline stage has a working directory of its own.
+			b.enter(!last, func() { p = b.group(s, c.Stmts, p, piped, last) })
 		} else {
-			p = b.group(s, c.Stmts, p, piped)
+			p = b.group(s, c.Stmts, p, piped, last)
 		}
 	case *syntax.Subshell:
 		// A one-command subshell takes its command's place in the pipeline,
 		// so the pipeline is marked; the lists inside get a scope of their
 		// own either way.
 		b.sub = b.sub || len(c.Stmts) == 1
-		b.enter(func() { p = b.group(s, c.Stmts, p, piped) })
+		p = b.subshell(p, func(p []Cmd) []Cmd { return b.group(s, c.Stmts, p, piped, last) })
 	case *syntax.TimeClause:
 		if c.Stmt != nil {
-			p = b.stage(c.Stmt, p, piped)
+			p = b.stage(c.Stmt, p, piped, last)
 		}
 	case *syntax.CoprocClause:
 		b.async = true
 		if c.Stmt != nil {
-			b.enter(func() { p = b.stage(c.Stmt, p, piped) })
+			p = b.subshell(p, func(p []Cmd) []Cmd { return b.stage(c.Stmt, p, piped, last) })
 		}
 	case *syntax.CaseClause:
 		if piped {
-			// A pipeline stage runs in a subshell.
-			b.enter(func() { b.caseClause(c) })
+			// A pipeline stage has a working directory of its own.
+			b.enter(!last, func() { b.caseClause(c) })
 		} else {
 			b.caseClause(c)
 		}
 		p = b.opaque(s, p, piped)
 	default:
-		if f, ok := c.(*syntax.ForClause); ok {
-			b.loop(f)
-		}
-		b.enter(func() { b.nested(c) })
+		b.enter(piped && !last, func() {
+			if f, ok := c.(*syntax.ForClause); ok {
+				b.loop(f)
+			}
+			b.nested(c)
+		})
 		p = b.opaque(s, p, piped)
 	}
 	return p
@@ -360,14 +412,14 @@ func (b *builder) caseClause(c *syntax.CaseClause) {
 	outer := b.scope
 	// 0 is the top level, never one of these scopes, and stands for none.
 	left := 0
-	b.enter(func() {
+	b.enter(false, func() {
 		b.nested(c.Word)
 		entry := b.scope
 		resumed, prev := 0, 0
 		through := false
 		for _, it := range c.Items {
 			item := 0
-			b.enter(func() {
+			b.enter(false, func() {
 				item = b.scope
 				from := []int{entry}
 				if resumed != 0 {
@@ -413,7 +465,7 @@ func (b *builder) loop(f *syntax.ForClause) {
 	if !ok || it.Name == nil {
 		return
 	}
-	lv := loopVar{name: it.Name.Value, at: len(b.out)}
+	lv := loopVar{name: it.Name.Value, at: len(b.out), scope: b.scope}
 	for _, w := range it.Items {
 		var sb strings.Builder
 		b.render(&sb, w.Parts, quoteNone)
@@ -424,13 +476,13 @@ func (b *builder) loop(f *syntax.ForClause) {
 
 // group handles { ...; } and ( ... ). A group of one statement takes that
 // statement's place, so "x | (sh)" is a pipeline into sh.
-func (b *builder) group(s *syntax.Stmt, inner []*syntax.Stmt, p []Cmd, piped bool) []Cmd {
+func (b *builder) group(s *syntax.Stmt, inner []*syntax.Stmt, p []Cmd, piped, last bool) []Cmd {
 	if len(inner) != 1 {
 		b.stmts(inner)
 		return b.opaque(s, p, piped)
 	}
 	n := len(p)
-	p = b.stage(inner[0], p, piped)
+	p = b.stage(inner[0], p, piped, last)
 	if len(p) == n {
 		return b.opaque(s, p, piped)
 	}
@@ -779,7 +831,7 @@ func (b *builder) substs(n syntax.Node) wordInfo {
 // reports whether one of them runs a decoder or a network fetcher.
 func (b *builder) substitution(ss []*syntax.Stmt) wordInfo {
 	dec, fetch := b.decoders, b.fetchers
-	b.enter(func() { b.stmts(ss) })
+	b.enter(true, func() { b.stmts(ss) })
 	return wordInfo{decoded: b.decoders > dec, fetched: b.fetchers > fetch}
 }
 
@@ -893,6 +945,8 @@ func tokenScript(src string, r *run) Script {
 		for _, c := range p {
 			cmds = append(cmds, ts.cmd(c))
 		}
+		// Every stage but the last runs in a subshell.
+		markSub(cmds[:max(len(cmds)-1, 0)])
 		ts.decoding = append(ts.decoding, ts.decoding[len(ts.decoding)-1])
 		ts.fetching = append(ts.fetching, ts.fetching[len(ts.fetching)-1])
 		dec, fetch := flows(cmds)
