@@ -214,7 +214,7 @@ func confirmRekey(fl *follower, next seal.Key, sigs <-chan os.Signal, stdout, st
 	if h.nextSeq != 0 {
 		first = fmt.Sprintf("New verification key. Keep the old key too: it verifies entries before seq %d.", h.nextSeq)
 	}
-	first += "\n\"orangebox verify\" takes the keys in any order."
+	first += "\nGive verify every key you hold for this log, in any order."
 	code := printKey(first+"\n\n"+keyBlock(next), stdout, stderr)
 	var warning string
 	switch {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
@@ -33,10 +34,14 @@ const (
 	// maxCheckpoints bounds checkpoint memory; past it every other key is
 	// dropped and the spacing doubles.
 	maxCheckpoints = 1 << 16
-	// noteWindow is how many entries after a rekey entry a finding of
-	// orangeboxd can account for a rekey that did not take effect. The
-	// daemon records it at its next start, a few entries on.
+	// noteWindow is how many entries after a rekey entry are searched for
+	// the finding in which orangeboxd records that the rekey did not take
+	// effect. The daemon writes it at its next start, a few entries on.
 	noteWindow = 16
+	// firstChainBase is the seq the first chain's root seals. A log pruned
+	// past a rekey entry starts in a chain with another base, which its
+	// segments do not record yet; newKeyChains takes the base for that.
+	firstChainBase = 1
 	// ruleRekeyRejected is the daemon's rule for a key it did not use. The
 	// daemon package cannot be imported here: its tests use this package.
 	ruleRekeyRejected = "rekey-rejected"
@@ -51,7 +56,9 @@ type Options struct {
 	Dir string
 	// Roots are the chain roots, the one from init and one for each rekey,
 	// in any order: each chain is matched to the root that verifies it. A
-	// root that matches no chain is ignored. With none, MACs are not checked.
+	// root that matches no chain is listed in Report.UnusedRoots. With
+	// none, MACs are not checked. A log whose history was pruned past a
+	// rekey entry starts in a chain whose root cannot be matched yet.
 	Roots     []seal.Key
 	Heartbeat time.Duration    // DefaultHeartbeat when zero or negative
 	Now       func() time.Time // time.Now when nil
@@ -125,8 +132,9 @@ type KeyChain struct {
 	BadSeq uint64
 	// NotedSeq is the finding entry in which orangeboxd recorded that the
 	// rekey before the chain did not take effect, or 0. It is looked for in
-	// the noteWindow entries after the rekey entry. Such an entry cannot be
-	// forged without failing a MAC check itself.
+	// the noteWindow entries after the rekey entry. Whoever holds the
+	// chain's current key can write such an entry, so it explains a
+	// ChainContinued and never excuses it.
 	NotedSeq uint64
 }
 
@@ -134,7 +142,7 @@ type KeyChain struct {
 //
 // The flags and counts (ChainOK, BreakCount, MACOK, BadMACCount,
 // SeqZeroEntries, ClockStepCount, KeyChainCount, MACUncheckedFrom,
-// RekeyUnexplained) are authoritative. A seq field is 0 when
+// RekeyNotInEffect, UnusedRoots) are authoritative. A seq field is 0 when
 // there is nothing to name: ChainBreakSeq is 0 when the first break has no
 // usable seq (see Break). MACBadSeq is never 0 when BadMACCount is not,
 // because entries with seq 0 are chain breaks and are not MAC-checked.
@@ -158,18 +166,23 @@ type Report struct {
 	BadMACs     []uint64
 	BadMACCount uint64
 	// MACUncheckedFrom is the start of the first chain that none of
-	// Options.Roots verifies, or 0. Only that chain is unchecked: the chains
-	// after it are matched to the roots again.
+	// Options.Roots verifies, or 0: its root was not given, or its entries
+	// were rewritten from its start on, which looks the same. Only that
+	// chain is unchecked: the chains after it are matched to the roots
+	// again.
 	MACUncheckedFrom uint64
 	// KeyChains lists the key chains, the first ones up to a limit, and
 	// KeyChainCount counts all of them. A chain is ChainBad exactly when
 	// one of the BadMACs is in it.
 	KeyChains     []KeyChain
 	KeyChainCount uint64
-	// RekeyUnexplained is the seq of the first rekey entry that did not
-	// take effect (the chain after it is ChainContinued) without a finding
-	// of orangeboxd that accounts for it, or 0.
-	RekeyUnexplained uint64
+	// UnusedRoots are the indexes in Options.Roots of the roots that verify
+	// no chain, in the order given. Copies of a root that does are left
+	// out.
+	UnusedRoots []int
+	// RekeyNotInEffect is the seq of the first rekey entry that did not
+	// take effect (the chain after it is ChainContinued), or 0.
+	RekeyNotInEffect uint64
 	// MACBudgetExhaustedAt is the seq at which MaxRatchet ran out and MAC
 	// checking stopped, or 0. MACBudgetReason explains it.
 	MACBudgetExhaustedAt uint64
@@ -184,12 +197,16 @@ type Report struct {
 	Rekeys         []uint64 // seqs of rekey entries
 }
 
-// OK reports whether the chain holds and, when MACs were checked, no key
-// chain is ChainBad and the MaxRatchet budget sufficed. A chain that no
-// supplied root verifies is unchecked, not bad, and does not fail OK;
-// MACUncheckedFrom and RekeyUnexplained are for the caller to judge.
+// OK reports whether the chain holds and, when MACs were checked, every
+// key chain verifies under one of the roots within the MaxRatchet budget:
+// none is ChainBad and none is ChainUnchecked.
+//
+// OK is about the entries the log holds. A caller that was given every key
+// of the log must also check UnusedRoots: a root that verifies nothing is
+// what a log cut back to before that root's rekey leaves. RekeyNotInEffect
+// is for the caller to judge as well.
 func (r Report) OK() bool {
-	return r.ChainOK && (!r.MACChecked || (r.MACOK && r.MACBudgetExhaustedAt == 0))
+	return r.ChainOK && (!r.MACChecked || (r.MACOK && r.MACUncheckedFrom == 0 && r.MACBudgetExhaustedAt == 0))
 }
 
 // Run verifies the log in o.Dir. Damage and tampering are described in the
@@ -212,7 +229,7 @@ func Run(o Options) (Report, error) {
 	}
 	v := &verifier{maxPause: 3 * hb, r: Report{ChainOK: true}}
 	if len(o.Roots) > 0 {
-		v.mac = newKeyChains(o.Roots, budget, &v.r)
+		v.mac = newKeyChains(o.Roots, firstChainBase, budget, &v.r)
 		v.r.MACChecked = true
 	}
 	for rec, err := range store.Read(o.Dir) {
@@ -362,8 +379,11 @@ func (v *verifier) observeTime(b entry.Body, ts time.Time) {
 // verified one are then bad. The previous chain's key, ratcheted on, is
 // tried as well: when it verifies, the rekey did not take effect.
 type keyChains struct {
-	r      *Report
-	roots  []seal.Key
+	r     *Report
+	roots []seal.Key
+	// same[i] is the first root equal to roots[i]; a root is tried and
+	// marked used under that index only.
+	same   []int
 	used   []bool
 	budget *ratchetBudget
 
@@ -386,7 +406,6 @@ type keyChain struct {
 	rekey uint64
 	// window counts down the entries after the rekey entry.
 	window int
-	closed bool
 
 	// m is the ratchet of the root that verified an entry; until then
 	// cands are the ratchets still in the trial.
@@ -419,14 +438,21 @@ func (p *pendingSeqs) add(seq uint64) {
 	}
 }
 
-func newKeyChains(roots []seal.Key, budget uint64, r *Report) *keyChains {
-	return &keyChains{
+// newKeyChains checks with roots a log whose first chain starts at seq
+// firstBase.
+func newKeyChains(roots []seal.Key, firstBase, budget uint64, r *Report) *keyChains {
+	k := &keyChains{
 		r:        r,
 		roots:    roots,
+		same:     make([]int, len(roots)),
 		used:     make([]bool, len(roots)),
 		budget:   &ratchetBudget{left: budget, total: budget},
-		nextBase: 1,
+		nextBase: firstBase,
 	}
+	for i, root := range roots {
+		k.same[i] = slices.Index(roots, root)
+	}
+	return k
 }
 
 func (k *keyChains) entry(rec store.Record) {
@@ -467,7 +493,7 @@ func (k *keyChains) open(seq uint64) {
 		k.windows = append(k.windows, c)
 	}
 	for i, root := range k.roots {
-		if !k.used[i] {
+		if k.same[i] == i && !k.used[i] {
 			c.cands = append(c.cands, candidate{root: i, m: newRatchet(root, k.nextBase, !first, k.budget)})
 		}
 	}
@@ -579,7 +605,7 @@ func (k *keyChains) close() {
 		if c.idx >= 0 {
 			k.r.KeyChains = k.r.KeyChains[:c.idx]
 		}
-		c.idx, c.closed = -1, true
+		c.idx = -1
 		return
 	}
 	if c.m == nil {
@@ -597,15 +623,17 @@ func (k *keyChains) close() {
 		}
 	case c.continued:
 		c.State = ChainContinued
+		if k.r.RekeyNotInEffect == 0 {
+			k.r.RekeyNotInEffect = c.rekey
+		}
 	default:
 		c.State = ChainVerified
 	}
-	c.closed = true
 	k.settle(c)
 }
 
-// note looks at an entry for a finding that accounts for one of the last
-// rekeys, and moves their windows on.
+// note looks at an entry for a finding about one of the last rekeys, and
+// moves their windows on.
 func (k *keyChains) note(rec store.Record) {
 	if len(k.windows) == 0 {
 		return
@@ -630,26 +658,23 @@ func (k *keyChains) note(rec store.Record) {
 	k.windows = open
 }
 
-// settle writes c to the report. Whether a rekey that did not take effect
-// is unexplained is known once the chain is closed and its window is over.
+// settle writes c to the report.
 func (k *keyChains) settle(c *keyChain) {
 	if c.idx >= 0 {
 		k.r.KeyChains[c.idx] = c.KeyChain
 	}
-	if c.closed && c.window <= 0 && c.State == ChainContinued && c.NotedSeq == 0 &&
-		(k.r.RekeyUnexplained == 0 || c.rekey < k.r.RekeyUnexplained) {
-		k.r.RekeyUnexplained = c.rekey
-	}
 }
 
-// finish closes what the end of the log leaves open.
+// finish closes what the end of the log leaves open and lists the roots
+// that verified nothing.
 func (k *keyChains) finish() {
 	k.close()
-	for _, c := range k.windows {
-		c.window = 0
-		k.settle(c)
-	}
 	k.windows = nil
+	for i := range k.roots {
+		if !k.used[k.same[i]] {
+			k.r.UnusedRoots = append(k.r.UnusedRoots, i)
+		}
+	}
 }
 
 type keyResult int

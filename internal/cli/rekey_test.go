@@ -104,7 +104,7 @@ func assertGone(t *testing.T, path string) {
 
 func wantRekeyBlock(k seal.Key, before uint64) string {
 	return fmt.Sprintf("New verification key. Keep the old key too: it verifies entries before seq %d.\n", before) +
-		"\"orangebox verify\" takes the keys in any order.\n\n" + keyBlock(k)
+		"Give verify every key you hold for this log, in any order.\n\n" + keyBlock(k)
 }
 
 func TestRekeyRefusesWithoutRoot(t *testing.T) {
@@ -277,7 +277,7 @@ func TestRekeyInterruptDuringConfirmEndsTheWait(t *testing.T) {
 	if took := time.Since(start); took > 3*time.Second {
 		t.Fatalf("rekey took %v after the interrupt", took)
 	}
-	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\n\"orangebox verify\" takes the keys in any order.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
+	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\nGive verify every key you hold for this log, in any order.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
 	}
 	want := "orangebox: interrupted before the log showed whether orangeboxd recorded the rekey; it took the new key. Keep the key above anyway: " +
@@ -367,7 +367,7 @@ func TestRekeyTakenButNotRecordedStillPrintsKey(t *testing.T) {
 		}
 	})
 	code, out, errs := runAdmin(sys, r.args()...)
-	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\n\"orangebox verify\" takes the keys in any order.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
+	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\nGive verify every key you hold for this log, in any order.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
 	}
 	want := "orangebox: orangeboxd took the new key but recorded no rekey within 300ms. Keep the key above anyway: " +

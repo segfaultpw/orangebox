@@ -260,7 +260,7 @@ func TestSessionCorrelationEndToEnd(t *testing.T) {
 	}
 	assertSeqsContinuous(t, recs)
 	rep := i.Verify()
-	if !rep.OK() || !rep.MACChecked || rep.Entries != uint64(len(recs)) {
+	if !rep.OK() || !rep.MACChecked || rep.MACUncheckedFrom != 0 || rep.Entries != uint64(len(recs)) {
 		t.Fatalf("verify: ok %v, macs checked %v, %d entries of %d", rep.OK(), rep.MACChecked, rep.Entries, len(recs))
 	}
 }

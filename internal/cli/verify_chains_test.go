@@ -16,13 +16,9 @@ import (
 
 func TestVerifyTakesKeysInAnyOrder(t *testing.T) {
 	l, next, _ := rekeyedLog(t)
-	unrelated, err := seal.NewRoot()
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, keys := range [][]string{
 		{seal.EncodeRoot(next), seal.EncodeRoot(l.root)},
-		{seal.EncodeRoot(unrelated), seal.EncodeRoot(next), seal.EncodeRoot(l.root)},
+		{seal.EncodeRoot(next), seal.EncodeRoot(next), seal.EncodeRoot(l.root)},
 	} {
 		code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, keys...)}, nil)
 		want := "Key chains:  seq 1 to 2: verified\n             seq 3 to 3: verified\n"
@@ -33,7 +29,8 @@ func TestVerifyTakesKeysInAnyOrder(t *testing.T) {
 }
 
 // TestVerifyMissingKeyCostsOnlyItsChain: with the new key alone the chain
-// before the rekey is unchecked, not bad, and the chain after it verifies.
+// before the rekey is not verified, which fails, and the chain after it
+// verifies.
 func TestVerifyMissingKeyCostsOnlyItsChain(t *testing.T) {
 	l, next, _ := rekeyedLog(t)
 	code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(next))}, nil)
@@ -42,15 +39,15 @@ func TestVerifyMissingKeyCostsOnlyItsChain(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Signatures:  FAILED using key from ",
-		"             signatures from seq 1 to 2 could not be checked: no key given matches them\n",
-		"Key chains:  seq 1 to 2: not checked, no key given matches\n             seq 3 to 3: verified\n",
+		"             entries 1 to 2 do not verify with any key given: either their key is missing, or they were altered.\n",
+		"Key chains:  seq 1 to 2: not verified by any key given\n             seq 3 to 3: verified\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output lacks %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "not verify") || strings.Contains(out, "bad: seq") {
-		t.Fatalf("entries are reported bad for a key that was not given:\n%s", out)
+	if strings.Contains(out, "entries do not verify, the first") || strings.Contains(out, "bad: seq") || strings.Contains(out, "matches nothing") {
+		t.Fatalf("entries are reported bad, or a key unmatched, for a key that was not given:\n%s", out)
 	}
 
 	// One chain and a key that is not its key.
@@ -59,7 +56,9 @@ func TestVerifyMissingKeyCostsOnlyItsChain(t *testing.T) {
 	single.event(event.Event{SessionID: "s1", Event: event.Stop}, "")
 	single.close()
 	code, out, _ = runMain([]string{"verify", "--dir", single.dir, "--key-file", keyFile(t, seal.EncodeRoot(next))}, nil)
-	if code != 1 || !strings.Contains(out, "             signatures from seq 1 to 2 could not be checked: no key given matches them\n") ||
+	if code != 1 || !strings.Contains(out, "             entries 1 to 2 do not verify with any key given: either their key is missing, or they were altered.\n"+
+		"             1 of the keys given matches nothing in this log.\n"+
+		"             key number 1 matches nothing in this log: the log may have been cut back to before that key's rekey, or the key belongs to another log.\n") ||
 		strings.Contains(out, "Key chains:") || strings.Contains(out, "rekeyed") {
 		t.Fatalf("a wrong key for a log with one chain: %d\n%s", code, out)
 	}
@@ -93,33 +92,9 @@ func lostKeyLog(t *testing.T, noted bool) *testLog {
 	return l
 }
 
-func TestVerifyRekeyThatDidNotTakeEffect(t *testing.T) {
-	l := lostKeyLog(t, true)
-	code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root))}, nil)
-	want := "Signatures:  OK (5 entries) using key from "
-	chains := "Key chains:  seq 1 to 2: verified\n" +
-		"             seq 3 to 5: verified with the previous key: the rekey at seq 2 did not take effect, which orangeboxd recorded at seq 4\n"
-	if code != 0 || errs != "" || !strings.Contains(out, want) || !strings.Contains(out, chains) {
-		t.Fatalf("a rekey the daemon recorded as not in effect: %d %q\n%s", code, errs, out)
-	}
-
-	l = lostKeyLog(t, false)
-	code, out, errs = runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root))}, nil)
-	if code != 1 || errs != "" {
-		t.Fatalf("a rekey that did not take effect with no finding about it: %d %q\n%s", code, errs, out)
-	}
-	for _, want := range []string{
-		"Signatures:  FAILED using key from ",
-		"             the rekey at seq 2 did not take effect: the entries after it are sealed with the previous key, and orangeboxd recorded no finding about it in the 16 entries that follow\n",
-		"Key chains:  seq 1 to 2: verified\n" +
-			"             seq 3 to 4: verified with the previous key: the rekey at seq 2 did not take effect, and orangeboxd recorded no finding about it\n",
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("output lacks %q:\n%s", want, out)
-		}
-	}
-}
-
+// TestVerifyPromptsAgainWhenNoChainMatches: the prompt says what does not
+// verify without calling a key missing. Every key entered counts: one that
+// matches nothing fails the run even when a later one is right.
 func TestVerifyPromptsAgainWhenNoChainMatches(t *testing.T) {
 	l := newTestLog(t)
 	l.event(event.Event{SessionID: "s1", Event: event.Prompt}, "")
@@ -130,12 +105,14 @@ func TestVerifyPromptsAgainWhenNoChainMatches(t *testing.T) {
 	}
 	asked := fakeTerminal(t, seal.EncodeRoot(wrong), seal.EncodeRoot(wrong), seal.EncodeRoot(l.root))
 	code, out, errs := runMain([]string{"verify", "--dir", l.dir}, nil)
-	if code != 0 || *asked != 3 || !strings.Contains(out, "Signatures:  OK (1 entry) using 3 keys from prompt\n") {
+	if code != 1 || *asked != 3 || !strings.Contains(out, "Signatures:  FAILED using 3 keys from prompt\n             key number 1 matches nothing in this log: ") ||
+		strings.Contains(out, "do not verify") {
 		t.Fatalf("right key on the third prompt: %d asked %d\n%s\n%s", code, *asked, out, errs)
 	}
+	const ask = "Entries 1 to 1 do not verify with any key given: either their key is missing, or they were altered.\nAnother recovery code (Enter to stop): \n"
 	want := "Recovery code: \n" +
-		"No key given matches the entries from seq 1. Another recovery code (Enter to stop): \n" +
-		"That key matches no entries either. No key given matches the entries from seq 1. Another recovery code (Enter to stop): \n"
+		"That key matches nothing in this log. " + ask +
+		"That key matches nothing in this log. " + ask
 	if errs != want {
 		t.Fatalf("prompts %q, want %q", errs, want)
 	}
@@ -164,12 +141,12 @@ func TestWriteVerifyKeyChains(t *testing.T) {
 		"Signatures:  FAILED using 2 keys from k\n" +
 		"             2 entries do not verify, the first at seq 12\n" +
 		"             bad: seq 12, 13\n" +
-		"             signatures from seq 21 to 30 could not be checked: no key given matches them\n" +
-		"             signatures from seq 31 on could not be checked: the log was rekeyed and a key is missing (give every key; the order does not matter)\n" +
+		"             entries 21 to 30 do not verify with any key given: either their key is missing, or they were altered.\n" +
+		"             entries 31 to 40 do not verify with any key given: either their key is missing, or they were altered.\n" +
 		"Key chains:  seq 1 to 10: verified\n" +
 		"             seq 11 to 20: FAILED, the first bad entry is seq 12\n" +
-		"             seq 21 to 30: not checked, no key given matches\n" +
-		"             seq 31 to 40: not checked, no key given matches\n" +
+		"             seq 21 to 30: not verified by any key given\n" +
+		"             seq 31 to 40: not verified by any key given\n" +
 		"Gaps:        none\n" +
 		"Rekeys:      at seq 10, 20, 30\n" +
 		"Last entry:  just now\n"
@@ -186,7 +163,7 @@ func TestWriteVerifyKeyChains(t *testing.T) {
 		t.Fatalf("an unchecked chain past the listed ones exits %d", code)
 	}
 	for _, want := range []string{
-		"             signatures from seq 9,000 could not be checked: no key given matches the chain that starts there\n",
+		"             entries from seq 9,000 on do not verify with any key given: either their key is missing, or they were altered.\n",
 		"             seq 39 to 40: verified\n             and 983 more\n",
 	} {
 		if !strings.Contains(buf.String(), want) {
@@ -197,11 +174,28 @@ func TestWriteVerifyKeyChains(t *testing.T) {
 		t.Fatalf("more than %d chains listed:\n%s", listLimit, buf.String())
 	}
 
-	// A rekey that did not take effect fails the report whatever the list
-	// of chains holds.
+	// A rekey that did not take effect is a warning whatever the list of
+	// chains holds, and a failure wins over it.
 	buf.Reset()
-	unexplained := verify.Report{Entries: 5, FirstSeq: 1, ChainOK: true, MACChecked: true, MACOK: true, KeyChainCount: 1, RekeyUnexplained: 3, LastTS: t0}
-	if code := writeVerify(&buf, unexplained, "k", time.UTC, nil); code != 1 || !strings.Contains(buf.String(), "Signatures:  FAILED using k\n             the rekey at seq 3 did not take effect") {
-		t.Fatalf("unexplained rekey: %d\n%s", code, buf.String())
+	continued := verify.Report{Entries: 5, FirstSeq: 1, ChainOK: true, MACChecked: true, MACOK: true, KeyChainCount: 1, RekeyNotInEffect: 3, LastTS: t0}
+	if code := writeVerify(&buf, continued, "k", time.UTC, nil); code != 2 ||
+		!strings.Contains(buf.String(), "Signatures:  OK (5 entries) using k\n             the rekey at seq 3 did not take effect; the previous key continued\n") {
+		t.Fatalf("a rekey that did not take effect: %d\n%s", code, buf.String())
+	}
+	continued.UnusedRoots = []int{4}
+	buf.Reset()
+	if code := writeVerify(&buf, continued, "k", time.UTC, nil); code != 1 || !strings.Contains(buf.String(), "             key number 5 matches nothing in this log: ") {
+		t.Fatalf("an unmatched key with a rekey that did not take effect: %d\n%s", code, buf.String())
+	}
+
+	// Unmatched keys are listed up to a limit.
+	buf.Reset()
+	junk := verify.Report{Entries: 5, FirstSeq: 1, ChainOK: true, MACChecked: true, MACOK: true, KeyChainCount: 1, LastTS: t0}
+	for i := range 23 {
+		junk.UnusedRoots = append(junk.UnusedRoots, i+1)
+	}
+	if code := writeVerify(&buf, junk, "k", time.UTC, nil); code != 1 || strings.Count(buf.String(), "key number ") != listLimit ||
+		!strings.Contains(buf.String(), "             and 3 more keys match nothing in this log\n") {
+		t.Fatalf("23 unmatched keys: %d\n%s", code, buf.String())
 	}
 }

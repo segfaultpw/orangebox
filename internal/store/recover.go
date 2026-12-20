@@ -239,7 +239,8 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []Recov
 	incomplete := func(format string, args ...any) {
 		notes = append(notes, RecoveryNote{Rule: RuleRekeyIncomplete, Message: fmt.Sprintf(format, args...)})
 	}
-	const byHand = "but %s could not be removed (%v) and must be deleted by hand"
+	// Said as the running daemon says it of a removal that failed.
+	const byHand = "but %[1]s could not be removed (%[2]v); the daemon keeps retrying, and if this persists delete %[1]s in the state directory by hand"
 	abandon := func() {
 		const interrupted = "a rekey was interrupted before its entry was written; the old key stays in force"
 		if err := s.removeNextKey(); err != nil {
@@ -292,8 +293,8 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []Recov
 			}
 			havePending = havePending && pending >= st.Seq
 			if err := s.removeNextKey(); err != nil {
-				incomplete("a rekey was interrupted after its entry at seq %d was written; the new key seals the entries from seq %d, "+byHand+
-					": until it is gone, whoever can read it can derive every key of the new chain", side.st.Seq-1, side.st.Seq, NextKeyFileName, err)
+				incomplete("a rekey was interrupted after its entry at seq %[3]d was written; the new key seals the entries from seq %[4]d, "+byHand+
+					": until it is gone, whoever can read it can derive every key of the new chain", NextKeyFileName, err, side.st.Seq-1, side.st.Seq)
 				s.retryRemoval(RecoveryNote{})
 				break
 			}

@@ -34,3 +34,9 @@ func Crash(s *Store) {
 	s.closeFiles()
 	s.closed = true
 }
+
+// DisplaceRename is the rename that moves a squatter aside.
+func DisplaceRename(root *os.Root, from, to string) error { return displaceRename(root, from, to) }
+
+// DefaultDisplaceRename is that rename as the package sets it.
+var DefaultDisplaceRename = displaceRename

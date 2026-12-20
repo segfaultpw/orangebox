@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -126,7 +128,39 @@ func createSegment(root *os.Root, name string) (*os.File, error) {
 const maxSeqDigits = 20
 
 // displaceRename moves what squats a segment name aside; tests replace it.
-var displaceRename = func(root *os.Root, from, to string) error { return root.Rename(from, to) }
+var displaceRename = renameNoReplace
+
+// renameNoReplace renames from to to, two names in root, and fails with
+// EEXIST when to is taken: a plain rename would replace what someone put
+// there after the name was chosen. Neither name is followed when it is a
+// link. A filesystem without the flag gets a check and a plain rename.
+func renameNoReplace(root *os.Root, from, to string) error {
+	d, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("open log directory: %w", err)
+	}
+	defer func() { _ = d.Close() }()
+	rc, err := d.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var rerr error
+	if err := rc.Control(func(fd uintptr) {
+		rerr = unix.Renameat2(int(fd), from, int(fd), to, unix.RENAME_NOREPLACE) //nolint:gosec // descriptors fit in an int
+	}); err != nil {
+		return err
+	}
+	if errors.Is(rerr, unix.EINVAL) || errors.Is(rerr, unix.ENOSYS) {
+		if _, err := root.Lstat(to); !errors.Is(err, fs.ErrNotExist) {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: unix.EEXIST}
+		}
+		return root.Rename(from, to)
+	}
+	if rerr != nil {
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: rerr}
+	}
+	return nil
+}
 
 // newSegment creates the segment whose first entry is the next seq. The
 // name may be taken by something the store did not put there, and recording
@@ -176,11 +210,12 @@ func (s *Store) displace(name string) (string, error) {
 	nanos := s.now().UnixNano()
 	for range 16 {
 		aside := fmt.Sprintf("%s.displaced-%d", name, nanos)
-		if _, err := s.root.Lstat(aside); errors.Is(err, fs.ErrNotExist) {
-			if err := displaceRename(s.root, name, aside); err != nil {
-				return "", err
-			}
+		err := displaceRename(s.root, name, aside)
+		if err == nil {
 			return aside, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", err
 		}
 		nanos++
 	}

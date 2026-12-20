@@ -92,16 +92,21 @@ func TestLostRekeyKeyIsReportedAsContinued(t *testing.T) {
 		{Start: 4, End: 6, State: ChainContinued, NotedSeq: 4},
 		{Start: 7, End: 9, State: ChainVerified},
 	}
-	for name, roots := range map[string][]seal.Key{
-		"oldest first":          {l.root, r3},
-		"newest first":          {r3, l.root},
-		"with the lost key":     {l.root, testRoot(0xEE), r3},
-		"with an unrelated key": {testRoot(0x77), r3, l.root},
+	for name, tc := range map[string]struct {
+		roots  []seal.Key
+		unused []int
+	}{
+		"oldest first":                     {roots: []seal.Key{l.root, r3}},
+		"newest first":                     {roots: []seal.Key{r3, l.root}},
+		"copies":                           {roots: []seal.Key{r3, l.root, r3, l.root, l.root}},
+		"with the lost key":                {roots: []seal.Key{l.root, testRoot(0xEE), r3}, unused: []int{1}},
+		"with unrelated keys and a copy":   {roots: []seal.Key{testRoot(0x77), r3, l.root, testRoot(0x77), r3}, unused: []int{0, 3}},
+		"with an unrelated key at the end": {roots: []seal.Key{r3, l.root, testRoot(0x77)}, unused: []int{2}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := l.verify(roots...)
-			if !r.OK() || r.MACUncheckedFrom != 0 || r.RekeyUnexplained != 0 {
-				t.Fatalf("OK %v unchecked from %d unexplained rekey %d: %+v", r.OK(), r.MACUncheckedFrom, r.RekeyUnexplained, r)
+			r := l.verify(tc.roots...)
+			if !r.OK() || r.MACUncheckedFrom != 0 || r.RekeyNotInEffect != 3 || !slices.Equal(r.UnusedRoots, tc.unused) {
+				t.Fatalf("OK %v unchecked from %d rekey not in effect %d unused roots %v: %+v", r.OK(), r.MACUncheckedFrom, r.RekeyNotInEffect, r.UnusedRoots, r)
 			}
 			assertMACsOK(t, r)
 			assertChains(t, r, want...)
@@ -110,46 +115,46 @@ func TestLostRekeyKeyIsReportedAsContinued(t *testing.T) {
 
 	t.Run("first key only", func(t *testing.T) {
 		r := l.verify(l.root)
-		if !r.MACOK || r.MACUncheckedFrom != 7 {
-			t.Fatalf("MACOK %v unchecked from %d, want only the last chain unchecked", r.MACOK, r.MACUncheckedFrom)
+		if r.OK() || !r.MACOK || r.MACUncheckedFrom != 7 || len(r.UnusedRoots) != 0 {
+			t.Fatalf("OK %v MACOK %v unchecked from %d unused roots %v, want a failure with only the last chain unchecked", r.OK(), r.MACOK, r.MACUncheckedFrom, r.UnusedRoots)
 		}
 		assertChains(t, r, want[0], want[1], KeyChain{Start: 7, End: 9, State: ChainUnchecked})
 	})
 	t.Run("last key only", func(t *testing.T) {
 		r := l.verify(r3)
-		if !r.MACOK || r.MACUncheckedFrom != 1 {
-			t.Fatalf("MACOK %v unchecked from %d, want the chains before the last unchecked", r.MACOK, r.MACUncheckedFrom)
+		if r.OK() || !r.MACOK || r.MACUncheckedFrom != 1 || r.RekeyNotInEffect != 0 {
+			t.Fatalf("OK %v MACOK %v unchecked from %d, want a failure with the chains before the last unchecked", r.OK(), r.MACOK, r.MACUncheckedFrom)
 		}
 		// Without the first chain's key nothing shows that it continued.
 		assertChains(t, r, KeyChain{Start: 1, End: 3, State: ChainUnchecked}, KeyChain{Start: 4, End: 6, State: ChainUnchecked, NotedSeq: 4}, want[2])
 	})
 }
 
-// TestRekeyThatDidNotTakeEffectNeedsAFinding: only a finding of the rules
-// the daemon uses for it, naming the rekey entry, within the entries that
-// follow it, accounts for a rekey that did not take effect.
-func TestRekeyThatDidNotTakeEffectNeedsAFinding(t *testing.T) {
+// TestFindingAboutARekeyThatDidNotTakeEffect: the report names the finding
+// of the rules the daemon uses for it, about the rekey entry, within the
+// entries that follow it. With or without one the rekey is reported as not
+// in effect.
+func TestFindingAboutARekeyThatDidNotTakeEffect(t *testing.T) {
 	for name, tc := range map[string]struct {
-		noted       func(l *testLog)
-		unexplained uint64
-		notedSeq    uint64
+		noted    func(l *testLog)
+		notedSeq uint64
 	}{
-		"no finding":            {noted: nil, unexplained: 3},
+		"no finding":            {noted: nil},
 		"rekey-incomplete":      {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 3) }, notedSeq: 4},
 		"rekey-rejected":        {noted: func(l *testLog) { l.finding(ruleRekeyRejected, 3) }, notedSeq: 4},
-		"another rule":          {noted: func(l *testLog) { l.finding(store.RuleTornTail, 3) }, unexplained: 3},
-		"about another entry":   {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 2) }, unexplained: 3},
+		"another rule":          {noted: func(l *testLog) { l.finding(store.RuleTornTail, 3) }},
+		"about another entry":   {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 2) }},
 		"last entry in reach":   {noted: func(l *testLog) { l.events(noteWindow - 1); l.finding(store.RuleRekeyIncomplete, 3) }, notedSeq: 3 + noteWindow},
-		"first entry too late":  {noted: func(l *testLog) { l.events(noteWindow); l.finding(store.RuleRekeyIncomplete, 3) }, unexplained: 3},
-		"not a finding's data":  {noted: func(l *testLog) { l.add(entry.KindHeartbeat) }, unexplained: 3},
+		"first entry too late":  {noted: func(l *testLog) { l.events(noteWindow); l.finding(store.RuleRekeyIncomplete, 3) }},
+		"not a finding's data":  {noted: func(l *testLog) { l.add(entry.KindHeartbeat) }},
 		"two findings, first":   {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 3); l.finding(store.RuleRekeyIncomplete, 3) }, notedSeq: 4},
-		"a later rekey's entry": {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 6) }, unexplained: 3},
+		"a later rekey's entry": {noted: func(l *testLog) { l.finding(store.RuleRekeyIncomplete, 6) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l, r3, second := lostKeyLog(t, tc.noted)
 			r := l.verify(l.root, r3)
-			if !r.OK() || r.RekeyUnexplained != tc.unexplained {
-				t.Fatalf("OK %v unexplained rekey %d, want OK and %d", r.OK(), r.RekeyUnexplained, tc.unexplained)
+			if !r.OK() || r.RekeyNotInEffect != 3 {
+				t.Fatalf("OK %v rekey not in effect %d, want OK and 3", r.OK(), r.RekeyNotInEffect)
 			}
 			assertChains(t, r,
 				KeyChain{Start: 1, End: 3, State: ChainVerified},
@@ -171,11 +176,11 @@ func TestRootsMatchChainsInAnyOrder(t *testing.T) {
 	want := []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 6, State: ChainVerified}, {Start: 7, End: 8, State: ChainVerified}}
 	for _, roots := range [][]seal.Key{
 		{l.root, r2, r3}, {l.root, r3, r2}, {r2, l.root, r3}, {r2, r3, l.root}, {r3, l.root, r2}, {r3, r2, l.root},
-		{testRoot(0x99), r3, r2, testRoot(0x98), l.root, r2},
+		{testRoot(0x99), r3, r2, testRoot(0x98), l.root},
 	} {
 		r := l.verify(roots...)
-		if !r.OK() {
-			t.Fatalf("roots %x: %+v", roots, r)
+		if !r.OK() || len(r.UnusedRoots) != len(roots)-3 {
+			t.Fatalf("roots %x: unused %v: %+v", roots, r.UnusedRoots, r)
 		}
 		assertMACsOK(t, r)
 		assertChains(t, r, want...)
@@ -183,8 +188,8 @@ func TestRootsMatchChainsInAnyOrder(t *testing.T) {
 
 	t.Run("middle key missing", func(t *testing.T) {
 		r := l.verify(r3, l.root)
-		if !r.MACOK || r.MACUncheckedFrom != 4 {
-			t.Fatalf("MACOK %v unchecked from %d, want only the middle chain unchecked", r.MACOK, r.MACUncheckedFrom)
+		if r.OK() || !r.MACOK || r.MACUncheckedFrom != 4 {
+			t.Fatalf("OK %v MACOK %v unchecked from %d, want a failure with only the middle chain unchecked", r.OK(), r.MACOK, r.MACUncheckedFrom)
 		}
 		assertChains(t, r, want[0], KeyChain{Start: 4, End: 6, State: ChainUnchecked}, want[2])
 	})

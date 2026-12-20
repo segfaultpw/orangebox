@@ -506,13 +506,13 @@ func TestRekeyEntryWithoutItsKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The old key, ratcheted on, verifies the entries after the rekey, and
-	// the report says the rekey did not take effect. No finding accounts
-	// for it here, where no daemon records the note, which orangebox
-	// verify prints as a failure.
+	// the report says the rekey did not take effect, which orangebox verify
+	// never lets pass. The lost key verifies nothing.
 	for _, roots := range [][]seal.Key{{l.root, l.next}, {l.root}} {
 		rep := l.verify(roots...)
 		want := []verify.KeyChain{{Start: 1, End: rekeySeq, State: verify.ChainVerified}, {Start: rekeySeq + 1, End: rekeySeq + 2, State: verify.ChainContinued}}
-		if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.RekeyUnexplained != rekeySeq || fmt.Sprint(rep.KeyChains) != fmt.Sprint(want) {
+		if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.RekeyNotInEffect != rekeySeq || len(rep.UnusedRoots) != len(roots)-1 ||
+			fmt.Sprint(rep.KeyChains) != fmt.Sprint(want) {
 			t.Fatalf("verify with %d keys: %+v", len(roots), rep)
 		}
 	}

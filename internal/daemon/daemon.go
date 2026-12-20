@@ -458,7 +458,7 @@ func (d *Daemon) unfinishedRekey(err error) string {
 		return fmt.Sprintf("%v; orangeboxd retries on the next entries, and a restart finishes the switch from %s, so do not delete it; "+
 			"check that %s can be written and the disk that holds it", err, side, filepath.Join(d.cfg.StateDir, store.KeyFileName))
 	}
-	return fmt.Sprintf("%v; orangeboxd retries on the next entries. If that does not remove it, delete %s by hand: until it is gone, whoever can read it can derive every key of the new chain",
+	return fmt.Sprintf("%v; the daemon keeps retrying, and if this persists delete %s by hand: until it is gone, whoever can read it can derive every key of the new chain",
 		err, side)
 }
 

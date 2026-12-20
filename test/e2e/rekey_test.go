@@ -37,7 +37,7 @@ func (rootSystem) Signal(pid int, sig syscall.Signal) error { return syscall.Kil
 
 var (
 	recoveryCode = regexp.MustCompile(`obx1(-[A-Z2-7]{4})+`)
-	beforeSeq    = regexp.MustCompile(`^New verification key\. Keep the old key too: it verifies entries before seq (\d+)\.\n`)
+	beforeSeq    = regexp.MustCompile(`^New verification key\. Keep the old key too: it verifies entries before seq (\d+)\.\nGive verify every key you hold for this log, in any order\.\n`)
 )
 
 func (i *Instance) rekey() (code int, stdout, stderr string) {
@@ -105,14 +105,14 @@ func TestRekeyEndToEnd(t *testing.T) {
 
 	old := i.CLI("verify", "--key-file", writeKeys(t, i.Root))
 	if old.Code != 1 || !strings.Contains(old.Stdout,
-		fmt.Sprintf("signatures from seq %d on could not be checked: the log was rekeyed and a key is missing", newFrom)) {
+		fmt.Sprintf("entries %d to %d do not verify with any key given: either their key is missing, or they were altered.", newFrom, i.Log()[len(i.Log())-1].Body.Seq)) {
 		t.Fatalf("verify with only the old key: exit %d\n%s%s", old.Code, old.Stdout, old.Stderr)
 	}
 	rep, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: []seal.Key{i.Root}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.MACUncheckedFrom != newFrom || rep.BadMACCount != 0 || !rep.ChainOK {
+	if rep.OK() || rep.MACUncheckedFrom != newFrom || rep.BadMACCount != 0 || !rep.ChainOK {
 		t.Fatalf("verify with only the old key: %+v", rep)
 	}
 
@@ -126,24 +126,25 @@ func TestRekeyEndToEnd(t *testing.T) {
 	// The new key alone leaves only the old chain unchecked.
 	onlyNew := i.CLI("verify", "--key-file", writeKeys(t, next))
 	if onlyNew.Code != 1 ||
-		!strings.Contains(onlyNew.Stdout, fmt.Sprintf("signatures from seq 1 to %d could not be checked: no key given matches them\n", rekeys[0])) ||
-		!strings.Contains(onlyNew.Stdout, fmt.Sprintf("Key chains:  seq 1 to %d: not checked, no key given matches\n             seq %d to ", rekeys[0], newFrom)) ||
-		strings.Contains(onlyNew.Stdout, "do not verify") {
+		!strings.Contains(onlyNew.Stdout, fmt.Sprintf("entries 1 to %d do not verify with any key given: either their key is missing, or they were altered.\n", rekeys[0])) ||
+		!strings.Contains(onlyNew.Stdout, fmt.Sprintf("Key chains:  seq 1 to %d: not verified by any key given\n             seq %d to ", rekeys[0], newFrom)) ||
+		strings.Contains(onlyNew.Stdout, "the first at seq") || strings.Contains(onlyNew.Stdout, "matches nothing") {
 		t.Fatalf("verify with only the new key: exit %d\n%s%s", onlyNew.Code, onlyNew.Stdout, onlyNew.Stderr)
 	}
 	rep, err = verify.Run(verify.Options{Dir: i.StateDir, Roots: []seal.Key{next}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.FirstSeq != 1 || rep.MACUncheckedFrom != 1 || rep.BadMACCount != 0 || len(rep.KeyChains) != 2 || rep.KeyChains[1].State != verify.ChainVerified {
+	if rep.OK() || rep.FirstSeq != 1 || rep.MACUncheckedFrom != 1 || rep.BadMACCount != 0 || len(rep.UnusedRoots) != 0 || len(rep.KeyChains) != 2 || rep.KeyChains[1].State != verify.ChainVerified {
 		t.Fatalf("verify with only the new key: %+v", rep)
 	}
 }
 
 // TestRekeyWhoseKeyIsLost: the daemon starts on a log that holds a rekey
 // entry whose key is gone, as a crash with a lost temporary key file leaves
-// it, goes on with the old key and says so. A later rekey works, and verify
-// passes with the two keys the owner holds, in either order.
+// it, goes on with the old key and says so. A later rekey works. With the
+// two keys that are in force, in either order, every entry verifies, and
+// verify warns with status 2 about the rekey that did not take effect.
 func TestRekeyWhoseKeyIsLost(t *testing.T) {
 	i := Start(t)
 	hook(t, i, "userpromptsubmit")
@@ -205,10 +206,12 @@ func TestRekeyWhoseKeyIsLost(t *testing.T) {
 	}
 	for _, keys := range [][]seal.Key{{i.Root, next}, {next, i.Root}} {
 		r := i.CLI("verify", "--key-file", writeKeys(t, keys...))
-		want := fmt.Sprintf("Key chains:  seq 1 to %d: verified\n"+
-			"             seq %d to %d: verified with the previous key: the rekey at seq %d did not take effect, which orangeboxd recorded at seq ",
-			lost, lost+1, second, lost)
-		if r.Code != 0 || !strings.Contains(r.Stdout, "Signatures:  OK (") || !strings.Contains(r.Stdout, want) ||
+		want := fmt.Sprintf("             the rekey at seq %d did not take effect; the previous key continued\n"+
+			"             the daemon recorded this at seq %d\n"+
+			"Key chains:  seq 1 to %d: verified\n"+
+			"             seq %d to %d: verified with the previous key, the rekey at seq %d did not take effect\n",
+			lost, lost+2, lost, lost+1, second, lost)
+		if r.Code != 2 || !strings.Contains(r.Stdout, "Signatures:  OK (") || !strings.Contains(r.Stdout, want) ||
 			!strings.Contains(r.Stdout, fmt.Sprintf("             seq %d to ", second+1)) {
 			t.Fatalf("verify with the two keys held: exit %d\n%s%s", r.Code, r.Stdout, r.Stderr)
 		}
@@ -217,7 +220,7 @@ func TestRekeyWhoseKeyIsLost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.RekeyUnexplained != 0 || len(rep.KeyChains) != 3 ||
+	if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.RekeyNotInEffect != lost || len(rep.UnusedRoots) != 0 || len(rep.KeyChains) != 3 ||
 		rep.KeyChains[1].State != verify.ChainContinued || rep.KeyChains[2].State != verify.ChainVerified {
 		t.Fatalf("verify: %+v", rep)
 	}
@@ -263,7 +266,7 @@ func TestDaemonStartsWithAnUnremovableTemporaryKeyFile(t *testing.T) {
 			events++
 		}
 		if r.Body.Kind == entry.KindFinding && strings.Contains(string(r.Body.Data), `"rule":"rekey-incomplete"`) &&
-			strings.Contains(string(r.Body.Data), "seal.key.next could not be removed") && strings.Contains(string(r.Body.Data), "must be deleted by hand") {
+			strings.Contains(string(r.Body.Data), "seal.key.next could not be removed") && strings.Contains(string(r.Body.Data), "if this persists delete seal.key.next in the state directory by hand") {
 			found = true
 		}
 	}

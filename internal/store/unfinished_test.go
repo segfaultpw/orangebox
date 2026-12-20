@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,8 +62,8 @@ func TestOpenNeverFailsOnAnUnremovableSideFile(t *testing.T) {
 					t.Fatalf("Close with the directory still read-only: %v", err)
 				}
 			},
-			wantNote: fmt.Sprintf("a rekey was interrupted after its entry at seq %d was written; the new key seals the entries from seq %d, but %s could not be removed (remove %s: removeat %s: permission denied) and must be deleted by hand: until it is gone, whoever can read it can derive every key of the new chain",
-				rekeySeq, rekeySeq+1, side, side, side),
+			wantNote: fmt.Sprintf("a rekey was interrupted after its entry at seq %d was written; the new key seals the entries from seq %d, but %[3]s could not be removed (remove %[3]s: removeat %[3]s: permission denied); the daemon keeps retrying, and if this persists delete %[3]s in the state directory by hand: until it is gone, whoever can read it can derive every key of the new chain",
+				rekeySeq, rekeySeq+1, side),
 			wantDone:   store.RecoveryNote{Rule: store.RuleRekeyCompleted, Message: "the rekey that was left unfinished is now complete: its entry is on disk, seal.key holds the new key and seal.key.next is removed; nothing is left to do by hand"},
 			tookEffect: true,
 		},
@@ -71,8 +72,8 @@ func TestOpenNeverFailsOnAnUnremovableSideFile(t *testing.T) {
 				l.crashAt(1)
 				chmod(t, l.dir, 0o500)
 			},
-			wantNote: fmt.Sprintf("a rekey was interrupted before its entry was written; the old key stays in force, but %s could not be removed (remove %s: removeat %s: permission denied) and must be deleted by hand",
-				side, side, side),
+			wantNote: fmt.Sprintf("a rekey was interrupted before its entry was written; the old key stays in force, but %[1]s could not be removed (remove %[1]s: removeat %[1]s: permission denied); the daemon keeps retrying, and if this persists delete %[1]s in the state directory by hand",
+				side),
 			wantDone: store.RecoveryNote{Rule: store.RuleRekeyAbandoned, Message: "seal.key.next, left by a rekey that was interrupted before its entry was written, is now removed; nothing is left to do by hand"},
 		},
 	}
@@ -496,5 +497,70 @@ func TestSegmentNameSquattedAgain(t *testing.T) {
 	}
 	if rep := l.verify(l.root); !rep.OK() || rep.LastSeq != 4 || rep.MACUncheckedFrom != 0 {
 		t.Fatalf("verify: %+v", rep)
+	}
+}
+
+// TestDisplaceNeverReplaces: the name a squatter is moved to may be taken
+// between the choice of the name and the rename. What is there is not
+// replaced, and the squatter goes to the next free name.
+func TestDisplaceNeverReplaces(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	for name, data := range map[string]string{"from": "squatter", "to": "planted"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.DisplaceRename(root, "from", "to"); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("rename onto a name that is taken: %v", err)
+	}
+	for name, want := range map[string]string{"from": "squatter", "to": "planted"} {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(data) != want {
+			t.Fatalf("%s holds %q after the refused rename: %v", name, data, err)
+		}
+	}
+	if err := store.DisplaceRename(root, "from", "free"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Through the store: the first name is planted in the window after the
+	// store found it free.
+	const nextDay = "20261220-000000000003.jsonl"
+	l := newRekeyLog(t)
+	s, _ := l.open()
+	l.events(s, 2)
+	if err := os.WriteFile(l.path(nextDay), []byte("squatter\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	l.now = l.now.Add(24 * time.Hour)
+	first := fmt.Sprintf("%s.displaced-%d", nextDay, l.now.UnixNano())
+	second := fmt.Sprintf("%s.displaced-%d", nextDay, l.now.UnixNano()+1)
+	planted := false
+	t.Cleanup(store.SetDisplaceRename(func(root *os.Root, from, to string) error {
+		if !planted {
+			planted = true
+			if err := os.WriteFile(l.path(first), []byte("planted\n"), 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+		return store.DefaultDisplaceRename(root, from, to)
+	}))
+	l.events(s, 1)
+	if data, err := os.ReadFile(l.path(first)); err != nil || string(data) != "planted\n" {
+		t.Fatalf("what was planted at %s: %q %v", first, data, err)
+	}
+	if data, err := os.ReadFile(l.path(second)); err != nil || string(data) != "squatter\n" {
+		t.Fatalf("the squatter at %s: %q %v", second, data, err)
+	}
+	notes := s.TakeNotes()
+	if len(notes) != 1 || !strings.Contains(notes[0].Message, "it was renamed to "+second+" and") {
+		t.Fatalf("notes %+v", notes)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -72,7 +72,7 @@ func TestVerifyRekeyedLogWithMissingKeyFails(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Signatures:  FAILED using key from ",
-		"signatures from seq " + thousands(from) + " on could not be checked: the log was rekeyed and a key is missing",
+		"entries " + thousands(from) + " to " + thousands(from) + " do not verify with any key given: either their key is missing, or they were altered.",
 		"Rekeys:      at seq 2\n",
 	} {
 		if !strings.Contains(out, want) {
@@ -93,13 +93,14 @@ func TestVerifyPromptsForKeys(t *testing.T) {
 	if code != 0 || *asked != 2 || !strings.Contains(out, "Signatures:  OK (3 entries) using 2 keys from prompt\n") {
 		t.Fatalf("prompted twice: %d asked %d\n%s\n%s", code, *asked, out, errs)
 	}
-	if !strings.HasPrefix(errs, "Recovery code: \nThe log was rekeyed. Recovery code for the chain from seq "+strconv.FormatUint(from, 10)+" (Enter to stop): \n") {
+	seq := strconv.FormatUint(from, 10)
+	if !strings.HasPrefix(errs, "Recovery code: \nEntries "+seq+" to "+seq+" do not verify with any key given: either their key is missing, or they were altered.\nAnother recovery code (Enter to stop): \n") {
 		t.Fatalf("prompts %q", errs)
 	}
 
 	asked = fakeTerminal(t, seal.EncodeRoot(l.root), "")
 	code, out, _ = runMain([]string{"verify", "--dir", l.dir}, nil)
-	if code != 1 || *asked != 2 || !strings.Contains(out, "a key is missing") {
+	if code != 1 || *asked != 2 || !strings.Contains(out, "do not verify with any key given: either their key is missing, or they were altered.") {
 		t.Fatalf("second key left out: %d asked %d\n%s", code, *asked, out)
 	}
 

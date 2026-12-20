@@ -58,7 +58,8 @@ func TestUnremovableSideFileDoesNotStopTheDaemon(t *testing.T) {
 	r = e.startDetecting()
 	got := findingsOf(t, r.records(), store.RuleRekeyIncomplete)
 	if len(got) != 1 || got[0].Severity != detect.Critical ||
-		!strings.Contains(got[0].Message, store.NextKeyFileName+" could not be removed") || !strings.Contains(got[0].Message, "must be deleted by hand") {
+		!strings.Contains(got[0].Message, store.NextKeyFileName+" could not be removed") ||
+		!strings.Contains(got[0].Message, "the daemon keeps retrying, and if this persists delete "+store.NextKeyFileName+" in the state directory by hand") {
 		t.Fatalf("findings at a start with a side file that cannot be removed: %+v\n%s", got, r.logs.String())
 	}
 	if len(findingsOf(t, r.records(), store.RuleRekeyAbandoned)) != 0 {
@@ -68,7 +69,7 @@ func TestUnremovableSideFileDoesNotStopTheDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The store retries on an append once its backoff of a second is over.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(waitLimit)
 	for {
 		r.sendEvent(bashHook(t, "pwd"))
 		if _, err := os.Lstat(side); errors.Is(err, fs.ErrNotExist) {
@@ -206,7 +207,7 @@ func TestLostRekeyKeyFindingNamesTheRekeyEntry(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.RekeyUnexplained != 0 || len(rep.KeyChains) != 2 ||
+		if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.RekeyNotInEffect != s || len(rep.UnusedRoots) != len(roots)-1 || len(rep.KeyChains) != 2 ||
 			rep.KeyChains[1].State != verify.ChainContinued || rep.KeyChains[1].NotedSeq == 0 {
 			t.Fatalf("verify with %d keys: %+v", len(roots), rep)
 		}
