@@ -221,12 +221,13 @@ func TestNotifyFiltersAndFormats(t *testing.T) {
 		t.Fatalf("notifications = %+v", got[2:])
 	}
 	waitFor(t, "the summaries", func() bool { return len(s.shown()) == 7 })
-	// A summary repeats the first alert of its group, the one already
-	// shown, with the count in the title.
+	// A summary is the newest alert of its group, with the count in the
+	// title: the first was shown already, and what followed it is what the
+	// owner has not seen.
 	got = s.shown()[5:]
 	wantSummaries := []shown{
 		{title: "orangebox: high pipe-to-shell (x3)", body: want[0].body},
-		{title: "orangebox: critical oversight-tamper (x2)", body: "again", critical: true},
+		{title: "orangebox: critical oversight-tamper (x2)", body: "and again", critical: true},
 	}
 	if !reflect.DeepEqual(got, wantSummaries) {
 		t.Fatalf("summaries = %+v\nwant %+v", got, wantSummaries)

@@ -74,11 +74,13 @@ func Truncate(s string, n int) string {
 
 // Dedup collapses the alerts of one rule in one session. The first alert of
 // a group is sent at once; those that follow within the window are counted,
-// and when the window ends one alert with the count is sent: the first
-// alert again, the one already delivered, with the number of times it
-// happened. Only the count stands for the others; the log holds every one
-// of them. A critical alert is never held back: it is sent at once, and
-// counted all the same.
+// and when the window ends one alert with the count is sent: the newest of
+// the group, with the number of times the rule fired. The first was already
+// delivered, and repeating it would let whoever raises the alerts choose
+// what is shown: a harmless command first, then the one that matters. The
+// count stands for the ones between; the log holds every one of them. A
+// critical alert is never held back: it is sent at once, and counted all
+// the same.
 //
 // It holds at most max groups; past that the oldest is ended early.
 type Dedup struct {
@@ -93,7 +95,7 @@ type group struct {
 	key   string
 	end   time.Time
 	count int
-	first Alert
+	last  Alert
 	ended bool
 }
 
@@ -117,6 +119,7 @@ func (d *Dedup) Add(a Alert, window time.Duration, now time.Time) []Alert {
 	if g, ok := d.groups[key]; ok {
 		if now.Before(g.end) {
 			g.count++
+			g.last = a
 			if a.Finding.Severity >= detect.Critical {
 				out = append(out, a)
 			}
@@ -127,7 +130,7 @@ func (d *Dedup) Add(a Alert, window time.Duration, now time.Time) []Alert {
 	for len(d.groups) >= d.max {
 		out = append(out, d.evict()...)
 	}
-	g := &group{key: key, end: now.Add(window), count: 1, first: a}
+	g := &group{key: key, end: now.Add(window), count: 1, last: a}
 	d.groups[key] = g
 	d.order = append(d.order, g)
 	return append(out, a)
@@ -183,7 +186,7 @@ func (d *Dedup) endGroup(g *group) []Alert {
 	if g.count < 2 {
 		return nil
 	}
-	s := g.first
+	s := g.last
 	s.Count = g.count
 	return []Alert{s}
 }

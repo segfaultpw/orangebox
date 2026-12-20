@@ -304,8 +304,9 @@ gaps are in [docs/rules.md](docs/rules.md).
 Findings at `high` and above are also shown as desktop notifications by
 `orangebox notify`, which runs as the user service
 `orangebox-notify.service` that `init` enabled for you. Repeats of one rule
-in one session within 60 seconds collapse into one notification with a
-count. To enable it for another user, run as that user:
+in one session within 60 seconds are held back: the first is shown at once,
+and when the 60 seconds end one more notification shows the newest of them
+with the count. A critical finding is never held back. To enable it for another user, run as that user:
 
 ```sh
 systemctl --user enable --now orangebox-notify.service

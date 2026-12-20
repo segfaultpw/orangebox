@@ -138,8 +138,8 @@ func TestWebhookDedupCollapsesWithCount(t *testing.T) {
 	waitUntil(t, "the summary", func() bool { return len(srv.requests()) == 4 })
 	time.Sleep(window + 100*time.Millisecond)
 	got = srv.requests()
-	if len(got) != 4 || got[3].alert.Seq != 10 || got[3].alert.Finding.Severity != detect.High || got[3].alert.Count != 4 {
-		t.Fatalf("requests = %+v, want one summary of the session s1: its first alert with count 4", got)
+	if len(got) != 4 || got[3].alert.Seq != 21 || got[3].alert.Finding.Severity != detect.Critical || got[3].alert.Count != 4 {
+		t.Fatalf("requests = %+v, want one summary of the session s1: its newest alert with count 4", got)
 	}
 }
 
