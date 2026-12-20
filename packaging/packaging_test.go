@@ -455,6 +455,63 @@ func TestMakeUninstallKeepsStateAndLocalChanges(t *testing.T) {
 	})
 }
 
+func TestMakeUninstallRemindsToStopUnits(t *testing.T) {
+	out := runMake(t, "uninstall", "DESTDIR="+t.TempDir())
+	want := "Stop and disable the units first: sudo systemctl disable --now orangeboxd.service orangeboxd.socket orangeboxd-alerts.socket\n"
+	if !strings.HasPrefix(out, want) {
+		t.Fatalf("make uninstall output does not start with %q:\n%s", want, out)
+	}
+}
+
+// TestPKGBUILD sources the PKGBUILD in bash, as makepkg does, and checks
+// its dependencies and that its Go caches stay under $srcdir.
+func TestPKGBUILD(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not installed")
+	}
+	// Read here so that go test's result cache sees an edit to the file the
+	// subprocess reads.
+	readFile(t, "arch/PKGBUILD")
+	src := t.TempDir()
+	script := `set -e
+source arch/PKGBUILD
+printf 'depends=%s\n' "${depends[*]}"
+printf 'optdepends=%s\n' "${optdepends[@]}"
+_goenv
+printf 'GOPATH=%s\nGOMODCACHE=%s\nGOCACHE=%s\n' "$GOPATH" "$GOMODCACHE" "$GOCACHE"
+declare -f package
+`
+	cmd := exec.CommandContext(t.Context(), bash, "-c", script)
+	cmd.Env = append(os.Environ(), "srcdir="+src, "pkgdir="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("source PKGBUILD: %v\n%s", err, out)
+	}
+	lines := strings.Split(string(out), "\n")
+	for _, want := range []string{
+		"depends=systemd",
+		"optdepends=notification-daemon: desktop notifications of findings on the session bus",
+		"GOPATH=" + src + "/go",
+		"GOMODCACHE=" + src + "/go/pkg/mod",
+		"GOCACHE=" + src + "/go-build",
+		`    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"`,
+	} {
+		if !slices.Contains(lines, want) {
+			t.Errorf("PKGBUILD output lacks %q:\n%s", want, out)
+		}
+	}
+	for _, fn := range []string{"prepare", "build", "check"} {
+		def, err := exec.CommandContext(t.Context(), bash, "-c", "source arch/PKGBUILD; declare -f "+fn).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(def, []byte("    _goenv;")) && !bytes.Contains(def, []byte("    _goenv\n")) {
+			t.Errorf("%s() does not set up the Go environment:\n%s", fn, def)
+		}
+	}
+}
+
 func TestPackagingFilesHaveNoEmDash(t *testing.T) {
 	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -467,6 +524,9 @@ func TestPackagingFilesHaveNoEmDash(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if bytes.ContainsRune(readFile(t, "../Makefile"), '\u2014') {
+		t.Error("../Makefile contains an em dash")
 	}
 }
 

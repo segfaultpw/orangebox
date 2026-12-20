@@ -183,6 +183,37 @@ func TestFollowerRestartsAShrunkSegment(t *testing.T) {
 	}
 }
 
+func TestHeadExitStatusReportsDamageInTheSegmentItReads(t *testing.T) {
+	logs := damagedLogs(t)
+	for name, want := range map[string]int{
+		"rotation":                        0,
+		"torn tail in the newest segment": 0,
+	} {
+		code, out, errs := runMain([]string{"head", "--dir", logs[name]}, nil)
+		if code != want || !strings.HasPrefix(out, "seq=") || errs != "" {
+			t.Fatalf("%s: %d %q %q, want exit %d", name, code, out, errs, want)
+		}
+	}
+	dir := logs["rotation"]
+	segs, err := store.ListSegments(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newest := filepath.Join(dir, segs[len(segs)-1].Name)
+	data, err := os.ReadFile(newest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newest, append([]byte("garbage\n"), data...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := runMain([]string{"head", "--dir", dir}, nil)
+	if code != 3 || !strings.HasPrefix(out, "seq=") ||
+		errs != "orangebox: warning: "+segs[len(segs)-1].Name+" line 1 cannot be read; run orangebox verify\n" {
+		t.Fatalf("head over a damaged newest segment: %d %q %q", code, out, errs)
+	}
+}
+
 func TestHeadWarnsAboutTornOlderSegment(t *testing.T) {
 	logs := damagedLogs(t)
 	code, out, errs := runMain([]string{"head", "--dir", logs["torn tail in an old segment"]}, nil)
@@ -215,7 +246,9 @@ func TestHeadWarnsAboutTornOlderSegment(t *testing.T) {
 	}
 	code, out, errs = runMain([]string{"head", "--dir", dir}, nil)
 	name := segs[len(segs)-2].Name
-	if code != 0 || !strings.HasPrefix(out, "seq=") ||
+	// The head line is still printed for whoever anchors it, but a cron job
+	// must notice the damage, so the exit status says it was seen.
+	if code != 3 || !strings.HasPrefix(out, "seq=") ||
 		errs != "orangebox: warning: "+name+" line 1 cannot be read; run orangebox verify\n"+
 			"orangebox: warning: "+name+" line 2 cannot be read; run orangebox verify\n" {
 		t.Fatalf("head over damaged segments: %d %q %q", code, out, errs)

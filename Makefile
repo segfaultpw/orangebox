@@ -86,6 +86,7 @@ install:
 	fi
 
 uninstall:
+	@echo "Stop and disable the units first: sudo systemctl disable --now $(SYSTEM_UNITS)"
 	rm -f "$(DESTDIR)$(INSTALL_BIN)/orangebox" "$(DESTDIR)$(INSTALL_BIN)/orangeboxd" \
 		$(foreach u,$(SYSTEM_UNITS),"$(DESTDIR)$(INSTALL_UNITS)/$(u)") \
 		$(foreach u,$(USER_UNITS),"$(DESTDIR)$(INSTALL_USER_UNITS)/$(u)") \
@@ -106,7 +107,9 @@ uninstall:
 # package-arch builds the Arch package from the working tree, without a
 # release tag or the network, in a temporary directory (ARCH_BUILD_DIR when
 # set) and prints the package path. The copied PKGBUILD is pointed at a
-# tarball of the tracked and the untracked but not ignored files.
+# tarball of the tracked and the untracked but not ignored files. The
+# PKGBUILD keeps its module cache under $srcdir, so the modules are served
+# to it from this machine's module cache.
 ARCH_BUILD_DIR ?=
 
 package-arch:
@@ -123,8 +126,9 @@ package-arch:
 			--transform 's,^,orangebox/,' -czf "$$dir/orangebox-src.tar.gz"; \
 	cp packaging/arch/PKGBUILD packaging/arch/orangebox.install "$$dir/"; \
 	sum=$$(sha256sum "$$dir/orangebox-src.tar.gz" | cut -d ' ' -f 1); \
+	proxy="file://$$(go env GOMODCACHE)/cache/download"; \
 	printf '\n%s\n' "pkgver=$$ver" 'source=("orangebox-src.tar.gz")' "sha256sums=('$$sum')" >> "$$dir/PKGBUILD"; \
 	cd "$$dir"; \
 	BUILDDIR="$$dir/build" PKGDEST="$$dir" SRCDEST="$$dir" SRCPKGDEST="$$dir" LOGDEST="$$dir" \
-		PKGEXT=.pkg.tar.zst GOPROXY=off GOTOOLCHAIN=local makepkg --cleanbuild --force; \
+		PKGEXT=.pkg.tar.zst GOPROXY="$$proxy" GOTOOLCHAIN=local makepkg --cleanbuild --force; \
 	echo "built $$dir/$$(ls orangebox-$$ver-*.pkg.tar.zst)"

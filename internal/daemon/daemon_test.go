@@ -1059,7 +1059,7 @@ func TestSecondInstanceOnSameStateDirIsRefused(t *testing.T) {
 	if recs := e.records(); len(recs) != before+1 {
 		t.Fatalf("kinds = %v, want only the first daemon's entries", kinds(recs))
 	}
-	fi, err := os.Stat(filepath.Join(e.cfg.StateDir, lockFileName))
+	fi, err := os.Stat(filepath.Join(e.cfg.StateDir, LockFileName))
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("lock file: %v %v", fi, err)
 	}
@@ -1069,7 +1069,7 @@ func TestSecondInstanceOnSameStateDirIsRefused(t *testing.T) {
 
 func TestExistingLockFileIsMadePrivate(t *testing.T) {
 	e := newEnv(t)
-	lock := filepath.Join(e.cfg.StateDir, lockFileName)
+	lock := filepath.Join(e.cfg.StateDir, LockFileName)
 	if err := os.WriteFile(lock, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -5,21 +5,32 @@ pkgdesc='Tamper-evident audit trail for AI coding agents'
 arch=('x86_64' 'aarch64')
 url='https://github.com/segfaultpw/orangebox'
 license=('Apache-2.0')
+depends=('systemd')
+optdepends=('notification-daemon: desktop notifications of findings on the session bus')
 makedepends=('git' 'go')
 backup=('etc/orangebox/config.toml')
 install=orangebox.install
 source=("git+$url.git#tag=v$pkgver")
 sha256sums=('SKIP')
 
+# Go keeps its module and build caches under $srcdir, so a makepkg outside
+# a chroot writes nothing into the builder's home.
+_goenv() {
+  export GOPATH="$srcdir/go"
+  export GOMODCACHE="$srcdir/go/pkg/mod"
+  export GOCACHE="$srcdir/go-build"
+  export GOFLAGS='-mod=readonly -modcacherw'
+}
+
 prepare() {
   cd "$pkgname"
-  export GOFLAGS='-mod=readonly -modcacherw'
+  _goenv
   go mod download
 }
 
 build() {
   cd "$pkgname"
-  export GOFLAGS='-mod=readonly -modcacherw'
+  _goenv
   local ldflags="-X github.com/segfaultpw/orangebox/internal/version.stamped=$pkgver"
   CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o build/orangebox ./cmd/orangebox
   CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o build/orangeboxd ./cmd/orangeboxd
@@ -27,11 +38,12 @@ build() {
 
 check() {
   cd "$pkgname"
-  export GOFLAGS='-mod=readonly -modcacherw'
+  _goenv
   go test ./...
 }
 
 package() {
   cd "$pkgname"
   make DESTDIR="$pkgdir" PREFIX=/usr BINARIES_DIR=build install
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

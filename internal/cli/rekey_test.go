@@ -1,0 +1,444 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/segfaultpw/orangebox/internal/daemon"
+	"github.com/segfaultpw/orangebox/internal/detect"
+	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/seal"
+	"github.com/segfaultpw/orangebox/internal/verify"
+)
+
+// holdLock takes the state directory lock as a running orangeboxd does.
+func holdLock(t *testing.T, dir string) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(dir, daemon.LockFileName), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rekeyLog is a log with a few entries whose lock this test process holds,
+// so rekey finds a running daemon; the fake system's reload acts as the
+// daemon does with reload.
+type rekeyLog struct {
+	*testLog
+	pending string
+}
+
+func newRekeyLog(t *testing.T) *rekeyLog {
+	t.Helper()
+	l := newTestLog(t)
+	l.event(bash("ls", "s"), "")
+	l.event(bash("pwd", "s"), "")
+	holdLock(t, l.dir)
+	return &rekeyLog{testLog: l, pending: filepath.Join(l.dir, daemon.RekeyPendingName)}
+}
+
+// take does what orangeboxd does with a pending key on SIGHUP: remove the
+// file, rekey, then write the reload's config_load under the new key.
+func (r *rekeyLog) take() {
+	r.t.Helper()
+	st, err := seal.LoadState(r.pending)
+	if err != nil {
+		r.t.Error(err)
+		return
+	}
+	if err := os.Remove(r.pending); err != nil {
+		r.t.Error(err)
+		return
+	}
+	r.rekeyWith(st.Key)
+}
+
+func (r *rekeyLog) rekeyWith(k seal.Key) {
+	r.t.Helper()
+	if err := r.st.Rekey(k); err != nil {
+		r.t.Error(err)
+		return
+	}
+	r.kind(entry.KindConfigLoad, `{"file":"/etc/orangebox/config.toml","missing":true}`)
+}
+
+func (r *rekeyLog) args(extra ...string) []string {
+	return append([]string{"rekey", "--state-dir", r.dir, "--config", filepath.Join(r.dir, "absent.toml")}, extra...)
+}
+
+// onReload makes the fake system run act when rekey reloads the daemon.
+func onReload(sys *fakeSystem, act func()) {
+	sys.onCall = func(call string) {
+		if call == "systemctl reload orangeboxd.service" || strings.HasPrefix(call, "signal ") {
+			act()
+		}
+	}
+}
+
+func shortRekeyWait(t *testing.T) {
+	t.Helper()
+	old := rekeyWait
+	rekeyWait = 300 * time.Millisecond
+	t.Cleanup(func() { rekeyWait = old })
+}
+
+func assertGone(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("%s is still there: %v", path, err)
+	}
+}
+
+func wantRekeyBlock(k seal.Key, before uint64) string {
+	return fmt.Sprintf("New verification key. Keep the old key too: it verifies entries before seq %d.\n\n", before) + keyBlock(k)
+}
+
+func TestRekeyRefusesWithoutRoot(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	sys.euid = 1000
+	code, out, errs := runAdmin(sys, r.args()...)
+	if code != 1 || out != "" || errs != "orangebox rekey must run as root: sudo orangebox rekey\n" {
+		t.Fatalf("rekey as a user: %d %q %q", code, out, errs)
+	}
+	if calls := sys.recorded(); len(calls) != 0 {
+		t.Fatalf("calls without root: %v", calls)
+	}
+}
+
+func TestRekeyRefusesWhenNotInitialized(t *testing.T) {
+	dir, cfg := initDir(t)
+	code, out, errs := runAdmin(newFakeSystem(), "rekey", "--state-dir", dir, "--config", cfg)
+	if code != 1 || out != "" || errs != notInitialized+"\n" {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+}
+
+func TestRekeyRefusesWhenDaemonIsNotRunning(t *testing.T) {
+	l := newTestLog(t)
+	l.event(bash("ls", "s"), "")
+	want := "orangebox: orangeboxd is not running, and a rekey needs it to seal the handover with the current key. " +
+		"Start it with \"sudo systemctl start orangeboxd.service\" and run rekey again\n"
+	args := []string{"rekey", "--state-dir", l.dir, "--config", filepath.Join(l.dir, "absent.toml")}
+	for _, name := range []string{"no lock file", "lock not held"} {
+		if name == "lock not held" {
+			if err := os.WriteFile(filepath.Join(l.dir, daemon.LockFileName), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sys := newFakeSystem()
+		code, out, errs := runAdmin(sys, args...)
+		if code != 1 || out != "" || errs != want {
+			t.Fatalf("%s: %d %q %q", name, code, out, errs)
+		}
+		assertGone(t, filepath.Join(l.dir, daemon.RekeyPendingName))
+		for _, c := range sys.recorded() {
+			if strings.HasPrefix(c, "systemctl") || strings.HasPrefix(c, "signal") {
+				t.Fatalf("%s: call %q", name, c)
+			}
+		}
+	}
+}
+
+func TestRekeyThroughSystemd(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	owner := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	onReload(sys, func() {
+		fi, err := os.Lstat(r.pending)
+		if err != nil || fi.Mode().Perm() != 0o600 || !fi.Mode().IsRegular() {
+			t.Errorf("pending key at reload: %v %v", fi, err)
+		}
+		r.take()
+	})
+	code, out, errs := runAdmin(sys, r.args()...)
+	if code != 0 || errs != "" {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+	codes := recoveryCode.FindAllString(out, -1)
+	if len(codes) != 1 {
+		t.Fatalf("stdout holds %d keys:\n%s", len(codes), out)
+	}
+	next, err := seal.DecodeRoot(codes[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two events, then the rekey at 3; the new chain starts at 4.
+	if out != wantRekeyBlock(next, 4) {
+		t.Fatalf("stdout:\n%s\nwant:\n%s", out, wantRekeyBlock(next, 4))
+	}
+	assertGone(t, r.pending)
+	want := []string{"lookup orangebox", "chown " + r.pending + " " + owner, "systemctl reload orangeboxd.service"}
+	if calls := sys.recorded(); !slices.Equal(calls, want) {
+		t.Fatalf("calls %q, want %q", calls, want)
+	}
+	r.event(bash("id", "s"), "")
+	rep, err := verify.Run(verify.Options{Dir: r.dir, Roots: []seal.Key{r.root, next}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK() || !slices.Equal(rep.Rekeys, []uint64{3}) {
+		t.Fatalf("verify with both keys: %+v", rep)
+	}
+}
+
+func TestRekeyWithoutSystemdSignalsTheLockHolder(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	onReload(sys, r.take)
+	code, out, errs := runAdmin(sys, r.args("--no-systemd")...)
+	if code != 0 || errs != "" || !strings.HasPrefix(out, "New verification key.") {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+	calls := sys.recorded()
+	if want := fmt.Sprintf("signal %d %s", os.Getpid(), syscall.SIGHUP); !slices.Contains(calls, want) {
+		t.Fatalf("calls %q lack %q", calls, want)
+	}
+	for _, c := range calls {
+		if strings.HasPrefix(c, "systemctl") {
+			t.Fatalf("systemctl call %q with --no-systemd", c)
+		}
+	}
+}
+
+func TestRekeyKeyNotTakenIsWithdrawn(t *testing.T) {
+	shortRekeyWait(t)
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	code, out, errs := runAdmin(sys, r.args()...)
+	want := "orangebox: orangeboxd did not pick up the new key within 300ms. The old key is still in force.\n"
+	if code != 1 || out != "" || errs != want {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+	assertGone(t, r.pending)
+}
+
+func TestRekeyInterruptWithdrawsKey(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	// rekey listens for the interrupt from before it writes the key, so the
+	// signal cannot reach the default handler and end the test process.
+	onReload(sys, func() {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+			t.Error(err)
+		}
+	})
+	code, out, errs := runAdmin(sys, r.args()...)
+	want := "orangebox: interrupted; the new key was withdrawn. The old key is still in force.\n"
+	if code != 1 || out != "" || errs != want {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+	assertGone(t, r.pending)
+}
+
+func TestRekeyReloadFailureWithdrawsKey(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	sys.fail["systemctl reload"] = errors.New("Job for orangeboxd.service canceled.")
+	code, out, errs := runAdmin(sys, r.args()...)
+	want := "orangebox: reloading orangeboxd failed: Job for orangeboxd.service canceled. The old key is still in force.\n"
+	if code != 1 || out != "" || errs != want {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+	assertGone(t, r.pending)
+}
+
+func TestRekeyReloadErrorAfterTheDaemonTookTheKey(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	sys.fail["systemctl reload"] = errors.New("timed out")
+	onReload(sys, r.take)
+	code, out, errs := runAdmin(sys, r.args()...)
+	if code != 0 || errs != "" || !strings.HasPrefix(out, "New verification key.") {
+		t.Fatalf("a key the daemon took must be printed: %d %q %q", code, out, errs)
+	}
+}
+
+func TestRekeyRejectedByDaemonPrintsNoKey(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	onReload(sys, func() {
+		if err := os.Remove(r.pending); err != nil {
+			t.Error(err)
+		}
+		r.finding(detect.Finding{Rule: daemon.RuleRekeyRejected, Severity: detect.Critical,
+			Message: "rekey.pending does not hold a root key: it is at seq 7, not 1; the current key stays in force"})
+	})
+	code, out, errs := runAdmin(sys, r.args()...)
+	want := "orangebox: orangeboxd rejected the new key: rekey.pending does not hold a root key: it is at seq 7, not 1; the current key stays in force\n"
+	if code != 1 || out != "" || errs != want {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+}
+
+func TestRekeyTakenButNotRecordedStillPrintsKey(t *testing.T) {
+	shortRekeyWait(t)
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	onReload(sys, func() {
+		if err := os.Remove(r.pending); err != nil {
+			t.Error(err)
+		}
+	})
+	code, out, errs := runAdmin(sys, r.args()...)
+	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+	want := "orangebox: orangeboxd took the new key but recorded no rekey within 300ms. Keep the key above anyway: " +
+		"if the log later shows a rekey entry, it verifies the entries after it. Until then the old key is still in force.\n"
+	if errs != want {
+		t.Fatalf("stderr %q, want %q", errs, want)
+	}
+}
+
+func TestRekeyUnconfirmedHandoverStillPrintsKey(t *testing.T) {
+	shortRekeyWait(t)
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	onReload(sys, func() {
+		st, err := seal.LoadState(r.pending)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Remove(r.pending); err != nil {
+			t.Error(err)
+		}
+		if err := r.st.Rekey(st.Key); err != nil {
+			t.Error(err)
+		}
+	})
+	code, out, errs := runAdmin(sys, r.args()...)
+	codes := recoveryCode.FindAllString(out, -1)
+	if code != 1 || len(codes) != 1 {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+	next, err := seal.DecodeRoot(codes[0])
+	if err != nil || out != wantRekeyBlock(next, 4) {
+		t.Fatalf("stdout %q, %v", out, err)
+	}
+	want := "orangebox: warning: orangeboxd recorded the rekey at seq 3, but no entry under the new key appeared within 300ms to confirm it. " +
+		"Keep the key above: it verifies the entries from seq 4 on.\n"
+	if errs != want {
+		t.Fatalf("stderr %q, want %q", errs, want)
+	}
+}
+
+func TestRekeyWithAnotherKeyPrintsNoKey(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	onReload(sys, func() {
+		if err := os.Remove(r.pending); err != nil {
+			t.Error(err)
+		}
+		other, err := seal.NewRoot()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		r.rekeyWith(other)
+	})
+	code, out, errs := runAdmin(sys, r.args()...)
+	want := "orangebox: the chain that starts at seq 4 is not sealed with the new key, so the key was not printed; run orangebox verify\n"
+	if code != 1 || out != "" || errs != want {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+}
+
+func TestRekeyRefusesWhileAnotherIsPending(t *testing.T) {
+	r := newRekeyLog(t)
+	if err := os.WriteFile(r.pending, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sys := newFakeSystem()
+	code, out, errs := runAdmin(sys, r.args()...)
+	want := "orangebox: another rekey is in progress: " + r.pending + " exists. If no rekey is running, remove that file and run rekey again\n"
+	if code != 1 || out != "" || errs != want {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+	if data, err := os.ReadFile(r.pending); err != nil || string(data) != "x" {
+		t.Fatalf("the other pending file was changed: %q %v", data, err)
+	}
+}
+
+func TestRekeyPendingFileFailurePrintsNoKey(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	sys.fail["chown "+r.pending] = errors.New("operation not permitted")
+	code, out, errs := runAdmin(sys, r.args()...)
+	want := "orangebox: cannot write " + r.pending + ": operation not permitted; the old key is still in force\n"
+	if code != 1 || out != "" || errs != want {
+		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	}
+	assertGone(t, r.pending)
+	for _, c := range sys.recorded() {
+		if strings.HasPrefix(c, "systemctl") {
+			t.Fatalf("reload %q after the pending file failed", c)
+		}
+	}
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+func TestRekeyPrintsToStderrWhenStdoutFails(t *testing.T) {
+	r := newRekeyLog(t)
+	sys := newFakeSystem()
+	onReload(sys, r.take)
+	var errb strings.Builder
+	code := MainWith(r.args(), nil, failWriter{}, &errb, sys)
+	errs := errb.String()
+	if code != 1 || !strings.HasPrefix(errs, "orangebox: cannot print to standard output (broken pipe); the new key follows here:\n") ||
+		len(recoveryCode.FindAllString(errs, -1)) != 1 {
+		t.Fatalf("rekey: %d %q", code, errs)
+	}
+}
+
+func TestInitPrintFailureRemovesKey(t *testing.T) {
+	dir, cfg := initDir(t)
+	var errb strings.Builder
+	code := MainWith(initArgs(dir, cfg), nil, failWriter{}, &errb, newFakeSystem())
+	if code != 1 || errb.String() != "orangebox: cannot print the key: broken pipe; the key file was removed, run init again\n" {
+		t.Fatalf("init: %d %q", code, errb.String())
+	}
+	if ok, _ := exists(filepath.Join(dir, "seal.key")); ok {
+		t.Fatal("a key nobody saw was left in place")
+	}
+}
+
+func TestDaemonPIDFindsTheLockHolder(t *testing.T) {
+	dir := t.TempDir()
+	if pid, err := daemonPID(dir); pid != 0 || err != nil {
+		t.Fatalf("no lock file: %d %v", pid, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, daemon.LockFileName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pid, err := daemonPID(dir); pid != 0 || err != nil {
+		t.Fatalf("lock not held: %d %v", pid, err)
+	}
+	holdLock(t, dir)
+	if pid, err := daemonPID(dir); pid != os.Getpid() || err != nil {
+		t.Fatalf("lock held by this process: %d %v", pid, err)
+	}
+}
+
+func TestRekeyUsage(t *testing.T) {
+	sys := newFakeSystem()
+	if code, _, errs := runAdmin(sys, "rekey", "extra"); code != 2 || errs != "orangebox rekey: unexpected argument \"extra\"\n" {
+		t.Fatalf("rekey extra: %d %q", code, errs)
+	}
+}

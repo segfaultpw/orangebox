@@ -34,10 +34,21 @@ import (
 var ErrNotInitialized = errors.New("not initialized, run: sudo orangebox init")
 
 const (
-	// lockFileName is the file in the state directory that one daemon holds
+	// LockFileName is the file in the state directory that one daemon holds
 	// an exclusive flock on, because two daemons appending to one log would
 	// fork the chain.
-	lockFileName = "lock"
+	LockFileName = "lock"
+	// RekeyPendingName is the file in the state directory where orangebox
+	// rekey leaves the next root key, in the key file format, for the
+	// daemon to take on SIGHUP.
+	RekeyPendingName = "rekey.pending"
+	// RuleRekeyRejected is the critical finding recorded when the daemon
+	// does not use a pending key.
+	RuleRekeyRejected = "rekey-rejected"
+	// rekeyPendingMaxAge is far beyond the few seconds orangebox rekey waits
+	// for the daemon to take a key. An older file was left by a rekey that
+	// died, so nobody was shown its key.
+	rekeyPendingMaxAge = 30 * time.Second
 	// syncDelay matches the store's sync batching, so the newest entries
 	// reach the disk this soon after an append even when no more follow.
 	syncDelay = 100 * time.Millisecond
@@ -58,6 +69,7 @@ type Observer interface {
 // inject failures.
 type appender interface {
 	Append(store.Draft) (entry.Body, error)
+	Rekey(seal.Key) error
 	Sync() error
 	Close() error
 }
@@ -196,7 +208,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 // lockState takes the state directory lock for the daemon's lifetime.
 func lockState(dir string) (func(), error) {
-	f, err := os.OpenFile(filepath.Join(dir, lockFileName), os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // path is inside the configured state directory
+	f, err := os.OpenFile(filepath.Join(dir, LockFileName), os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // path is inside the configured state directory
 	if err != nil {
 		return nil, fmt.Errorf("open lock file: %w", err)
 	}
@@ -249,6 +261,12 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 			}
 		case s := <-sigs:
 			if s == syscall.SIGHUP {
+				// The pending key is taken before the reload, so the
+				// config_load entries the reload writes are the first under
+				// the new key: orangebox rekey confirms the handover from
+				// one of them, and a configuration that fails to load cannot
+				// hold up the rekey.
+				d.takePendingKey()
 				d.reload()
 				break
 			}
@@ -349,6 +367,67 @@ func (d *Daemon) reload() {
 	if d.det != nil {
 		d.rulesLoad(true)
 	}
+}
+
+// pendingHook is nil except in tests, which set it to act between the read
+// of a pending key and its removal.
+var pendingHook func()
+
+// takePendingKey starts a new chain with the key orangebox rekey left in
+// the state directory, if there is one. A key that is not used is recorded
+// as a critical finding and the current key stays in force.
+func (d *Daemon) takePendingKey() {
+	path := filepath.Join(d.cfg.StateDir, RekeyPendingName)
+	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	var st seal.State
+	if err == nil && fi.Mode().IsRegular() {
+		st, err = seal.LoadState(path)
+	}
+	if pendingHook != nil {
+		pendingHook()
+	}
+	// The removal is the handover. orangebox rekey withdraws a key it gave
+	// up waiting for by removing the same file, so exactly one of the two
+	// removals succeeds, and a key the daemon uses is always one that rekey
+	// is still there to print. Removing it before use also keeps the root
+	// key off the disk.
+	if rerr := os.Remove(path); rerr != nil {
+		if errors.Is(rerr, fs.ErrNotExist) {
+			d.log.Printf("rekey: %s was withdrawn before it could be used", RekeyPendingName)
+			return
+		}
+		d.rejectRekey(fmt.Sprintf("%s could not be removed, so its key was not used: %v", RekeyPendingName, rerr))
+		return
+	}
+	switch {
+	case err != nil:
+		d.rejectRekey(fmt.Sprintf("%s could not be read: %v", RekeyPendingName, err))
+		return
+	case !fi.Mode().IsRegular():
+		d.rejectRekey(RekeyPendingName + " is not a regular file")
+		return
+	case time.Since(fi.ModTime()) > rekeyPendingMaxAge:
+		d.rejectRekey(fmt.Sprintf("%s was written %s ago, longer than orangebox rekey waits, so nobody was shown its key",
+			RekeyPendingName, time.Since(fi.ModTime()).Round(time.Second)))
+		return
+	case st.Seq != 1:
+		d.rejectRekey(fmt.Sprintf("%s does not hold a root key: it is at seq %d, not 1", RekeyPendingName, st.Seq))
+		return
+	}
+	if err := d.st.Rekey(st.Key); err != nil {
+		d.log.Printf("rekey: %v", err)
+		return
+	}
+	d.lastAppend = time.Now()
+}
+
+func (d *Daemon) rejectRekey(why string) {
+	msg := why + "; the current key stays in force"
+	d.log.Printf("rekey: %s", msg)
+	d.append(findingDraft(detect.Finding{Rule: RuleRekeyRejected, Severity: detect.Critical, Message: msg, Evidence: RekeyPendingName}))
 }
 
 // reloadConfig applies a new config. Directories and the segment size
