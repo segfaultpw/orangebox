@@ -11,14 +11,19 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/segfaultpw/orangebox/internal/cli"
+	"github.com/segfaultpw/orangebox/internal/client"
 	"github.com/segfaultpw/orangebox/internal/daemon"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/leaktest"
 	"github.com/segfaultpw/orangebox/internal/seal"
+	"github.com/segfaultpw/orangebox/internal/store"
 	"github.com/segfaultpw/orangebox/internal/verify"
 )
 
@@ -320,5 +325,85 @@ func TestRekeyNeedsTheRunningDaemon(t *testing.T) {
 	rep := i.Verify()
 	if !rep.OK() || len(rep.Rekeys) != 0 {
 		t.Fatalf("verify: %+v", rep)
+	}
+}
+
+// TestRekeyDuringAFlood: 256 local senders of the hooks' own uid write as
+// fast as the daemon takes their events. Between orangebox rekey reading
+// the log and the daemon taking the new chain, thousands of entries are
+// written. The chain's tag does not depend on where the chain starts, so
+// the rekey succeeds every time, and an agent cannot hold off key rotation
+// by flooding. The log verifies with every key.
+func TestRekeyDuringAFlood(t *testing.T) {
+	if testing.Short() {
+		t.Skip("floods the daemon for seconds; skipped under -short")
+	}
+	i := Start(t)
+	small, err := os.ReadFile(filepath.Join(FixtureDir, "pretooluse_read.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stop atomic.Bool
+	var sent atomic.Int64
+	var senders sync.WaitGroup
+	for range 256 {
+		senders.Go(func() {
+			for !stop.Load() {
+				if client.Send(i.Socket(), "claude-code", small, 2*time.Second) == nil {
+					sent.Add(1)
+				}
+			}
+		})
+	}
+	i.WaitFor("the flood to be flowing", func() bool { return sent.Load() >= 10000 })
+	keys := []seal.Key{i.Root}
+	var between []uint64
+	for n := range 3 {
+		_, before, err := store.Chains(i.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, out, errs := i.rekey()
+		codes := recoveryCode.FindAllString(out, -1)
+		m := beforeSeq.FindStringSubmatch(out)
+		if code != 0 || errs != "" || len(codes) != 1 || m == nil {
+			stop.Store(true)
+			senders.Wait()
+			t.Fatalf("rekey %d during the flood: exit %d\nstdout:\n%s\nstderr:\n%s\ndaemon:\n%s", n+1, code, out, errs, i.Stderr())
+		}
+		next, err := seal.DecodeRoot(codes[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, next)
+		start, err := strconv.ParseUint(m[1], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		between = append(between, start-before)
+	}
+	stop.Store(true)
+	senders.Wait()
+	i.Stop()
+	recs := i.Log()
+	rekeys, rejected := 0, len(findingsOfRule(t, recs, daemon.RuleRekeyRejected))
+	for _, r := range recs {
+		if r.Body.Kind == entry.KindRekey {
+			rekeys++
+		}
+	}
+	t.Logf("256 senders, %d events acked, %d entries in the log; entries written between rekey reading the log and each new chain's start: %v; rekey-rejected findings: %d",
+		sent.Load(), len(recs), between, rejected)
+	if rekeys != 3 || rejected != 0 {
+		t.Fatalf("%d rekey entries and %d rekey-rejected findings, want 3 and 0", rekeys, rejected)
+	}
+	rep, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: keys})
+	if err != nil || !rep.OK() || len(rep.UnusedRoots) != 0 || rep.MACUncheckedFrom != 0 || len(rep.KeyChains) != 4 {
+		t.Fatalf("verify with the four keys: OK %v, unused %v, unchecked from %d, %d chains, break %q, %v",
+			rep.OK(), rep.UnusedRoots, rep.MACUncheckedFrom, len(rep.KeyChains), rep.ChainBreak, err)
+	}
+	res := i.CLI("verify", "--key-file", writeKeys(t, keys[3], keys[0], keys[2], keys[1]))
+	if res.Code != 0 || !strings.Contains(res.Stdout, "Signatures:  OK (") {
+		t.Fatalf("verify: exit %d\n%s%s", res.Code, res.Stdout, res.Stderr)
 	}
 }

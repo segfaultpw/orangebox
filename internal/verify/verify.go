@@ -857,9 +857,9 @@ func (k *keyChains) matched(c *keyChain, cand candidate, seq uint64) {
 	default:
 		k.used[cand.root] = true
 		switch claim := *c.claim; {
-		case store.ChainTag(k.roots[cand.root], claim.Ordinal, claim.Start) != claim.Tag:
-			k.problem(seq, fmt.Sprintf("key number %d verifies the entries from seq %d on, but it is not the key of chain %d starting at seq %d that the log says they are in: the chain's tag does not come from that key",
-				cand.root+1, c.Start, claim.Ordinal, claim.Start))
+		case store.ChainTag(k.roots[cand.root], claim.Ordinal) != claim.Tag:
+			k.problem(seq, fmt.Sprintf("key number %d verifies the entries from seq %d on, but it is not the key of chain %d, which the log says they are in: the chain's tag does not come from that key",
+				cand.root+1, c.Start, claim.Ordinal))
 		case k.eff != nil && claim.Ordinal != k.eff.Ordinal+1:
 			k.problem(seq, fmt.Sprintf("the rekey entry at seq %d names key chain %d, but the keys make the chain it starts chain %d", c.rekey, claim.Ordinal, k.eff.Ordinal+1))
 		}
@@ -986,7 +986,7 @@ func (k *keyChains) finish() {
 // the root of one of the pruned chains and the rest.
 func sortUnused(roots []seal.Key, used []bool, pruned []store.ChainRef) (unused []int, of []PrunedRoot) {
 	for _, i := range unusedRoots(roots, used) {
-		at := slices.IndexFunc(pruned, func(e store.ChainRef) bool { return store.ChainTag(roots[i], e.Ordinal, e.Start) == e.Tag })
+		at := slices.IndexFunc(pruned, func(e store.ChainRef) bool { return store.ChainTag(roots[i], e.Ordinal) == e.Tag })
 		if at < 0 {
 			unused = append(unused, i)
 		} else {

@@ -60,14 +60,16 @@ func Start(root Key) Key { return derive(root, sealLabel) }
 // the memory of orangebox init, rekey and verify.
 func TagKey(root Key) Key { return derive(root, tagLabel) }
 
-// ChainTag returns the tag of the chain with the given ordinal and start
-// under tagKey, the TagKey of its root: the hex HMAC-SHA256, keyed with
-// tagKey, of "orangebox chain" followed by the ordinal and the start, each
-// as 8 bytes big endian. The tag is public.
-func ChainTag(tagKey Key, ordinal, start uint64) string {
-	var n [16]byte
-	binary.BigEndian.PutUint64(n[:8], ordinal)
-	binary.BigEndian.PutUint64(n[8:], start)
+// ChainTag returns the tag of the chain with the given ordinal under
+// tagKey, the TagKey of its root: the hex HMAC-SHA256, keyed with tagKey,
+// of "orangebox chain" followed by the ordinal as 8 bytes big endian. The
+// tag is public. It says which chain of its log a root key is, so that a
+// chain cannot be passed off as another; the seq the chain starts at is not
+// under it, because that is only known once the daemon writes the rekey
+// entry, after the holder of the root has made the tag.
+func ChainTag(tagKey Key, ordinal uint64) string {
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], ordinal)
 	tag := derive(tagKey, chainLabel, n[:])
 	return hex.EncodeToString(tag[:])
 }

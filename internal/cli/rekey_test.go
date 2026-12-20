@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -84,15 +85,6 @@ func (r *rekeyLog) readPending() (store.ChainOffer, bool) {
 		return store.ChainOffer{}, false
 	}
 	return offer, true
-}
-
-func (r *rekeyLog) rekeyWith(k seal.Key) {
-	r.t.Helper()
-	if err := r.st.Rekey(store.OfferNext(r.st, k)); err != nil {
-		r.t.Error(err)
-		return
-	}
-	r.kind(entry.KindConfigLoad, `{"file":"/etc/orangebox/config.toml","missing":true}`)
 }
 
 func (r *rekeyLog) args(extra ...string) []string {
@@ -446,25 +438,170 @@ func TestRekeyUnconfirmedHandoverStillPrintsKey(t *testing.T) {
 	}
 }
 
-func TestRekeyWithAnotherKeyPrintsNoKey(t *testing.T) {
-	r := newRekeyLog(t)
-	sys := newFakeSystem()
-	onReload(sys, func() {
-		if err := os.Remove(r.pending); err != nil {
-			t.Error(err)
-		}
-		other, err := seal.NewRoot()
+// TestRekeyPrintsNoKeyForAChainThatIsNotItsOwn: what the daemon took is not
+// what rekey left, because the file was changed on its way. The key is
+// printed only for a chain the log names and seals as rekey made it, so
+// each of these ends with a plain message, no key and a non-zero status,
+// not with a key that fails at the next verify.
+func TestRekeyPrintsNoKeyForAChainThatIsNotItsOwn(t *testing.T) {
+	const misnamed = ", which is not what this rekey handed over, so the key was not printed. " +
+		"The log does not verify from seq 4 on; run orangebox verify, and find out what changed rekey.pending on its way to orangeboxd\n"
+	other := func(t *testing.T) seal.Key {
+		t.Helper()
+		k, err := seal.NewRoot()
 		if err != nil {
-			t.Error(err)
-			return
+			t.Fatal(err)
 		}
-		r.rekeyWith(other)
+		return k
+	}
+	for name, tc := range map[string]struct {
+		change func(t *testing.T, o *store.ChainOffer)
+		want   string
+	}{
+		"another key altogether": {
+			func(t *testing.T, o *store.ChainOffer) { *o = store.OfferChain(other(t), o.Ordinal) },
+			"orangebox: the rekey entry at seq 3 gives key chain 1 a tag that does not come from the new key" + misnamed,
+		},
+		// The reviewer's C2: the seal start state is the true one, so every
+		// entry is sealed with the new key, and the chain's tag is not.
+		"the tag changed": {
+			func(t *testing.T, o *store.ChainOffer) { o.Tag = store.ChainTag(other(t), o.Ordinal) },
+			"orangebox: the rekey entry at seq 3 gives key chain 1 a tag that does not come from the new key" + misnamed,
+		},
+		// C1: the tag is the true one and the seal start state is not.
+		"the seal start state changed": {
+			func(t *testing.T, o *store.ChainOffer) { o.Start = seal.Start(other(t)) },
+			"orangebox: the chain that starts at seq 4 is not sealed with the new key, so the key was not printed; run orangebox verify\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRekeyLog(t)
+			sys := newFakeSystem()
+			onReload(sys, func() {
+				offer, ok := r.readPending()
+				if !ok {
+					return
+				}
+				if err := os.Remove(r.pending); err != nil {
+					t.Error(err)
+					return
+				}
+				tc.change(t, &offer)
+				if err := r.st.Rekey(offer); err != nil {
+					t.Error(err)
+					return
+				}
+				r.kind(entry.KindConfigLoad, `{"file":"/etc/orangebox/config.toml","missing":true}`)
+			})
+			code, out, errs := runAdmin(sys, r.args()...)
+			if code != 1 || out != "" || errs != tc.want {
+				t.Fatalf("rekey: %d %q %q, want %q", code, out, errs, tc.want)
+			}
+		})
+	}
+}
+
+// TestHandoverNamesTheChain is the check of each entry of the handover on
+// its own, for the shapes a store does not write.
+func TestHandoverNamesTheChain(t *testing.T) {
+	next, err := seal.NewRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := store.OfferChain(next, 2)
+	good := store.ChainRef{Ordinal: 2, Start: 8, Tag: want.Tag}
+	record := func(seq uint64, kind entry.Kind, data any, key seal.Key) store.Record {
+		t.Helper()
+		raw, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := entry.Body{Seq: seq, TS: "2026-12-19T10:00:00.000000000Z", Kind: kind, Data: raw}
+		line, err := entry.Seal(body, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store.Record{Body: body, Line: line}
+	}
+	rekeyOf := func(c *store.ChainRef) store.Record {
+		return record(7, entry.KindRekey, store.RekeyData{NextSeq: 8, Chain: c}, seal.Key{1})
+	}
+	headerOf := func(c *store.ChainRef) store.Record {
+		return record(8, entry.KindSegmentHeader, store.SegmentHeader{PrevSegment: "x", Chain: c}, seal.Start(next))
+	}
+	for name, tc := range map[string]struct {
+		rekey, first store.Record
+		misnamed     string
+	}{
+		"as the offer made it":            {rekeyOf(&good), headerOf(&good), ""},
+		"a first entry that is no header": {rekeyOf(&good), record(8, entry.KindHeartbeat, struct{}{}, seal.Start(next)), ""},
+		"a rekey entry without a chain":   {rekeyOf(nil), headerOf(&good), "the rekey entry at seq 7 names no key chain"},
+		"a rekey entry for another ordinal": {rekeyOf(&store.ChainRef{Ordinal: 3, Start: 8, Tag: want.Tag}), headerOf(&good),
+			"the rekey entry at seq 7 names key chain 3 starting at seq 8, and the new key is that of chain 2 starting at seq 8"},
+		"a rekey entry with another start": {rekeyOf(&store.ChainRef{Ordinal: 2, Start: 9, Tag: want.Tag}), headerOf(&good),
+			"the rekey entry at seq 7 names key chain 2 starting at seq 9, and the new key is that of chain 2 starting at seq 8"},
+		"a rekey entry with another tag": {rekeyOf(&store.ChainRef{Ordinal: 2, Start: 8, Tag: store.ChainTag(next, 3)}), headerOf(&good),
+			"the rekey entry at seq 7 gives key chain 2 a tag that does not come from the new key"},
+		"a header without a chain": {rekeyOf(&good), headerOf(nil), "the segment header at seq 8 names no key chain"},
+		"a header for another ordinal": {rekeyOf(&good), headerOf(&store.ChainRef{Ordinal: 1, Start: 8, Tag: want.Tag}),
+			"the segment header at seq 8 names key chain 1 starting at seq 8, and the new key is that of chain 2 starting at seq 8"},
+		"a header with another start": {rekeyOf(&good), headerOf(&store.ChainRef{Ordinal: 2, Start: 5, Tag: want.Tag}),
+			"the segment header at seq 8 names key chain 2 starting at seq 5, and the new key is that of chain 2 starting at seq 8"},
+		"a header with another tag": {rekeyOf(&good), headerOf(&store.ChainRef{Ordinal: 2, Start: 8, Tag: store.ChainTag(next, 0)}),
+			"the segment header at seq 8 gives key chain 2 a tag that does not come from the new key"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var h handover
+			if h.observe(tc.rekey, next, want) {
+				h.observe(tc.first, next, want)
+			}
+			if h.misnamed != tc.misnamed {
+				t.Fatalf("misnamed %q, want %q", h.misnamed, tc.misnamed)
+			}
+			if tc.misnamed == "" && (!h.sealed || !h.ok || h.rekeySeq != 7 || h.nextSeq != 8) {
+				t.Fatalf("a handover that is in order was not taken as one: %+v", h)
+			}
+		})
+	}
+}
+
+// TestRekeyReplacesAPendingFileLeftBehind: a rekey that was killed leaves
+// its pending file. The next rekey, later than the daemon would still take
+// that file, removes it, says so, and goes on; nobody was shown its key.
+func TestRekeyReplacesAPendingFileLeftBehind(t *testing.T) {
+	r := newRekeyLog(t)
+	left := store.OfferChain(seal.Key{9}, 1).Encode()
+	if err := os.WriteFile(r.pending, left, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-daemon.RekeyPendingMaxAge - 15*time.Second)
+	if err := os.Chtimes(r.pending, old, old); err != nil {
+		t.Fatal(err)
+	}
+	sys := newFakeSystem()
+	var taken store.ChainOffer
+	onReload(sys, func() {
+		taken, _ = r.readPending()
+		r.take()
 	})
 	code, out, errs := runAdmin(sys, r.args()...)
-	want := "orangebox: the chain that starts at seq 4 is not sealed with the new key, so the key was not printed; run orangebox verify\n"
-	if code != 1 || out != "" || errs != want {
-		t.Fatalf("rekey: %d %q %q", code, out, errs)
+	notice := "orangebox: removed " + r.pending + ", left 45s ago by a rekey that did not finish; its key was shown to nobody and was not used\n"
+	if code != 0 || errs != notice {
+		t.Fatalf("rekey: %d %q %q, want the notice %q", code, out, errs, notice)
 	}
+	codes := recoveryCode.FindAllString(out, -1)
+	if len(codes) != 1 {
+		t.Fatalf("rekey printed %d keys:\n%s", len(codes), out)
+	}
+	next, err := seal.DecodeRoot(codes[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What the daemon took is the new offer, not the one left behind.
+	if taken.Start != seal.Start(next) || taken.Start == seal.Start(seal.Key{9}) {
+		t.Fatal("the daemon was handed the file that was left behind")
+	}
+	assertGone(t, r.pending)
 }
 
 func TestRekeyRefusesWhileAnotherIsPending(t *testing.T) {
@@ -474,7 +611,7 @@ func TestRekeyRefusesWhileAnotherIsPending(t *testing.T) {
 	}
 	sys := newFakeSystem()
 	code, out, errs := runAdmin(sys, r.args()...)
-	want := "orangebox: another rekey is in progress: " + r.pending + " exists. If no rekey is running, remove that file and run rekey again\n"
+	want := "orangebox: another rekey is in progress: " + r.pending + " exists. If no rekey is running, run rekey again in 30s: it then replaces the file\n"
 	if code != 1 || out != "" || errs != want {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
 	}
@@ -561,5 +698,59 @@ func TestRekeyUsage(t *testing.T) {
 	sys := newFakeSystem()
 	if code, _, errs := runAdmin(sys, "rekey", "extra"); code != 2 || errs != "orangebox rekey: unexpected argument \"extra\"\n" {
 		t.Fatalf("rekey extra: %d %q", code, errs)
+	}
+}
+
+// TestChainStartIsFoundWithoutReadingTheLog: the handover is found at the
+// start of the segment the new chain begins, however many entries were
+// written before it, so a log that grows faster than it can be followed
+// does not keep a rekey from being confirmed.
+func TestChainStartIsFoundWithoutReadingTheLog(t *testing.T) {
+	r := newRekeyLog(t)
+	_, before, err := store.Chains(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := seal.NewRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer := store.OfferNext(r.st, next)
+	for range 3000 {
+		r.kind(entry.KindHeartbeat, "")
+	}
+	if err := r.st.Rekey(offer); err != nil {
+		t.Fatal(err)
+	}
+	for range 3000 {
+		r.kind(entry.KindHeartbeat, "")
+	}
+	seen := map[string]bool{}
+	pair, found, err := chainStart(r.dir, before, next, seen)
+	if err != nil || !found {
+		t.Fatalf("the chain's start: found %v, %v", found, err)
+	}
+	rekeySeq := before + 3001
+	if pair[0].Body.Kind != entry.KindRekey || pair[0].Body.Seq != rekeySeq || pair[1].Body.Kind != entry.KindSegmentHeader || pair[1].Body.Seq != rekeySeq+1 {
+		t.Fatalf("found %s at seq %d and %s at seq %d, want the rekey entry at seq %d and the header after it",
+			pair[0].Body.Kind, pair[0].Body.Seq, pair[1].Body.Kind, pair[1].Body.Seq, rekeySeq)
+	}
+	var h handover
+	if !h.observe(pair[0], next, offer) || h.observe(pair[1], next, offer) || !h.sealed || !h.ok || h.misnamed != "" {
+		t.Fatalf("the two entries are not taken as the handover: %+v", h)
+	}
+	// Another key's chain does not start there, and the segment is not
+	// looked at again.
+	other, err := seal.NewRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen = map[string]bool{}
+	if _, found, err := chainStart(r.dir, before, other, seen); err != nil || found || len(seen) != 1 {
+		t.Fatalf("with another key: found %v, %v, seen %v", found, err, seen)
+	}
+	// A chain that began before this rekey read the log is not its own.
+	if _, found, err := chainStart(r.dir, rekeySeq, next, map[string]bool{}); err != nil || found {
+		t.Fatalf("with the log read past the chain's start: found %v, %v", found, err)
 	}
 }

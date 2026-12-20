@@ -3,6 +3,7 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -344,10 +345,10 @@ func (d *dayLog) refs(rekeys ...uint64) []store.ChainRef {
 	if len(rekeys) != len(d.keys)-1 {
 		d.t.Fatalf("%d rekey entries for %d keys", len(rekeys), len(d.keys))
 	}
-	out := []store.ChainRef{{Ordinal: 0, Start: 1, Tag: store.ChainTag(d.keys[0], 0, 1)}}
+	out := []store.ChainRef{{Ordinal: 0, Start: 1, Tag: store.ChainTag(d.keys[0], 0)}}
 	for i, seq := range rekeys {
 		ord := uint64(i + 1) //nolint:gosec // an index is not negative
-		out = append(out, store.ChainRef{Ordinal: ord, Start: seq + 1, Tag: store.ChainTag(d.keys[i+1], ord, seq+1)})
+		out = append(out, store.ChainRef{Ordinal: ord, Start: seq + 1, Tag: store.ChainTag(d.keys[i+1], ord)})
 	}
 	return out
 }
@@ -356,16 +357,15 @@ func TestChainTag(t *testing.T) {
 	root := key(0x11)
 	// The tag comes from the tag key of the root, which is neither the
 	// root nor the state that seals the chain.
-	tag := store.ChainTag(root, 3, 77)
-	if want := seal.ChainTag(seal.TagKey(root), 3, 77); tag != want || len(tag) != 64 {
+	tag := store.ChainTag(root, 3)
+	if want := seal.ChainTag(seal.TagKey(root), 3); tag != want || len(tag) != 64 {
 		t.Fatalf("tag %s, want %s", tag, want)
 	}
 	for name, other := range map[string]string{
-		"another root":            store.ChainTag(key(0x12), 3, 77),
-		"another ordinal":         store.ChainTag(root, 4, 77),
-		"another start":           store.ChainTag(root, 3, 78),
-		"the root as the tag key": seal.ChainTag(root, 3, 77),
-		"the seal start state":    seal.ChainTag(seal.Start(root), 3, 77),
+		"another root":            store.ChainTag(key(0x12), 3),
+		"another ordinal":         store.ChainTag(root, 4),
+		"the root as the tag key": seal.ChainTag(root, 3),
+		"the seal start state":    seal.ChainTag(seal.Start(root), 3),
 	} {
 		if other == tag {
 			t.Errorf("%s gives the same tag", name)
@@ -375,18 +375,19 @@ func TestChainTag(t *testing.T) {
 
 func TestChainOffer(t *testing.T) {
 	root := key(0x22)
-	o := store.OfferChain(root, 2, 40, 5)
-	if o.Start != seal.Start(root) || o.Ordinal != 2 || o.FirstStart != 40 || len(o.Tags) != 5 {
+	o := store.OfferChain(root, 2)
+	if o.Start != seal.Start(root) || o.Ordinal != 2 || o.Tag != store.ChainTag(root, 2) {
 		t.Fatalf("offer %+v", o)
 	}
-	for i, tag := range o.Tags {
-		if want := store.ChainTag(root, 2, 40+uint64(i)); tag != want { //nolint:gosec // an index is not negative
-			t.Fatalf("tag %d = %s, want that of a chain starting at seq %d", i, tag, 40+i)
-		}
-	}
 	enc := o.Encode()
-	if int64(len(enc)) != store.OfferSize(5) || string(enc[:4]) != "OBXP" {
+	if len(enc) != store.OfferSize || store.OfferSize != 76 || string(enc[:4]) != "OBXP" {
 		t.Fatalf("encoded offer: %d bytes, %q", len(enc), enc[:4])
+	}
+	// The layout is fixed: magic, ordinal, seal start state, tag.
+	want := append([]byte("OBXP"), 0, 0, 0, 0, 0, 0, 0, 2)
+	want = append(want, o.Start[:]...)
+	if tag, _ := hex.DecodeString(o.Tag); !bytes.Equal(enc, append(want, tag...)) {
+		t.Fatalf("encoded offer %x", enc)
 	}
 	// The root and its tag key are not in what goes to the daemon.
 	tagKey := seal.TagKey(root)
@@ -402,7 +403,7 @@ func TestChainOffer(t *testing.T) {
 		"another magic":   append([]byte("OBX1"), enc[4:]...),
 		"a tag cut short": enc[:len(enc)-1],
 		"a byte too many": append(slices.Clone(enc), 0),
-		"no tags":         enc[:store.OfferSize(0)],
+		"no tag":          enc[:store.OfferSize-32],
 	} {
 		if _, err := store.DecodeOffer(bad); err == nil {
 			t.Errorf("%s was decoded", name)
@@ -411,23 +412,26 @@ func TestChainOffer(t *testing.T) {
 }
 
 // TestRekeyNeedsAnOfferForItsChain: the store takes a new chain only with
-// the tag for the ordinal the chain gets and the seq it starts at.
+// the tag for the ordinal the chain gets. The seq the chain starts at is
+// the store's to settle, so an offer made any number of entries ago is
+// still good.
 func TestRekeyNeedsAnOfferForItsChain(t *testing.T) {
 	l := newRekeyLog(t)
 	s, _ := l.open()
 	l.appendEvents(s, 2)
-	ord, first, known := s.NextChain()
-	if ord != 1 || first != 5 || !known {
-		t.Fatalf("next chain %d from seq %d (known %v), want chain 1 from seq 5", ord, first, known)
+	ord, known := s.NextChain()
+	if ord != 1 || !known {
+		t.Fatalf("next chain %d (known %v), want chain 1", ord, known)
 	}
+	offer := store.OfferChain(l.next, 1)
 	for name, tc := range map[string]struct {
 		offer store.ChainOffer
 		want  string
 	}{
-		"another ordinal":     {store.OfferChain(l.next, 2, 5, 8), "the key was prepared for chain 2, and the next chain of this log is chain 1"},
-		"seqs that are past":  {store.OfferChain(l.next, 1, 2, 3), "the new chain would start at seq 5, outside the 3 seqs from 2 on that the key was prepared for"},
-		"seqs still to come":  {store.OfferChain(l.next, 1, 6, 8), "the new chain would start at seq 5, outside the 8 seqs from 6 on"},
-		"an offer of nothing": {store.ChainOffer{Start: seal.Start(l.next), Ordinal: 1, FirstStart: 5}, "outside the 0 seqs from 5 on"},
+		"another ordinal":      {store.OfferChain(l.next, 2), "the key was prepared for chain 2, and the next chain of this log is chain 1"},
+		"the chain it is in":   {store.OfferChain(l.next, 0), "the key was prepared for chain 0, and the next chain of this log is chain 1"},
+		"an offer without tag": {store.ChainOffer{Start: seal.Start(l.next), Ordinal: 1}, "the key was prepared without the tag of its chain"},
+		"a tag that is no tag": {store.ChainOffer{Start: seal.Start(l.next), Ordinal: 1, Tag: "abc"}, "the key was prepared without the tag of its chain"},
 	} {
 		err := s.Rekey(tc.offer)
 		if !errors.Is(err, store.ErrRekeyNotStarted) || !strings.Contains(err.Error(), tc.want) {
@@ -437,8 +441,14 @@ func TestRekeyNeedsAnOfferForItsChain(t *testing.T) {
 			t.Fatalf("%s: a temporary key file was left", name)
 		}
 	}
-	if err := s.Rekey(store.OfferChain(l.next, 1, 3, 8)); err != nil {
+	// Five thousand entries later the offer made before them is taken.
+	l.appendEvents(s, 5000)
+	if err := s.Rekey(offer); err != nil {
 		t.Fatal(err)
+	}
+	// Used once, it is not taken again: the log is a chain further.
+	if err := s.Rekey(offer); !errors.Is(err, store.ErrRekeyNotStarted) || !strings.Contains(err.Error(), "the key was prepared for chain 1, and the next chain of this log is chain 2") {
+		t.Fatalf("the same offer again: %v", err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -810,10 +820,10 @@ func TestLostRekeyIsNotCountedAsAChain(t *testing.T) {
 			d.nextDay()
 			d.add(1)
 
-			first := store.ChainRef{Ordinal: 0, Start: 1, Tag: store.ChainTag(l.root, 0, 1)}
+			first := store.ChainRef{Ordinal: 0, Start: 1, Tag: store.ChainTag(l.root, 0)}
 			// The chain that took effect is chain 1, as the lost one would
 			// have been.
-			took := store.ChainRef{Ordinal: 1, Start: second + 1, Tag: store.ChainTag(d.keys[1], 1, second+1)}
+			took := store.ChainRef{Ordinal: 1, Start: second + 1, Tag: store.ChainTag(d.keys[1], 1)}
 			var headers []store.SegmentHeader
 			for _, rec := range d.records() {
 				if rec.Body.Kind == entry.KindSegmentHeader {

@@ -645,7 +645,7 @@ func (l *rekeyLog) save(st seal.State) {
 // TestNoRootKeyOnDiskAtAnyStepOfARekey: whichever step of the switch a
 // crash stops, and after the start that repairs it, the files hold neither
 // the new chain's root key nor its tag key, nor those of the first chain.
-// The store is only ever given the seal start state and the tags.
+// The store is only ever given the seal start state and the tag.
 func TestNoRootKeyOnDiskAtAnyStepOfARekey(t *testing.T) {
 	for step := 1; step <= 4; step++ {
 		t.Run(fmt.Sprintf("step %d", step), func(t *testing.T) {
@@ -688,4 +688,148 @@ func TestNoRootKeyOnDiskAtAnyStepOfARekey(t *testing.T) {
 			}
 		})
 	}
+}
+
+// snapshot is the names and sizes of the files of dir.
+func snapshot(t *testing.T, dir string) map[string]int64 {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]int64{}
+	for _, ent := range ents {
+		fi, err := ent.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[ent.Name()] = fi.Size()
+	}
+	return out
+}
+
+// TestFailingOpenWritesNoHeader: a start on a log that ends with a rekey
+// entry writes the new chain's header at once. A start that fails does
+// not: the log is as it was, and the start after it writes the header.
+func TestFailingOpenWritesNoHeader(t *testing.T) {
+	l := newRekeyLog(t)
+	l.crashAt(2)
+	before, err := store.ListSegments(l.dir)
+	if err != nil || len(before) != 1 {
+		t.Fatalf("segments after the crash: %v %v", before, err)
+	}
+	size := snapshot(t, l.dir)[before[0].Name]
+
+	boom := errors.New("injected: the start fails")
+	store.SetRecoverFault(func() error { return boom })
+	_, _, err = store.Open(store.Options{Dir: l.dir, Now: func() time.Time { return l.now }})
+	store.SetRecoverFault(nil)
+	if !errors.Is(err, boom) {
+		t.Fatalf("Open: %v", err)
+	}
+	after := snapshot(t, l.dir)
+	if segs, err := store.ListSegments(l.dir); err != nil || len(segs) != 1 || after[before[0].Name] != size {
+		t.Fatalf("the failed start wrote to the log: %v %v, files %v", segs, err, after)
+	}
+
+	s, _ := l.open()
+	segs, err := store.ListSegments(l.dir)
+	if err != nil || len(segs) != 2 || segs[1].First != rekeySeq+1 {
+		t.Fatalf("segments after a start that succeeds: %v %v", segs, err)
+	}
+	l.events(s, 1)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rep := l.verify(l.root, l.next); !rep.OK() || len(rep.UnusedRoots) != 0 {
+		t.Fatalf("verify: %+v", rep)
+	}
+}
+
+// TestChainsBesideARunningStore: orangebox rekey reads the chains and the
+// end of the log while the daemon writes. The newest segment may be empty,
+// as it is for a moment at every rekey and rotation, or end in a line that
+// is not whole yet. Neither is the end of the log, and neither gives seq 0.
+func TestChainsBesideARunningStore(t *testing.T) {
+	build := func(t *testing.T) (*rekeyLog, uint64) {
+		t.Helper()
+		l := newRekeyLog(t)
+		s, _ := l.open()
+		l.events(s, 3)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		chains, last, err := store.Chains(l.dir)
+		if err != nil || len(chains) != 1 || last != 3 {
+			t.Fatalf("chains %+v, last seq %d, %v", chains, last, err)
+		}
+		return l, last
+	}
+	newest := func(t *testing.T, l *rekeyLog) string {
+		t.Helper()
+		segs, err := store.ListSegments(l.dir)
+		if err != nil || len(segs) == 0 {
+			t.Fatalf("segments: %v %v", segs, err)
+		}
+		return l.path(segs[len(segs)-1].Name)
+	}
+	t.Run("an empty newest segment", func(t *testing.T) {
+		l, last := build(t)
+		if err := os.WriteFile(l.path(fmt.Sprintf("20261219-%012d.jsonl", last+1)), nil, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		chains, got, err := store.Chains(l.dir)
+		if err != nil || got != last || len(chains) != 1 {
+			t.Fatalf("chains %+v, last seq %d, %v; want seq %d", chains, got, err, last)
+		}
+	})
+	t.Run("a newest segment with only the start of a line", func(t *testing.T) {
+		l, last := build(t)
+		if err := os.WriteFile(l.path(fmt.Sprintf("20261219-%012d.jsonl", last+1)), []byte(`{"seq":4,"ts":"2026`), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if _, got, err := store.Chains(l.dir); err != nil || got != last {
+			t.Fatalf("last seq %d, %v; want seq %d", got, err, last)
+		}
+	})
+	t.Run("a last line caught mid-write", func(t *testing.T) {
+		l, last := build(t)
+		f, err := os.OpenFile(newest(t, l), os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(`{"seq":4,"ts":"2026-12-19T10:00:0`); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, got, err := store.Chains(l.dir); err != nil || got != last {
+			t.Fatalf("last seq %d, %v; want seq %d", got, err, last)
+		}
+	})
+	t.Run("a last complete line that is no entry", func(t *testing.T) {
+		l, _ := build(t)
+		f, err := os.OpenFile(newest(t, l), os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString("not an entry\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, got, err := store.Chains(l.dir)
+		if err == nil || got != 0 || !strings.Contains(err.Error(), "the last complete line of ") || !strings.Contains(err.Error(), "is not an entry") {
+			t.Fatalf("last seq %d, %v; want an error", got, err)
+		}
+	})
+	t.Run("a log without an entry", func(t *testing.T) {
+		l := newRekeyLog(t)
+		chains, got, err := store.Chains(l.dir)
+		if err != nil || got != 0 || len(chains) != 1 {
+			t.Fatalf("chains %+v, last seq %d, %v", chains, got, err)
+		}
+	})
 }

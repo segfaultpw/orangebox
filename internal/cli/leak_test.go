@@ -112,10 +112,10 @@ func TestRootKeysNeverReachTheDisk(t *testing.T) {
 	if found := leaktest.In("the pending key file", pendingAtReload, secrets...); len(found) > 0 {
 		t.Fatalf("while the key waited for the daemon:\n%s", strings.Join(found, "\n"))
 	}
-	// The pending file held the start state and the tags, nothing else of
+	// The pending file held the start state and the tag, nothing else of
 	// the key.
-	if offered.Start != seal.Start(next) || !bytes.Contains(pendingAtReload, offered.Start[:]) || offered.Ordinal != 1 || len(offered.Tags) != store.OfferWindow {
-		t.Fatalf("the offer the daemon read: ordinal %d, %d tags", offered.Ordinal, len(offered.Tags))
+	if offered.Start != seal.Start(next) || !bytes.Contains(pendingAtReload, offered.Start[:]) || offered.Ordinal != 1 || offered.Tag != store.ChainTag(next, 1) || len(pendingAtReload) != store.OfferSize {
+		t.Fatalf("the offer the daemon read: ordinal %d, tag %s, %d bytes", offered.Ordinal, offered.Tag, len(pendingAtReload))
 	}
 	assertNoLeak(t, "after the rekey", dir, secrets, map[string]string{"rekey's stderr": errs})
 	// The new chain's start state was consumed by the header of its

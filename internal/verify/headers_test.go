@@ -16,7 +16,7 @@ import (
 )
 
 func ref(root seal.Key, ordinal, start uint64) store.ChainRef {
-	return store.ChainRef{Ordinal: ordinal, Start: start, Tag: store.ChainTag(root, ordinal, start)}
+	return store.ChainRef{Ordinal: ordinal, Start: start, Tag: store.ChainTag(root, ordinal)}
 }
 
 // headerData is the data of a segment header that names chain after the
@@ -240,14 +240,14 @@ func TestStaleKeyStateCannotPassForThePresent(t *testing.T) {
 		want string
 	}{
 		"the header as it was":           {headerData(t, c1, c0), ""},
-		"the ordinal raised by one":      {headerData(t, store.ChainRef{Ordinal: 2, Start: 5, Tag: c1.Tag}, c0, store.ChainRef{Ordinal: 1, Start: 3, Tag: c1.Tag}), "key number 2 verifies the entries from seq 9 on, but it is not the key of chain 2 starting at seq 5"},
+		"the ordinal raised by one":      {headerData(t, store.ChainRef{Ordinal: 2, Start: 5, Tag: c1.Tag}, c0, store.ChainRef{Ordinal: 1, Start: 3, Tag: c1.Tag}), "key number 2 verifies the entries from seq 9 on, but it is not the key of chain 2, which the log says they are in"},
 		"chain 2's ordinal and tag":      {headerData(t, store.ChainRef{Ordinal: 2, Start: 5, Tag: c2.Tag}, c0, c1), "lists key chain 1 as starting at seq 5, which is not before the start of the chain after it, seq 5"},
 		"chain 2's own name":             {headerData(t, c2, c0, c1), "names seq 14 as the start of its key chain, which is not at or before it"},
 		"chain 2 among the pruned":       {headerData(t, c1, c0, c2), "names key chain 1 but lists 2 chains before it"},
 		"chain 2 in place of chain 0":    {headerData(t, c1, c2), "lists key chain 2 where chain 0 belongs: the chains before its own must be chains 0 to 0 in order"},
 		"chain 2 as chain 0":             {headerData(t, c1, store.ChainRef{Ordinal: 0, Start: 1, Tag: c2.Tag}), ""},
 		"as chain 3 after chains 0 to 2": {headerData(t, store.ChainRef{Ordinal: 3, Start: 5, Tag: c1.Tag}, c0, store.ChainRef{Ordinal: 1, Start: 2, Tag: c1.Tag}, c2), "lists key chain 2 as starting at seq 14, which is not before the start of the chain after it, seq 5"},
-		"as chain 3 with chain 2 moved":  {headerData(t, store.ChainRef{Ordinal: 3, Start: 5, Tag: c1.Tag}, c0, store.ChainRef{Ordinal: 1, Start: 2, Tag: c1.Tag}, store.ChainRef{Ordinal: 2, Start: 4, Tag: c2.Tag}), "key number 2 verifies the entries from seq 9 on, but it is not the key of chain 3 starting at seq 5"},
+		"as chain 3 with chain 2 moved":  {headerData(t, store.ChainRef{Ordinal: 3, Start: 5, Tag: c1.Tag}, c0, store.ChainRef{Ordinal: 1, Start: 2, Tag: c1.Tag}, store.ChainRef{Ordinal: 2, Start: 4, Tag: c2.Tag}), "key number 2 verifies the entries from seq 9 on, but it is not the key of chain 3, which the log says they are in"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := forgeLog(t, 9, stolen)
@@ -255,10 +255,16 @@ func TestStaleKeyStateCannotPassForThePresent(t *testing.T) {
 			f.add(entry.KindHeartbeat, "")
 			f.add(entry.KindHeartbeat, "")
 			r := f.verify(all...)
-			// Whatever the header says, chain 2's key seals nothing and
-			// reproduces no tag listed as pruned: a tag is of a root, an
-			// ordinal and a start together.
-			if !slices.Contains(r.UnusedRoots, 2) || strings.Contains(prunedOf(r), "{2 ") {
+			// Chain 2's key seals nothing here. It finds a place only as
+			// the pruned chain 2 it is, which takes a present chain of a
+			// higher ordinal, and for that ordinal the stolen state has no
+			// tag: a tag is of a root and an ordinal together. Listed
+			// under another ordinal its tag matches nothing.
+			if name == "as chain 3 with chain 2 moved" {
+				if r.OK() || !strings.Contains(prunedOf(r), "{2 ") {
+					t.Fatalf("chain 2 listed as pruned under its own ordinal: OK %v, pruned %v", r.OK(), r.PrunedRoots)
+				}
+			} else if !slices.Contains(r.UnusedRoots, 2) || strings.Contains(prunedOf(r), "{2 ") {
 				t.Fatalf("the key of the chain that was cut: unused %v pruned %v", r.UnusedRoots, r.PrunedRoots)
 			}
 			// With a header that can be read, the stolen key verifies the
@@ -454,7 +460,7 @@ func TestChainsAreCheckedAgainstTheKeysThatSealThem(t *testing.T) {
 			t.Fatalf("without keys the tag cannot be told: %q", r.ChainBreak)
 		}
 		r := f.verify(root, r2)
-		if r.OK() || r.ChainBreakSeq != 4 || !strings.Contains(r.ChainBreak, "key number 2 verifies the entries from seq 4 on, but it is not the key of chain 1 starting at seq 4 that the log says they are in: the chain's tag does not come from that key") {
+		if r.OK() || r.ChainBreakSeq != 4 || !strings.Contains(r.ChainBreak, "key number 2 verifies the entries from seq 4 on, but it is not the key of chain 1, which the log says they are in: the chain's tag does not come from that key") {
 			t.Fatalf("break %q at %d", r.ChainBreak, r.ChainBreakSeq)
 		}
 	})
@@ -462,7 +468,7 @@ func TestChainsAreCheckedAgainstTheKeysThatSealThem(t *testing.T) {
 	t.Run("a first header with the tag of another key", func(t *testing.T) {
 		f := rekeyed(t, ref(testRoot(0x44), 0, 1), ref(r2, 1, 4))
 		r := f.verify(r2, root)
-		if r.OK() || r.ChainBreakSeq != 1 || !strings.Contains(r.ChainBreak, "key number 2 verifies the entries from seq 1 on, but it is not the key of chain 0 starting at seq 1") {
+		if r.OK() || r.ChainBreakSeq != 1 || !strings.Contains(r.ChainBreak, "key number 2 verifies the entries from seq 1 on, but it is not the key of chain 0, which the log says they are in") {
 			t.Fatalf("break %q at %d", r.ChainBreak, r.ChainBreakSeq)
 		}
 	})
@@ -578,7 +584,7 @@ func TestSealStartStateCannotRelabelOrHide(t *testing.T) {
 	}
 	// What the holder of a start state can put where a tag belongs.
 	guess := func(state seal.Key, ordinal, start uint64) store.ChainRef {
-		return store.ChainRef{Ordinal: ordinal, Start: start, Tag: seal.ChainTag(state, ordinal, start)}
+		return store.ChainRef{Ordinal: ordinal, Start: start, Tag: seal.ChainTag(state, ordinal)}
 	}
 	relabel := func(tag string) store.ChainRef { return store.ChainRef{Ordinal: 3, Start: 40, Tag: tag} }
 
@@ -596,15 +602,22 @@ func TestSealStartStateCannotRelabelOrHide(t *testing.T) {
 		// The reviewer's r1 and r2: the present chain relabelled as chain
 		// 3, above every real start, with the real chains listed as pruned.
 		"r1, chain 1's state as chain 3, tag made with the state": {s1, 40, headerData(t, guess(s1, 3, 40), c0, c1, c2),
-			"key number 2 verifies the entries from seq 40 on, but it is not the key of chain 3 starting at seq 40", nil},
-		"r1, with chain 1's own tag":      {s1, 40, headerData(t, relabel(c1.Tag), c0, c1, c2), "but it is not the key of chain 3 starting at seq 40", nil},
-		"r1, with chain 2's tag":          {s1, 40, headerData(t, relabel(c2.Tag), c0, c1, c2), "but it is not the key of chain 3 starting at seq 40", nil},
-		"r1, tag made with a ratchet key": {s1, 40, headerData(t, guess(seal.Next(s1), 3, 40), c0, c1, c2), "but it is not the key of chain 3 starting at seq 40", nil},
-		"r2, chain 0's state as chain 3":  {s0, 40, headerData(t, guess(s0, 3, 40), c0, c1, c2), "key number 1 verifies the entries from seq 40 on, but it is not the key of chain 3 starting at seq 40", nil},
-		"r2, with chain 0's own tag":      {s0, 40, headerData(t, relabel(c0.Tag), c0, c1, c2), "but it is not the key of chain 3 starting at seq 40", nil},
-		// Another start for the chain's own ordinal.
-		"chain 1 moved to seq 40":      {s1, 40, headerData(t, store.ChainRef{Ordinal: 1, Start: 40, Tag: c1.Tag}, c0), "key number 2 verifies the entries from seq 40 on, but it is not the key of chain 1 starting at seq 40", nil},
-		"chain 1 under chain 2's name": {s1, 14, headerData(t, c2, c0, c1), "key number 2 verifies the entries from seq 14 on, but it is not the key of chain 2 starting at seq 14", nil},
+			"key number 2 verifies the entries from seq 40 on, but it is not the key of chain 3, which the log says they are in", nil},
+		"r1, with chain 1's own tag":      {s1, 40, headerData(t, relabel(c1.Tag), c0, c1, c2), "but it is not the key of chain 3, which the log says they are in", nil},
+		"r1, with chain 2's tag":          {s1, 40, headerData(t, relabel(c2.Tag), c0, c1, c2), "but it is not the key of chain 3, which the log says they are in", nil},
+		"r1, tag made with a ratchet key": {s1, 40, headerData(t, guess(seal.Next(s1), 3, 40), c0, c1, c2), "but it is not the key of chain 3, which the log says they are in", nil},
+		"r2, chain 0's state as chain 3":  {s0, 40, headerData(t, guess(s0, 3, 40), c0, c1, c2), "key number 1 verifies the entries from seq 40 on, but it is not the key of chain 3, which the log says they are in", nil},
+		"r2, with chain 0's own tag":      {s0, 40, headerData(t, relabel(c0.Tag), c0, c1, c2), "but it is not the key of chain 3, which the log says they are in", nil},
+		// Another start for the chain's own ordinal. The start is not under
+		// the tag, so this holds as far as it goes, like the rewrite under
+		// the true start below: the key of the chain it hides is left over.
+		"chain 1 moved to seq 40": {s1, 40, headerData(t, store.ChainRef{Ordinal: 1, Start: 40, Tag: c1.Tag}, c0), "", []seal.Key{k0, k1}},
+		"chain 1 moved to seq 3":  {s1, 3, headerData(t, store.ChainRef{Ordinal: 1, Start: 3, Tag: c1.Tag}, c0), "", []seal.Key{k0, k1}},
+		// Chain 0 cannot be moved: it alone starts at seq 1, and nothing
+		// else does.
+		"chain 0 moved to seq 40":      {s0, 40, asJSON(t, store.SegmentHeader{Chain: &store.ChainRef{Ordinal: 0, Start: 40, Tag: c0.Tag}}), "names key chain 0 starting at seq 40: chain 0, and only it, starts at seq 1", nil},
+		"chain 1 moved to seq 1":       {s1, 1, headerData(t, store.ChainRef{Ordinal: 1, Start: 1, Tag: c1.Tag}, c0), "chain 0, and only it, starts at seq 1", nil},
+		"chain 1 under chain 2's name": {s1, 14, headerData(t, c2, c0, c1), "key number 2 verifies the entries from seq 14 on, but it is not the key of chain 2, which the log says they are in", nil},
 		// The chain rewritten from its start under its own, true name. The
 		// header holds: what gives the forgery away is the key of the chain
 		// it hides.
@@ -617,7 +630,9 @@ func TestSealStartStateCannotRelabelOrHide(t *testing.T) {
 			f.add(entry.KindHeartbeat, "")
 			f.add(entry.KindHeartbeat, "")
 			r := f.verify(all...)
-			if r.BadMACCount != 0 || r.MACUncheckedFrom != 0 {
+			// A header that breaks the rule of seq 1 is not used at all, so
+			// nothing is checked under it.
+			if unusable := strings.Contains(tc.want, "starts at seq 1"); !unusable && (r.BadMACCount != 0 || r.MACUncheckedFrom != 0) {
 				t.Fatalf("the start state does not seal the forgery: %+v", r)
 			}
 			// With every key supplied the run fails: by the tag, or by the

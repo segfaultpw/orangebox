@@ -219,8 +219,8 @@ func (s *Store) Append(d Draft) (entry.Body, error) {
 // Rekey appends a rekey entry sealed by the current chain, then continues
 // with the chain of next: its seal start state seals the following entry,
 // which is the header of a new segment, written at once. The rekey entry's
-// data names the new chain, with the tag next holds for the seq it starts
-// at. The store never sees the chain's root key.
+// data names the new chain, with the tag next holds for it. The store never
+// sees the chain's root key.
 //
 // The switch has four steps, each synced before the next, so Open can
 // finish or undo it after a crash at any point: the new chain's first
@@ -248,12 +248,10 @@ func (s *Store) Rekey(next ChainOffer) error {
 		if next.Ordinal != ord {
 			return notStarted(fmt.Errorf("the key was prepared for chain %d, and the next chain of this log is chain %d", next.Ordinal, ord))
 		}
-		tag, ok := next.tagFor(pending.Seq)
-		if !ok {
-			return notStarted(fmt.Errorf("the new chain would start at seq %d, outside the %d seqs from %d on that the key was prepared for: the log moved on too far meanwhile, so run orangebox rekey again",
-				pending.Seq, len(next.Tags), next.FirstStart))
+		if !validTag(next.Tag) {
+			return notStarted(errors.New("the key was prepared without the tag of its chain"))
 		}
-		rd.Chain = &ChainRef{Ordinal: ord, Start: pending.Seq, Tag: tag}
+		rd.Chain = &ChainRef{Ordinal: ord, Start: pending.Seq, Tag: next.Tag}
 	}
 	if err := s.writeNextKey(pending); err != nil {
 		return notStarted(err)
@@ -602,12 +600,11 @@ func (s *Store) writeEntry(now time.Time, d Draft, advanceKey bool) (entry.Body,
 	return body, nil
 }
 
-// NextChain is the ordinal the next chain of the log gets and the first
-// seq it can start at, for an offer made right now. known is false when the
-// store does not know its chains.
-func (s *Store) NextChain() (ordinal, firstStart uint64, known bool) {
+// NextChain is the ordinal the next chain of the log gets. known is false
+// when the store does not know its chains.
+func (s *Store) NextChain() (ordinal uint64, known bool) {
 	if n := len(s.chains); n > 0 {
 		ordinal, known = s.chains[n-1].Ordinal+1, true
 	}
-	return ordinal, s.state.Seq + 1, known
+	return ordinal, known
 }

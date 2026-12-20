@@ -45,15 +45,15 @@ const (
 	// RekeyPendingName is the file in the state directory where orangebox
 	// rekey leaves the next key chain for the daemon to take on SIGHUP: a
 	// store.ChainOffer, which holds the chain's seal start state and its
-	// tags. The chain's root key is not in it: the daemon never has one.
+	// tag. The chain's root key is not in it: the daemon never has one.
 	RekeyPendingName = "rekey.pending"
 	// RuleRekeyRejected is the critical finding recorded when the daemon
 	// does not use a pending key.
 	RuleRekeyRejected = "rekey-rejected"
-	// rekeyPendingMaxAge is far beyond the few seconds orangebox rekey waits
+	// RekeyPendingMaxAge is far beyond the few seconds orangebox rekey waits
 	// for the daemon to take a key. An older file was left by a rekey that
 	// died, so nobody was shown its key.
-	rekeyPendingMaxAge = 30 * time.Second
+	RekeyPendingMaxAge = 30 * time.Second
 	// syncDelay matches the store's sync batching, so the newest entries
 	// reach the disk this soon after an append even when no more follow.
 	syncDelay = 100 * time.Millisecond
@@ -249,6 +249,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.wrap != nil {
 		d.st = d.wrap(st)
 	}
+	d.discardStalePending()
 	stopAlerts := d.startAlerts()
 	go d.runObservers()
 	d.startEntries(notes)
@@ -678,8 +679,34 @@ func (d *Daemon) storeNotes() {
 	}
 }
 
-// pendingMax is the size of the largest pending key file.
-var pendingMax = store.OfferSize(store.OfferWindow)
+// pendingMax is the size of a pending key file.
+const pendingMax = int64(store.OfferSize)
+
+// discardStalePending removes, at start, a pending key file that is older
+// than orangebox rekey waits: the rekey that wrote it was killed before it
+// could withdraw it, nobody was shown its key, and left in place it would
+// hold the new chain's seal start state on disk until the next reload and
+// stand in the way of the next rekey. A younger file is left for the rekey
+// that may still be waiting on it.
+func (d *Daemon) discardStalePending() {
+	path := filepath.Join(d.cfg.StateDir, RekeyPendingName)
+	fi, err := os.Lstat(path)
+	if err != nil || fi.IsDir() {
+		return
+	}
+	age := time.Since(fi.ModTime())
+	if age <= RekeyPendingMaxAge {
+		return
+	}
+	if err := os.Remove(path); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			d.log.Printf("rekey: %s is left from a rekey that did not finish and could not be removed: %v", RekeyPendingName, err)
+		}
+		return
+	}
+	d.log.Printf("rekey: removed %s, left %s ago by an orangebox rekey that did not finish; its key was shown to nobody and was not used",
+		RekeyPendingName, age.Round(time.Second))
+}
 
 // readPending reads the pending key through one descriptor, opened without
 // following a link and without blocking on a FIFO, so what is checked is
@@ -722,7 +749,7 @@ func checkPending(fi fs.FileInfo) error {
 			owner = strconv.FormatUint(uint64(sys.Uid), 10)
 		}
 		return fmt.Errorf("it is owned by uid %s, not the daemon's uid %d", owner, processUID())
-	case time.Since(fi.ModTime()) > rekeyPendingMaxAge:
+	case time.Since(fi.ModTime()) > RekeyPendingMaxAge:
 		return fmt.Errorf("it was written %s ago, longer than orangebox rekey waits, so nobody was shown its key",
 			time.Since(fi.ModTime()).Round(time.Second))
 	}

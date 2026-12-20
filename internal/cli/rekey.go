@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +11,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/segfaultpw/orangebox/internal/daemon"
 	"github.com/segfaultpw/orangebox/internal/entry"
@@ -58,11 +59,28 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 		return 1
 	}
 	pending := d.join(daemon.RekeyPendingName)
-	switch found, err := d.exists(daemon.RekeyPendingName); {
+	switch left, err := d.lstat(daemon.RekeyPendingName); {
+	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
 		return fail(stderr, "cannot check for %s: %s", pending, rootCause(err))
-	case found:
-		return fail(stderr, "another rekey is in progress: %s exists. If no rekey is running, remove that file and run rekey again", pending)
+	default:
+		// A rekey waits a few seconds for the daemon. A file older than the
+		// daemon would still accept was left by a rekey that was killed:
+		// nobody was shown its key, and it holds a seal start state that
+		// should not lie on disk.
+		age := time.Since(time.Unix(left.Mtim.Unix()))
+		if left.Mode&unix.S_IFMT == unix.S_IFDIR || age <= daemon.RekeyPendingMaxAge {
+			return fail(stderr, "another rekey is in progress: %s exists. If no rekey is running, run rekey again in %s: it then replaces the file",
+				pending, daemon.RekeyPendingMaxAge)
+		}
+		removed, err := d.removeIfSame(daemon.RekeyPendingName, left)
+		if err != nil {
+			return fail(stderr, "%s was left by a rekey that did not finish, %s ago, and cannot be removed: %s", pending, age.Round(time.Second), rootCause(err))
+		}
+		if removed {
+			_, _ = fmt.Fprintf(stderr, "orangebox: removed %s, left %s ago by a rekey that did not finish; its key was shown to nobody and was not used\n",
+				pending, age.Round(time.Second))
+		}
 	}
 	pid, running, err := daemonRunning(sys, d, a.noSystemd)
 	if err != nil {
@@ -82,9 +100,8 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 	if err != nil {
 		return failRead(stderr, dir, err)
 	}
-	// The new chain's tag covers its ordinal and the seq it starts at. The
-	// daemon decides the seq when it writes the rekey entry, so it is given
-	// the tag for each of the next seqs the chain can start at.
+	// The new chain's tag covers its ordinal, which is settled now: the one
+	// after the chain the log is in.
 	chains, lastSeq, err := store.Chains(d.readPath())
 	if err != nil {
 		return failRead(stderr, dir, err)
@@ -94,13 +111,15 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 			"move the state directory aside and run orangebox init for a new log", dir)
 	}
 	// The new root key stays in this process: the daemon gets the seal
-	// start state and the tags, the owner is shown the root once.
+	// start state and the tag, the owner is shown the root once.
 	next, err := seal.NewRoot()
 	if err != nil {
 		return fail(stderr, "cannot generate a key: %s", rootCause(err))
 	}
 	defer seal.Wipe(&next)
-	offer := store.OfferChain(next, chains[len(chains)-1].Ordinal+1, lastSeq+2, store.OfferWindow).Encode()
+	want := store.OfferChain(next, chains[len(chains)-1].Ordinal+1)
+	offer := want.Encode()
+	want.Start = seal.Key{}
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigs)
@@ -134,7 +153,7 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 			return code
 		}
 	}
-	return confirmRekey(fl, next, sigs, stdout, stderr)
+	return confirmRekey(fl, lastSeq, next, want, sigs, stdout, stderr)
 }
 
 // daemonRunning tells whether orangeboxd runs: systemd's view of the
@@ -148,17 +167,21 @@ func daemonRunning(sys System, d *stateDir, noSystemd bool) (pid int, running bo
 	return pid, pid != 0, err
 }
 
-// followerAtEnd returns a follower that has read the log up to its end.
+// followerAtEnd returns a follower placed at the end of the log, so that
+// it yields only the entries written from now on. It is placed there
+// without reading the log: a log that is being flooded grows while it is
+// read, and a rekey that had to read up to its end first might never start.
 func followerAtEnd(dir string) (*follower, error) {
 	segs, err := store.ListSegments(dir)
 	if err != nil {
 		return nil, err
 	}
 	fl := &follower{dir: dir, warn: io.Discard}
-	if len(segs) > 0 {
-		fl.cur = segs[len(segs)-1]
+	if len(segs) == 0 {
+		return fl, nil
 	}
-	if err := fl.poll(func(store.Record, error) bool { return true }); err != nil {
+	fl.cur = segs[len(segs)-1]
+	if fl.pos, err = store.EndOf(dir, fl.cur.Name); err != nil {
 		return nil, err
 	}
 	return fl, nil
@@ -213,19 +236,26 @@ type handover struct {
 	// sealed is set once the entry at nextSeq is read; ok when the new key
 	// seals it.
 	sealed, ok bool
-	rejected   string
-	readErr    error
+	// misnamed says how the log names the new chain otherwise than the
+	// new key does.
+	misnamed string
+	rejected string
+	readErr  error
 	// interrupted is set when a signal ended the wait before its time.
 	interrupted bool
 }
 
 // confirmRekey reads the entries the daemon writes after taking the key
 // and prints the key unless the log shows it was not used.
-func confirmRekey(fl *follower, next seal.Key, sigs <-chan os.Signal, stdout, stderr io.Writer) int {
-	h := watchHandover(fl, next, sigs)
+func confirmRekey(fl *follower, lastSeq uint64, next seal.Key, want store.ChainOffer, sigs <-chan os.Signal, stdout, stderr io.Writer) int {
+	h := watchHandover(fl, lastSeq, next, want, sigs)
 	switch {
 	case h.rejected != "":
 		return fail(stderr, "orangeboxd rejected the new key: %s", h.rejected)
+	case h.misnamed != "":
+		return fail(stderr, "%s, which is not what this rekey handed over, so the key was not printed. "+
+			"The log does not verify from seq %d on; run orangebox verify, and find out what changed %s on its way to orangeboxd",
+			h.misnamed, h.nextSeq, daemon.RekeyPendingName)
 	case h.sealed && !h.ok:
 		return fail(stderr, "the chain that starts at seq %d is not sealed with the new key, so the key was not printed; run orangebox verify", h.nextSeq)
 	}
@@ -261,32 +291,46 @@ func confirmRekey(fl *follower, next seal.Key, sigs <-chan os.Signal, stdout, st
 }
 
 // watchHandover reads the log for the handover, rekeyWait at most. The
-// reads run on their own goroutine, so neither a read that does not return
+// reads run on their own goroutines, so neither a read that does not return
 // nor an interrupt holds the wait past that; it then returns what was seen
 // so far, and the key is printed, because the daemon has taken it.
-func watchHandover(fl *follower, next seal.Key, sigs <-chan os.Signal) handover {
+//
+// The handover is looked for in two ways. One follows the log entry by
+// entry, which also finds a finding that the key was rejected. The other
+// looks only at where a new chain begins: the first entry of each segment
+// that was started since. A log that is written faster than it can be
+// followed would otherwise keep the handover out of sight, and whoever
+// floods the daemon could make every rekey end without its confirmation.
+// lastSeq is the seq the log ended with when rekey began.
+func watchHandover(fl *follower, lastSeq uint64, next seal.Key, want store.ChainOffer, sigs <-chan os.Signal) handover {
 	var (
 		mu sync.Mutex
 		h  handover
 	)
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	var once sync.Once
+	finished := func() bool { return h.readErr != nil || h.rejected != "" || h.sealed || h.misnamed != "" }
+	stopped := func() bool {
+		select {
+		case <-stop:
+			return true
+		default:
+			return false
+		}
+	}
+	// loop runs step every rekeyPoll until the handover is settled.
+	loop := func(step func() error) {
 		for {
-			err := fl.poll(func(rec store.Record, err error) bool {
-				if err != nil {
-					return true
-				}
-				mu.Lock()
-				defer mu.Unlock()
-				return h.observe(rec, next)
-			})
+			err := step()
 			mu.Lock()
-			h.readErr = err
-			finished := err != nil || h.rejected != "" || h.sealed
+			if err != nil && h.readErr == nil && !h.sealed {
+				h.readErr = err
+			}
+			end := finished()
 			mu.Unlock()
-			if finished {
+			if end {
+				once.Do(func() { close(done) })
 				return
 			}
 			select {
@@ -295,7 +339,33 @@ func watchHandover(fl *follower, next seal.Key, sigs <-chan os.Signal) handover 
 			case <-time.After(rekeyPoll):
 			}
 		}
-	}()
+	}
+	go loop(func() error {
+		return fl.poll(func(rec store.Record, err error) bool {
+			if stopped() {
+				return false
+			}
+			if err != nil {
+				return true
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return !finished() && h.observe(rec, next, want)
+		})
+	})
+	seen := map[string]bool{}
+	go loop(func() error {
+		pair, found, err := chainStart(fl.dir, lastSeq, next, seen)
+		if err != nil || !found {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !finished() && h.observe(pair[0], next, want) {
+			h.observe(pair[1], next, want)
+		}
+		return nil
+	})
 	timer := time.NewTimer(rekeyWait)
 	defer timer.Stop()
 	interrupted := false
@@ -312,9 +382,72 @@ func watchHandover(fl *follower, next seal.Key, sigs <-chan os.Signal) handover 
 	return h
 }
 
+// chainStart looks for the start of the chain of next among the segments
+// that begin after lastSeq+1, the earliest seq a new chain can have: a new
+// chain begins with the header of a segment of its own, sealed with the
+// chain's seal start state, and the rekey entry is the last entry of the
+// segment before it. It returns the two entries, the rekey entry first.
+// seen holds the segments that were looked at and are not it.
+func chainStart(dir string, lastSeq uint64, next seal.Key, seen map[string]bool) (pair [2]store.Record, found bool, err error) {
+	segs, err := store.ListSegments(dir)
+	if err != nil {
+		return pair, false, err
+	}
+	for i, sg := range segs {
+		if i == 0 || sg.First < lastSeq+2 || seen[sg.Name] {
+			continue
+		}
+		var first store.Record
+		got := false
+		if _, err := store.ReadSegment(dir, sg.Name, store.SegmentPos{}, func(rec store.Record, rerr error) bool {
+			first, got = rec, rerr == nil
+			return false
+		}); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return pair, false, err
+		}
+		if !got {
+			// Still empty: its first line is being written.
+			continue
+		}
+		seen[sg.Name] = true
+		if first.Body.Kind != entry.KindSegmentHeader || !first.Line.HashOK() || !first.Line.MACOK(seal.Start(next)) {
+			continue
+		}
+		rekey, ok, err := store.LastEntry(dir, segs[i-1].Name)
+		if err != nil || !ok || rekey.Body.Kind != entry.KindRekey || rekey.Body.Seq+1 != first.Body.Seq {
+			// Not a handover as the store writes one; following the log
+			// entry by entry is left to tell what it is.
+			continue
+		}
+		return [2]store.Record{rekey, first}, true, nil
+	}
+	return pair, false, nil
+}
+
 // observe takes one new entry and reports whether to read on.
-func (h *handover) observe(rec store.Record, next seal.Key) bool {
+//
+// The key is only printed for a chain the log names as this rekey made it:
+// the rekey entry, and the segment header the chain begins with, must give
+// it the ordinal and the tag of the offer and the seq after the rekey entry
+// as its start. A handover file that was changed on its way would
+// otherwise yield a printed key and a log that fails at the next verify.
+func (h *handover) observe(rec store.Record, next seal.Key, want store.ChainOffer) bool {
 	b := rec.Body
+	named := func(what string, c *store.ChainRef) bool {
+		switch {
+		case c == nil:
+			h.misnamed = fmt.Sprintf("the %s at seq %d names no key chain", what, b.Seq)
+		case c.Ordinal != want.Ordinal || c.Start != h.nextSeq:
+			h.misnamed = fmt.Sprintf("the %s at seq %d names key chain %d starting at seq %d, and the new key is that of chain %d starting at seq %d",
+				what, b.Seq, c.Ordinal, c.Start, want.Ordinal, h.nextSeq)
+		case c.Tag != want.Tag:
+			h.misnamed = fmt.Sprintf("the %s at seq %d gives key chain %d a tag that does not come from the new key", what, b.Seq, c.Ordinal)
+		}
+		return h.misnamed == ""
+	}
 	switch {
 	case h.nextSeq != 0:
 		if b.Seq != h.nextSeq {
@@ -323,13 +456,18 @@ func (h *handover) observe(rec store.Record, next seal.Key) bool {
 		// The first entry of the new chain is sealed with the seal start
 		// state of its root.
 		h.sealed, h.ok = true, rec.Line.HashOK() && rec.Line.MACOK(seal.Start(next))
+		if h.ok && b.Kind == entry.KindSegmentHeader {
+			if hdr, err := store.ParseSegmentHeader(b.Data); err != nil {
+				h.misnamed = fmt.Sprintf("the segment header at seq %d cannot be read", b.Seq)
+			} else {
+				named("segment header", hdr.Chain)
+			}
+		}
 		return false
 	case b.Kind == entry.KindRekey:
-		var data struct {
-			NextSeq uint64 `json:"next_seq"`
-		}
-		if json.Unmarshal(b.Data, &data) == nil && data.NextSeq == b.Seq+1 {
+		if data, err := store.ParseRekey(b.Data); err == nil && data.NextSeq == b.Seq+1 && rec.Line.HashOK() {
 			h.rekeySeq, h.nextSeq = b.Seq, data.NextSeq
+			return named("rekey entry", data.Chain)
 		}
 	case b.Kind == entry.KindFinding:
 		if f, err := decodeFinding(b); err == nil && f.Rule == daemon.RuleRekeyRejected {

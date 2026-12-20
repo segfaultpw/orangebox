@@ -33,7 +33,7 @@ func TestFindsEveryForm(t *testing.T) {
 	// What may be on disk is not reported: the seal start state, a chain
 	// tag, another key.
 	start := seal.Start(root)
-	allowed := append([]byte(seal.ChainTag(tagKey, 0, 1)), start[:]...)
+	allowed := append([]byte(seal.ChainTag(tagKey, 0)), start[:]...)
 	if found := In("a buffer", allowed, secrets...); len(found) != 0 {
 		t.Fatalf("found %v in what may be written", found)
 	}

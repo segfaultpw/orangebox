@@ -327,7 +327,7 @@ func TestStartWritesDaemonStartAndConfigLoad(t *testing.T) {
 		t.Fatalf("kinds = %v", got)
 	}
 	if h, err := store.ParseSegmentHeader(recs[0].Body.Data); err != nil || recs[0].Body.Seq != 1 || h.PrevSegment != "" || h.Chain == nil ||
-		*h.Chain != (store.ChainRef{Ordinal: 0, Start: 1, Tag: store.ChainTag(e.root, 0, 1)}) || len(h.Earlier) != 0 {
+		*h.Chain != (store.ChainRef{Ordinal: 0, Start: 1, Tag: store.ChainTag(e.root, 0)}) || len(h.Earlier) != 0 {
 		t.Fatalf("first header: seq %d %s (%v)", recs[0].Body.Seq, recs[0].Body.Data, err)
 	}
 	recs = recs[1:]

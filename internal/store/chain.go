@@ -28,22 +28,26 @@ import (
 // Ordinal counts the chains from 0, the chain that init started; each
 // rekey that takes effect starts the next. Start is the seq of the first
 // entry the chain's root key sealed: 1 for chain 0, otherwise the seq after
-// the rekey entry. Tag is ChainTag of the root key, which only whoever
-// holds that root can compute and anyone who is given it can check. It is
-// not secret. No key state the daemon ever holds can compute one: the seal
-// start state and the tag key are separate derivations of the root.
+// the rekey entry. Tag is ChainTag of the root key for the ordinal, which
+// only whoever holds that root can compute and anyone who is given it can
+// check. It is not secret. No key state the daemon ever holds can compute
+// one: the seal start state and the tag key are separate derivations of
+// the root. Start is not under the tag; it is sealed with the entry that
+// holds it, and it is the seq the chain's ratchet counts from.
 type ChainRef struct {
 	Ordinal uint64 `json:"ordinal"`
 	Start   uint64 `json:"start"`
 	Tag     string `json:"tag"`
 }
 
-// ChainTag is the tag of the chain with the given ordinal and start whose
-// root key is root: seal.ChainTag under seal.TagKey of the root. Only
-// orangebox init, rekey and verify, which hold a root in memory, call it;
-// nothing the daemon has can compute a tag.
-func ChainTag(root seal.Key, ordinal, start uint64) string {
-	return seal.ChainTag(seal.TagKey(root), ordinal, start)
+// ChainTag is the tag of the chain with the given ordinal whose root key is
+// root: seal.ChainTag under seal.TagKey of the root. Only orangebox init,
+// rekey and verify, which hold a root in memory, call it; nothing the
+// daemon has can compute a tag.
+func ChainTag(root seal.Key, ordinal uint64) string {
+	tagKey := seal.TagKey(root)
+	defer seal.Wipe(&tagKey)
+	return seal.ChainTag(tagKey, ordinal)
 }
 
 // ChainFileName is the file in the log directory in which orangebox init
@@ -59,7 +63,7 @@ const chainFileMax = 1024
 
 // InitialChain is chain 0 of a log whose first root key is root.
 func InitialChain(root seal.Key) ChainRef {
-	return ChainRef{Ordinal: 0, Start: 1, Tag: ChainTag(root, 0, 1)}
+	return ChainRef{Ordinal: 0, Start: 1, Tag: ChainTag(root, 0)}
 }
 
 // EncodeChain is the content of ChainFileName for c.
@@ -112,104 +116,167 @@ func validTag(tag string) bool {
 	return err == nil && len(b) == sha256.Size && strings.ToLower(tag) == tag
 }
 
-// OfferWindow is the number of start seqs orangebox rekey prepares a new
-// chain for.
-const OfferWindow = 4096
-
 // ChainOffer is a new key chain as orangebox rekey hands it to the daemon.
 // rekey holds the new root key and never passes it on: the daemon gets the
-// chain's seal start state, and the chain's tags, which rekey alone can
-// compute. A tag covers the seq the chain starts at, and that is only
-// settled when the daemon writes the rekey entry, so the offer carries the
-// tag for each of the seqs from FirstStart on at which the chain may start.
+// chain's seal start state and the chain's tag, which rekey alone can
+// compute. The tag covers the ordinal and not the seq the chain starts at,
+// which is only settled when the daemon writes the rekey entry: however
+// many entries are written between rekey reading the log and the daemon
+// taking the offer, the offer stays good.
 type ChainOffer struct {
 	// Start is the seal start state of the chain, seal.Start of its root.
 	Start seal.Key
-	// Ordinal is the chain's ordinal, and Tags[i] its tag when it starts at
-	// seq FirstStart+i.
-	Ordinal, FirstStart uint64
-	Tags                []string
+	// Ordinal is the chain's ordinal and Tag its tag.
+	Ordinal uint64
+	Tag     string
 }
 
 // OfferChain makes the offer of the chain whose root key is root, to be
-// chain ordinal, for the n start seqs from firstStart on.
-func OfferChain(root seal.Key, ordinal, firstStart uint64, n int) ChainOffer {
-	o := ChainOffer{Start: seal.Start(root), Ordinal: ordinal, FirstStart: firstStart, Tags: make([]string, n)}
-	tagKey := seal.TagKey(root)
-	for i := range o.Tags {
-		o.Tags[i] = seal.ChainTag(tagKey, ordinal, firstStart+uint64(i)) //nolint:gosec // an index is not negative
-	}
-	seal.Wipe(&tagKey)
-	return o
+// chain ordinal.
+func OfferChain(root seal.Key, ordinal uint64) ChainOffer {
+	return ChainOffer{Start: seal.Start(root), Ordinal: ordinal, Tag: ChainTag(root, ordinal)}
 }
 
-func (o ChainOffer) tagFor(start uint64) (string, bool) {
-	if start < o.FirstStart || start-o.FirstStart >= uint64(len(o.Tags)) {
-		return "", false
-	}
-	return o.Tags[start-o.FirstStart], true
-}
+const offerMagic = "OBXP"
 
-const (
-	offerMagic  = "OBXP"
-	offerHeader = len(offerMagic) + 8 + 8 + 4 + len(seal.Key{})
-)
+// OfferSize is the size of an encoded offer.
+const OfferSize = len(offerMagic) + 8 + len(seal.Key{}) + sha256.Size
 
 // Encode is the offer as a file, which orangebox rekey leaves for the
-// daemon: the magic "OBXP", the ordinal and the first start as 8 bytes big
-// endian each, the number of tags as 4 bytes big endian, the 32 bytes of
-// the seal start state, and the tags as 32 bytes each.
+// daemon, OfferSize bytes: the magic "OBXP", the ordinal as 8 bytes big
+// endian, the 32 bytes of the seal start state, and the 32 bytes of the
+// tag.
 func (o ChainOffer) Encode() []byte {
-	buf := make([]byte, offerHeader, offerHeader+len(o.Tags)*sha256.Size)
+	buf := make([]byte, 12, OfferSize)
 	copy(buf, offerMagic)
 	binary.BigEndian.PutUint64(buf[4:], o.Ordinal)
-	binary.BigEndian.PutUint64(buf[12:], o.FirstStart)
-	binary.BigEndian.PutUint32(buf[20:], uint32(len(o.Tags))) //nolint:gosec // at most OfferWindow
-	copy(buf[24:], o.Start[:])
-	for _, tag := range o.Tags {
-		b, _ := hex.DecodeString(tag) // OfferChain made it
-		buf = append(buf, b...)
-	}
-	return buf
+	buf = append(buf, o.Start[:]...)
+	tag, _ := hex.DecodeString(o.Tag) // OfferChain made it
+	return append(buf, tag...)
 }
-
-// OfferSize is the size of an encoded offer of n tags.
-func OfferSize(n int) int64 { return int64(offerHeader + n*sha256.Size) }
 
 // DecodeOffer reads an encoded offer.
 func DecodeOffer(data []byte) (ChainOffer, error) {
 	var o ChainOffer
-	if len(data) < offerHeader || string(data[:4]) != offerMagic {
+	if len(data) < len(offerMagic) || string(data[:4]) != offerMagic {
 		return o, errors.New("it is not a key file of orangebox rekey")
 	}
-	o.Ordinal, o.FirstStart = binary.BigEndian.Uint64(data[4:]), binary.BigEndian.Uint64(data[12:])
-	n := int(binary.BigEndian.Uint32(data[20:]))
-	if n == 0 || n > OfferWindow || int64(len(data)) != OfferSize(n) {
-		return ChainOffer{}, fmt.Errorf("it is %d bytes, which is not the size of a key file of orangebox rekey", len(data))
+	if len(data) != OfferSize {
+		return o, fmt.Errorf("it is %d bytes, and a key file of orangebox rekey is %d", len(data), OfferSize)
 	}
-	copy(o.Start[:], data[24:])
-	o.Tags = make([]string, n)
-	for i := range o.Tags {
-		at := offerHeader + i*sha256.Size
-		o.Tags[i] = hex.EncodeToString(data[at : at+sha256.Size])
-	}
+	o.Ordinal = binary.BigEndian.Uint64(data[4:])
+	copy(o.Start[:], data[12:])
+	o.Tag = hex.EncodeToString(data[12+len(o.Start):])
 	return o, nil
 }
 
 // Chains returns the key chains of the log in dir, the last being the one
-// it ends in, and the seq of its last entry; chains is nil when the log
-// does not name them, see SegmentHeader. It only reads, and orangebox rekey
-// uses it to prepare its offer beside a running daemon.
+// it ends in, and the seq of its last complete entry, 0 for a log without
+// one; chains is nil when the log does not name them, see SegmentHeader. It
+// only reads, and orangebox rekey uses it to prepare its offer beside a
+// running daemon: the newest segment may be empty or end in a line that is
+// still being written, and neither is taken for the end of the log.
 func Chains(dir string) (chains []ChainRef, lastSeq uint64, err error) {
 	segs, err := listSegments(dir)
 	if err != nil {
 		return nil, 0, err
 	}
-	if len(segs) > 0 {
-		lastSeq, _ = tailSeq(dir, segs[len(segs)-1].name)
+	if lastSeq, err = lastCompleteSeq(dir, segs); err != nil {
+		return nil, 0, err
 	}
 	chains, _, err = chainsOf(dir, segs, len(segs) == 0, 0)
 	return chains, lastSeq, err
+}
+
+// lastCompleteSeq returns the seq of the last complete line of the log, the
+// one before an unterminated tail, looking back over segments that hold no
+// complete line. A log without one gives 0. A last complete line that is
+// not an entry is an error: nothing can be built on a guess.
+func lastCompleteSeq(dir string, segs []segment) (uint64, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0, fmt.Errorf("open log directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	for i := len(segs) - 1; i >= 0; i-- {
+		rec, found, err := lastComplete(root, segs[i].name)
+		if err != nil || found {
+			return rec.Body.Seq, err
+		}
+	}
+	return 0, nil
+}
+
+// LastEntry returns the entry of the last complete line of segment name in
+// dir; found is false when the segment holds no complete line. It only
+// reads, beside a store that may be writing.
+func LastEntry(dir, name string) (rec Record, found bool, err error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return Record{}, false, fmt.Errorf("open log directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	return lastComplete(root, name)
+}
+
+// EndOf returns the place just after the last complete line of segment name
+// in dir, from which ReadSegment yields only what is written later. It
+// reads no entry, so the size of the log does not matter, and it does not
+// know the line's number: lines read from there count from 1.
+func EndOf(dir, name string) (SegmentPos, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return SegmentPos{}, fmt.Errorf("open log directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	f, err := openSegment(root, name)
+	if err != nil {
+		return SegmentPos{}, fmt.Errorf("open segment: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return SegmentPos{}, fmt.Errorf("stat segment: %w", err)
+	}
+	end, err := lastIndexByte(f, fi.Size(), '\n')
+	if err != nil {
+		return SegmentPos{}, err
+	}
+	return SegmentPos{Offset: end + 1}, nil
+}
+
+func lastComplete(root *os.Root, name string) (rec Record, found bool, err error) {
+	f, err := openSegment(root, name)
+	if err != nil {
+		return rec, false, fmt.Errorf("open segment: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return rec, false, fmt.Errorf("stat segment: %w", err)
+	}
+	end, err := lastIndexByte(f, fi.Size(), '\n')
+	if err != nil {
+		return rec, false, err
+	}
+	if end < 0 {
+		return rec, false, nil
+	}
+	start, err := lastIndexByte(f, end, '\n')
+	if err != nil {
+		return rec, false, err
+	}
+	buf := make([]byte, end-(start+1))
+	if _, err := f.ReadAt(buf, start+1); err != nil {
+		return rec, false, fmt.Errorf("read last entry of %s: %w", name, err)
+	}
+	if rec, err = parseRecord(buf, name, 0); err != nil {
+		return Record{}, false, fmt.Errorf("the last complete line of %s is not an entry: %w", name, err)
+	}
+	if rec.Body.Seq == 0 {
+		return Record{}, false, fmt.Errorf("the last complete line of %s has seq 0", name)
+	}
+	return rec, true, nil
 }
 
 // SegmentHeader is the data of a segment_header entry, the first entry of
@@ -408,6 +475,6 @@ func (s *Store) advance(st seal.State) error {
 // and tests that drive a store themselves; orangeboxd never holds a root to
 // call it with.
 func OfferNext(s *Store, root seal.Key) ChainOffer {
-	ordinal, first, _ := s.NextChain()
-	return OfferChain(root, ordinal, first, 8)
+	ordinal, _ := s.NextChain()
+	return OfferChain(root, ordinal)
 }

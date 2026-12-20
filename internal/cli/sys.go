@@ -193,6 +193,15 @@ func (d *stateDir) removeIfHeld(name string, fi fs.FileInfo) (removed bool, err 
 	return true, nil
 }
 
+// removeIfSame is removeIfHeld for a file known by its stat. A name that
+// cannot be looked at any more counts as not holding that file.
+func (d *stateDir) removeIfSame(name string, want unix.Stat_t) (removed bool, err error) {
+	if st, serr := d.lstat(name); serr != nil || st.Dev != want.Dev || st.Ino != want.Ino {
+		return false, nil //nolint:nilerr // gone or replaced: nothing of this file is left to remove
+	}
+	return d.removeStale(name)
+}
+
 // removeStale removes what is at name, which must not be a directory, and
 // reports whether something was there.
 func (d *stateDir) removeStale(name string) (removed bool, err error) {

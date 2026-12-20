@@ -166,7 +166,7 @@ func printedKey(t *testing.T, dir, out string) seal.Key {
 		t.Fatalf("key file holds seq %d and %x; want seq 1 and the seal start state of the printed key, never the key itself", st.Seq, st.Key)
 	}
 	chain, err := os.ReadFile(filepath.Join(dir, store.ChainFileName))
-	if want := `{"ordinal":0,"start":1,"tag":"` + store.ChainTag(root, 0, 1) + `"}` + "\n"; err != nil || string(chain) != want {
+	if want := `{"ordinal":0,"start":1,"tag":"` + store.ChainTag(root, 0) + `"}` + "\n"; err != nil || string(chain) != want {
 		t.Fatalf("%s holds %q (%v), want %q", store.ChainFileName, chain, err, want)
 	}
 	return root

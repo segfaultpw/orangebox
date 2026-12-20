@@ -97,7 +97,7 @@ func readAll(t *testing.T, dir string) []Record {
 
 // chain0 is the tag-bearing chain of a log whose first key is root.
 func chain0(root seal.Key) string {
-	return `{"ordinal":0,"start":1,"tag":"` + ChainTag(root, 0, 1) + `"}`
+	return `{"ordinal":0,"start":1,"tag":"` + ChainTag(root, 0) + `"}`
 }
 
 // afterHeader checks that recs starts with the header of a log's first
@@ -599,14 +599,14 @@ func TestRekeySwitchesChain(t *testing.T) {
 	if rk.Body.Kind != entry.KindRekey || rk.Body.Seq != 4 {
 		t.Fatalf("fourth entry = %+v, want the rekey entry", rk.Body)
 	}
-	if want := `{"next_seq":5,"chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1, 5) + `"}}`; string(rk.Body.Data) != want {
+	if want := `{"next_seq":5,"chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1) + `"}}`; string(rk.Body.Data) != want {
 		t.Fatalf("rekey data = %s, want %s", rk.Body.Data, want)
 	}
 	if !rk.Line.MACOK(seal.At(root, 4)) {
 		t.Fatal("rekey entry is not signed by the old chain")
 	}
 	hdr := recs[4]
-	wantHdr := `{"prev_segment":"20261219-000000000001.jsonl","chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1, 5) + `"},"earlier":[` + chain0(root) + `]}`
+	wantHdr := `{"prev_segment":"20261219-000000000001.jsonl","chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1) + `"},"earlier":[` + chain0(root) + `]}`
 	if hdr.Body.Kind != entry.KindSegmentHeader || hdr.Segment != "20261219-000000000005.jsonl" || string(hdr.Body.Data) != wantHdr {
 		t.Fatalf("first entry of the new chain = %s %s in %s, want the header %s", hdr.Body.Kind, hdr.Body.Data, hdr.Segment, wantHdr)
 	}
@@ -827,7 +827,7 @@ func TestRekeyRightAfterDateRotation(t *testing.T) {
 	if recs[1].Body.Kind != entry.KindSegmentHeader || recs[2].Body.Kind != entry.KindRekey || recs[3].Body.Kind != entry.KindSegmentHeader {
 		t.Fatalf("kinds = %s %s %s", recs[1].Body.Kind, recs[2].Body.Kind, recs[3].Body.Kind)
 	}
-	if want := `{"next_seq":5,"chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1, 5) + `"}}`; string(recs[2].Body.Data) != want {
+	if want := `{"next_seq":5,"chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1) + `"}}`; string(recs[2].Body.Data) != want {
 		t.Fatalf("rekey data = %s", recs[2].Body.Data)
 	}
 	if !recs[1].Line.MACOK(seal.At(root, 3)) || !recs[2].Line.MACOK(seal.At(root, 4)) || !recs[3].Line.MACOK(seal.Start(next)) || !recs[4].Line.MACOK(seal.At(next, 2)) {

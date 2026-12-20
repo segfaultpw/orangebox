@@ -169,7 +169,7 @@ func TestVerifyNoticeAndMaxRatchet(t *testing.T) {
 	// entry is a segment header that names the first chain. It is written
 	// by hand: the store would need the ten million entries before it.
 	const first = slowStartSeq + 1
-	chain := store.ChainRef{Ordinal: 0, Start: 1, Tag: store.ChainTag(root, 0, 1)}
+	chain := store.ChainRef{Ordinal: 0, Start: 1, Tag: store.ChainTag(root, 0)}
 	data, err := json.Marshal(store.SegmentHeader{PrevSegment: "20261218-000000000001.jsonl", Chain: &chain})
 	if err != nil {
 		t.Fatal(err)

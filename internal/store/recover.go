@@ -61,12 +61,11 @@ var processUID = os.Geteuid
 // report. A key ahead of the log is kept, leaving a visible seq gap. An
 // unusable last entry leaves its segment untouched and the log continues in a
 // new segment whose first entry has an empty prev.
-func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
+func (s *Store) recover(st seal.State) (notes []RecoveryNote, err error) {
 	segs, err := listSegments(s.dir)
 	if err != nil {
 		return nil, err
 	}
-	var notes []RecoveryNote
 	for len(segs) > 0 {
 		last := segs[len(segs)-1]
 		cut, size, err := s.trimTornTail(last.name)
@@ -104,7 +103,13 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 	if s.chains == nil {
 		notes = append(notes, RecoveryNote{Rule: RuleChainsLost, Message: s.chainsLost(len(segs) == 0, st.Seq)})
 	}
-	defer func() { s.startChain(lastRekey) }()
+	// Only a start that succeeds writes the header: a failing Open leaves
+	// the log as it found it.
+	defer func() {
+		if err == nil {
+			s.startChain(lastRekey)
+		}
+	}()
 
 	s.state = st
 	if len(segs) == 0 {
@@ -168,8 +173,17 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 				entries(next-st.Seq), st.Seq, s.lastSeq, next),
 		})
 	}
+	if recoverFault != nil {
+		if err := recoverFault(); err != nil {
+			return nil, err
+		}
+	}
 	return notes, nil
 }
+
+// recoverFault is nil except in tests, which return an error from it to
+// make a start fail after the log was read.
+var recoverFault func() error
 
 // recoverCorrupt continues after an unusable last entry. The newest segment
 // is left as it is and the next Append starts a new segment, whose header
