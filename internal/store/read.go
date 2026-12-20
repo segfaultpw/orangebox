@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"iter"
 	"os"
 	"syscall"
@@ -119,6 +120,11 @@ func readSegments(dir string, segs []segment) iter.Seq2[Record, error] {
 
 func readSegment(root *os.Root, name string, newest bool, yield func(Record, error) bool) bool {
 	f, err := openSegment(root, name)
+	// A segment listed and then gone was pruned in between. A reader that
+	// needs every entry sees the hole in the seq numbers.
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
 	if err != nil {
 		return yield(Record{Segment: name}, fmt.Errorf("open segment: %w", err))
 	}
