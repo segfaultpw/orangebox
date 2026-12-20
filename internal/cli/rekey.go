@@ -24,6 +24,9 @@ var rekeyWait = 5 * time.Second
 
 const rekeyPoll = 10 * time.Millisecond
 
+// verifyBothKeys ends every message of a handover rekey could not confirm.
+const verifyBothKeys = `After orangeboxd restarts, "orangebox verify" with both keys shows whether the new key took effect.`
+
 func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 	a, code, ok := parseAdmin("rekey", args, stderr)
 	if !ok {
@@ -235,6 +238,7 @@ func confirmRekey(fl *follower, next seal.Key, stdout, stderr io.Writer) int {
 		warning = fmt.Sprintf("orangeboxd took the new key but recorded no rekey within %s. Keep the key above anyway: "+
 			"if the log later shows a rekey entry, it verifies the entries after it. Until then the old key is still in force.", rekeyWait)
 	}
+	warning += " " + verifyBothKeys
 	return fail(stderr, "%s", warning)
 }
 

@@ -146,6 +146,12 @@ func checkFresh(d *stateDir, stderr io.Writer) (int, bool) {
 	case found:
 		return fail(stderr, `already initialized; use "sudo orangebox rekey" to start a new key`), false
 	}
+	switch found, err := d.exists(store.NextKeyFileName); {
+	case err != nil:
+		return fail(stderr, "cannot check for %s: %s", d.join(store.NextKeyFileName), rootCause(err)), false
+	case found:
+		return fail(stderr, "%s exists, left by an interrupted rekey; do not run init over it", d.join(store.NextKeyFileName)), false
+	}
 	segs, err := store.ListSegments(d.readPath())
 	switch {
 	case err != nil:

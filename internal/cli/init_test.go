@@ -232,6 +232,25 @@ func TestInitRefusesWhenAlreadyInitialized(t *testing.T) {
 	}
 }
 
+func TestInitRefusesInterruptedRekey(t *testing.T) {
+	dir, cfg := initDir(t)
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(dir, store.NextKeyFileName)
+	if err := os.WriteFile(next, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sys := newFakeSystem()
+	code, out, errs := runAdmin(sys, initArgs(dir, cfg)...)
+	if code != 1 || out != "" || errs != "orangebox: "+next+" exists, left by an interrupted rekey; do not run init over it\n" {
+		t.Fatalf("init over a side file: %d %q %q", code, out, errs)
+	}
+	if present(filepath.Join(dir, store.KeyFileName)) || len(sys.recorded()) != 0 {
+		t.Fatalf("init went on: calls %v", sys.recorded())
+	}
+}
+
 func TestInitRefusesLogWithoutKey(t *testing.T) {
 	l := newTestLog(t)
 	l.event(bash("ls", "s"), "")

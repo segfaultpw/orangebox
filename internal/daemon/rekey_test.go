@@ -329,6 +329,29 @@ func TestPendingKeyThatCannotBeRemovedIsNotUsed(t *testing.T) {
 	}
 }
 
+func TestRekeyTheStoreDidNotStartIsRejected(t *testing.T) {
+	e := newEnv(t)
+	r := e.startDetecting()
+	// A side file left from an earlier interrupted rekey keeps the store
+	// from starting another.
+	if err := os.WriteFile(filepath.Join(e.cfg.StateDir, store.NextKeyFileName), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.writePending()
+	r.reload()
+	e.assertNoPending()
+	rej := rekeyRejections(t, r.records())
+	want := RekeyPendingName + " was not used: the rekey was not started: " + store.NextKeyFileName + " is left from an interrupted rekey"
+	if len(rej) != 1 || !strings.Contains(rej[0].Message, want) {
+		t.Fatalf("rejections %+v, want one containing %q", rej, want)
+	}
+	for _, rec := range r.records() {
+		if rec.Body.Kind == entry.KindRekey {
+			t.Fatalf("rekey entry %d although the store did not start the rekey", rec.Body.Seq)
+		}
+	}
+}
+
 // Rekey fails without writing anything in the mode "refuse-rekey", as a
 // store does that cannot append.
 func (f *faultyStore) Rekey(k seal.Key) error {
@@ -366,44 +389,20 @@ func TestRekeyFailureLeavesOldKeyInForce(t *testing.T) {
 	}
 }
 
-// TestRekeyCrashOrders shows what the store's recovery makes of a crash
-// inside Store.Rekey, before its sync: the rekey entry on disk with the key
-// file not yet switched, or the reverse. Once Rekey has returned, both are
-// synced, so orangebox rekey never confirms a handover that can be lost
-// this way; the cases are a crash of the daemon during Rekey itself.
+// TestRekeyCrashOrders arranges on disk what a crash inside Store.Rekey can
+// leave, after the daemon took the pending key, and starts the daemon on
+// it. Rekey syncs each of its steps before the next, so these are the only
+// orders: the side file with the new chain's first state is on disk, and
+// the rekey entry either is or is not. Either way the log verifies with
+// the keys rekey printed, and the finding says which key is in force.
 func TestRekeyCrashOrders(t *testing.T) {
 	cases := map[string]struct {
-		damage func(t *testing.T, e *env, rekeySeq uint64, next seal.Key)
-		rule   string
-		sev    detect.Severity
-		// oldOnly and both are what verify reports with the old key alone and
-		// with both keys; newSealsAfter is whether the entries after the
-		// rekey seq are sealed by a chain started from the printed key.
-		oldOnlyUncheckedFrom, oldOnlyBadMAC, bothBadMAC uint64
-		bothChainOK, newSealsAfter                      bool
+		keepEntry  bool
+		rule       string
+		tookEffect bool
 	}{
-		// The kernel wrote back the segment but not the key file.
-		"entry on disk, key file not switched": {
-			damage: func(t *testing.T, e *env, s uint64, _ seal.Key) {
-				keepThrough(t, e, s)
-				if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: s, Key: seal.At(e.root, s)}); err != nil {
-					t.Fatal(err)
-				}
-			},
-			rule: store.RuleKeyRecovered, sev: detect.Low,
-			bothChainOK: true, bothBadMAC: 1, oldOnlyUncheckedFrom: 1,
-		},
-		// The kernel wrote back the key file but not the rekey entry.
-		"key file switched, entry not on disk": {
-			damage: func(t *testing.T, e *env, s uint64, next seal.Key) {
-				keepThrough(t, e, s-1)
-				if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: s + 1, Key: next}); err != nil {
-					t.Fatal(err)
-				}
-			},
-			rule: store.RuleKeyLogMismatch, sev: detect.Critical,
-			bothChainOK: false, bothBadMAC: 1, oldOnlyBadMAC: 1, newSealsAfter: true,
-		},
+		"side file and entry on disk, key file not switched": {keepEntry: true, rule: store.RuleRekeyCompleted, tookEffect: true},
+		"side file on disk, entry not":                       {keepEntry: false, rule: store.RuleRekeyAbandoned},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -415,50 +414,52 @@ func TestRekeyCrashOrders(t *testing.T) {
 			s := lastOfKind(t, r.records(), entry.KindRekey).Body.Seq
 			r.stop()
 
-			c.damage(t, e, s, next)
+			last := s
+			if !c.keepEntry {
+				last = s - 1
+			}
+			keepThrough(t, e, last)
+			if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: s, Key: seal.At(e.root, s)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.NextKeyFileName), seal.State{Seq: s + 1, Key: next}); err != nil {
+				t.Fatal(err)
+			}
+
 			r = e.startDetecting()
 			r.sendEvent(bashHook(t, "pwd"))
 			r.stop()
 			var notes []detect.Finding
 			for _, f := range findings(t, r.records()) {
-				if f.Rule == store.RuleKeyRecovered || f.Rule == store.RuleKeyLogMismatch {
+				switch f.Rule {
+				case store.RuleKeyRecovered, store.RuleKeyLogMismatch, store.RuleRekeyCompleted, store.RuleRekeyAbandoned, store.RuleRekeyIncomplete:
 					notes = append(notes, f)
 				}
 			}
-			if len(notes) != 1 || notes[0].Rule != c.rule || notes[0].Severity != c.sev {
-				t.Fatalf("recovery findings %+v, want one %s/%s", notes, c.rule, c.sev)
+			if len(notes) != 1 || notes[0].Rule != c.rule || notes[0].Severity != detect.Low {
+				t.Fatalf("recovery findings %+v, want one %s/low", notes, c.rule)
 			}
-			t.Logf("recovery: %s: %s", notes[0].Rule, notes[0].Message)
+			if _, err := os.Lstat(filepath.Join(e.cfg.StateDir, store.NextKeyFileName)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("side file left: %v", err)
+			}
 
 			both, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root, next}})
 			if err != nil {
 				t.Fatal(err)
 			}
+			if !both.OK() || both.MACUncheckedFrom != 0 {
+				t.Fatalf("verify with both keys: %+v", both)
+			}
 			old, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Logf("both keys: chain ok %v, first bad MAC %d, unchecked from %d", both.ChainOK, both.MACBadSeq, both.MACUncheckedFrom)
-			t.Logf("old key only: chain ok %v, first bad MAC %d, unchecked from %d", old.ChainOK, old.MACBadSeq, old.MACUncheckedFrom)
-			// Every case leaves entries after the rekey that no list of the
-			// printed keys verifies: the concern this test pins.
-			if both.OK() {
-				t.Fatalf("verify with both keys passed: %+v", both)
-			}
-			if both.ChainOK != c.bothChainOK || both.MACBadSeq != c.bothBadMAC*(s+1) {
-				t.Fatalf("both keys: %+v", both)
-			}
-			if old.MACUncheckedFrom != c.oldOnlyUncheckedFrom*(s+1) || old.MACBadSeq != c.oldOnlyBadMAC*(s+1) {
-				t.Fatalf("old key only: %+v", old)
-			}
-			sealedByNew := true
-			for _, rec := range r.records() {
-				if rec.Body.Seq > s && !rec.Line.MACOK(seal.At(next, rec.Body.Seq-s)) {
-					sealedByNew = false
+			if c.tookEffect {
+				if old.MACUncheckedFrom != s+1 || old.BadMACCount != 0 {
+					t.Fatalf("verify with the old key: %+v", old)
 				}
-			}
-			if sealedByNew != c.newSealsAfter {
-				t.Fatalf("entries after seq %d sealed by the printed key: %v, want %v", s, sealedByNew, c.newSealsAfter)
+			} else if !old.OK() {
+				t.Fatalf("verify with the old key after an abandoned rekey: %+v", old)
 			}
 		})
 	}

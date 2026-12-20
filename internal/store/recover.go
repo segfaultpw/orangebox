@@ -3,11 +3,16 @@ package store
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"strconv"
+	"syscall"
 	"time"
 
+	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/seal"
 )
 
@@ -27,7 +32,19 @@ const (
 	RuleKeyLogMismatch = "key-log-mismatch"
 	RuleKeyRecovered   = "key-recovered"
 	RuleLogCorrupt     = "log-corrupt"
+	// RuleRekeyCompleted: a rekey stopped after its entry was written and
+	// was finished from NextKeyFileName.
+	RuleRekeyCompleted = "rekey-completed"
+	// RuleRekeyAbandoned: a rekey stopped before its entry was written; the
+	// old chain stays in force.
+	RuleRekeyAbandoned = "rekey-abandoned"
+	// RuleRekeyIncomplete: NextKeyFileName is not a file Rekey wrote, so it
+	// was neither used nor removed.
+	RuleRekeyIncomplete = "rekey-incomplete"
 )
+
+// processUID is the uid NextKeyFileName must belong to; tests replace it.
+var processUID = os.Geteuid
 
 // recover brings the log and key file into a state Append can continue from.
 // Sequence numbers are never reused.
@@ -66,6 +83,14 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 			return nil, fmt.Errorf("remove empty segment: %w", err)
 		}
 		segs = segs[:len(segs)-1]
+	}
+
+	st, note, err := s.recoverRekey(segs, st)
+	if err != nil {
+		return nil, err
+	}
+	if note != nil {
+		notes = append(notes, *note)
 	}
 
 	s.state = st
@@ -197,6 +222,127 @@ func highestKnownSeq(dir string, segs []segment) (uint64, error) {
 		}
 	}
 	return max(known, tailBase+tailLines), nil
+}
+
+// recoverRekey finishes or undoes a rekey that stopped before it removed
+// NextKeyFileName, and returns the state to continue from. The new chain is
+// in force exactly when the log holds the rekey entry that hands over to
+// it, so that entry decides.
+func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, *RecoveryNote, error) {
+	fi, err := s.root.Lstat(NextKeyFileName)
+	if errors.Is(err, fs.ErrNotExist) {
+		return st, nil, nil
+	}
+	if err != nil {
+		return st, nil, fmt.Errorf("stat %s: %w", NextKeyFileName, err)
+	}
+	next, why, err := s.readNextKey(fi)
+	if err != nil {
+		return st, nil, err
+	}
+	if why != "" {
+		return st, &RecoveryNote{
+			Rule: RuleRekeyIncomplete,
+			Message: fmt.Sprintf("%s was found but %s; it was left in place for inspection and the current key stays in force",
+				NextKeyFileName, why),
+		}, nil
+	}
+	found := false
+	if next.Seq >= 2 {
+		if found, err = hasRekeyAt(s.dir, segs, next.Seq-1); err != nil {
+			return st, nil, err
+		}
+	}
+	if !found {
+		if err := s.removeNextKey(); err != nil {
+			return st, nil, err
+		}
+		return st, &RecoveryNote{
+			Rule:    RuleRekeyAbandoned,
+			Message: "a rekey was interrupted before its entry was written; the old key stays in force",
+		}, nil
+	}
+	if err := s.setState(next); err != nil {
+		return st, nil, err
+	}
+	if err := s.removeNextKey(); err != nil {
+		return st, nil, err
+	}
+	return next, &RecoveryNote{
+		Rule: RuleRekeyCompleted,
+		Message: fmt.Sprintf("a rekey was interrupted after its entry at seq %d was written; it was finished and the new key seals the entries from seq %d",
+			next.Seq-1, next.Seq),
+	}, nil
+}
+
+// readNextKey reads NextKeyFileName, which fi describes without following
+// a link, through one descriptor. why says what makes it unusable; errors
+// are I/O failures.
+func (s *Store) readNextKey(fi fs.FileInfo) (st seal.State, why string, err error) {
+	if !fi.Mode().IsRegular() {
+		return st, "it is not a regular file", nil
+	}
+	f, err := s.root.Open(NextKeyFileName)
+	if err != nil {
+		return st, "", fmt.Errorf("open %s: %w", NextKeyFileName, err)
+	}
+	defer func() { _ = f.Close() }()
+	open, err := f.Stat()
+	if err != nil {
+		return st, "", fmt.Errorf("stat %s: %w", NextKeyFileName, err)
+	}
+	sys, ok := open.Sys().(*syscall.Stat_t)
+	switch {
+	case !os.SameFile(fi, open):
+		return st, "it changed while it was read", nil
+	case open.Size() != nextKeyBytes:
+		return st, fmt.Sprintf("it is %d bytes, not %d", open.Size(), nextKeyBytes), nil
+	case open.Mode().Perm() != 0o600:
+		return st, fmt.Sprintf("it has mode %04o, not 0600", open.Mode().Perm()), nil
+	case !ok || int(sys.Uid) != processUID():
+		return st, fmt.Sprintf("it is not owned by uid %d", processUID()), nil
+	}
+	// The descriptor's own link in /proc reopens the same file whatever
+	// happens to its name.
+	st, err = seal.LoadState("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))) //nolint:gosec // descriptors fit in an int
+	if err != nil {
+		return seal.State{}, "it is not a valid key file", nil
+	}
+	return st, "", nil
+}
+
+// nextKeyBytes is the size of the key file format: a four byte magic, the
+// seq and the key.
+const nextKeyBytes = 4 + 8 + int64(len(seal.Key{}))
+
+// hasRekeyAt reports whether the log holds a rekey entry at seq that hands
+// over to the chain starting at seq+1.
+func hasRekeyAt(dir string, segs []segment, seq uint64) (bool, error) {
+	from := 0
+	for i, sg := range segs {
+		if sg.first <= seq {
+			from = i
+		}
+	}
+	for rec, err := range readSegments(dir, segs[from:]) {
+		var le *LineError
+		switch {
+		case errors.As(err, &le):
+			continue
+		case err != nil:
+			return false, err
+		case rec.Body.Seq != seq:
+			continue
+		}
+		if rec.Body.Kind != entry.KindRekey || !rec.Line.HashOK() {
+			return false, nil
+		}
+		var data struct {
+			NextSeq uint64 `json:"next_seq"`
+		}
+		return json.Unmarshal(rec.Body.Data, &data) == nil && data.NextSeq == seq+1, nil
+	}
+	return false, nil
 }
 
 func (s *Store) setState(st seal.State) error {

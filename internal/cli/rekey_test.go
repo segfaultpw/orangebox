@@ -311,7 +311,8 @@ func TestRekeyTakenButNotRecordedStillPrintsKey(t *testing.T) {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
 	}
 	want := "orangebox: orangeboxd took the new key but recorded no rekey within 300ms. Keep the key above anyway: " +
-		"if the log later shows a rekey entry, it verifies the entries after it. Until then the old key is still in force.\n"
+		"if the log later shows a rekey entry, it verifies the entries after it. Until then the old key is still in force. " +
+		"After orangeboxd restarts, \"orangebox verify\" with both keys shows whether the new key took effect.\n"
 	if errs != want {
 		t.Fatalf("stderr %q, want %q", errs, want)
 	}
@@ -344,7 +345,8 @@ func TestRekeyUnconfirmedHandoverStillPrintsKey(t *testing.T) {
 		t.Fatalf("stdout %q, %v", out, err)
 	}
 	want := "orangebox: warning: orangeboxd recorded the rekey at seq 3, but no entry under the new key appeared within 300ms to confirm it. " +
-		"Keep the key above: it verifies the entries from seq 4 on.\n"
+		"Keep the key above: it verifies the entries from seq 4 on. " +
+		"After orangeboxd restarts, \"orangebox verify\" with both keys shows whether the new key took effect.\n"
 	if errs != want {
 		t.Fatalf("stderr %q, want %q", errs, want)
 	}

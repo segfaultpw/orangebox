@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -18,12 +19,20 @@ import (
 const (
 	// KeyFileName is the name of the key file inside the log directory.
 	KeyFileName = "seal.key"
+	// NextKeyFileName holds the first state of the new chain while a rekey
+	// is in progress, so a crash in the middle of it can be finished or
+	// undone from what is on disk.
+	NextKeyFileName = "seal.key.next"
 	// DefaultSegmentMaxBytes is the size at which a segment is rotated.
 	DefaultSegmentMaxBytes int64 = 256 << 20
 
 	tsLayout     = "2006-01-02T15:04:05.000000000Z07:00"
 	syncInterval = 100 * time.Millisecond
 )
+
+// ErrRekeyNotStarted wraps a Rekey failure that came before the rekey
+// entry was written: nothing changed and the current chain stays in force.
+var ErrRekeyNotStarted = errors.New("the rekey was not started")
 
 // Options configures Open.
 type Options struct {
@@ -145,6 +154,11 @@ func (s *Store) Append(d Draft) (entry.Body, error) {
 // Rekey appends a rekey entry sealed by the current chain, then continues
 // with next as the key for the following entry. The rekey entry's data names
 // the first seq of the new chain.
+//
+// The switch has four steps, each synced before the next, so Open can
+// finish or undo it after a crash at any point: the new chain's first
+// state goes to NextKeyFileName; the rekey entry is appended; the key file
+// takes the new state; NextKeyFileName is removed.
 func (s *Store) Rekey(next seal.Key) error {
 	if err := s.usable(); err != nil {
 		return err
@@ -153,22 +167,94 @@ func (s *Store) Rekey(next seal.Key) error {
 	if err := s.prepare(now); err != nil {
 		return err
 	}
+	pending := seal.State{Seq: s.state.Seq + 1, Key: next}
+	if err := s.writeNextKey(pending); err != nil {
+		return fmt.Errorf("%w: %w", ErrRekeyNotStarted, err)
+	}
+	if err := rekeyStop(1); err != nil {
+		return err
+	}
 	data, err := json.Marshal(struct {
 		NextSeq uint64 `json:"next_seq"`
-	}{s.state.Seq + 1})
+	}{pending.Seq})
 	if err != nil {
-		return fmt.Errorf("encode rekey data: %w", err)
+		return fmt.Errorf("%w: %w", ErrRekeyNotStarted, errors.Join(fmt.Errorf("encode rekey data: %w", err), s.removeNextKey()))
 	}
 	b, werr := s.write(now, Draft{Kind: entry.KindRekey, Data: data})
 	if b.Seq == 0 {
-		return werr
+		return fmt.Errorf("%w: %w", ErrRekeyNotStarted, errors.Join(werr, s.removeNextKey()))
 	}
-	s.state = seal.State{Seq: b.Seq + 1, Key: next}
+	// From here the rekey entry is in the log, so the new chain is in force
+	// whatever fails: what did not reach the disk, Open finishes from
+	// NextKeyFileName.
+	errs := []error{werr, s.datasync(s.seg)}
+	if err := rekeyStop(2); err != nil {
+		return err
+	}
+	s.state = pending
 	s.dirty = true
 	if err := seal.WriteState(s.keyFile, s.state); err != nil {
-		return errors.Join(werr, err)
+		return errors.Join(append(errs, err)...)
 	}
-	return errors.Join(werr, s.Sync())
+	if err := s.datasync(s.keyFile); err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	if err := rekeyStop(3); err != nil {
+		return err
+	}
+	errs = append(errs, s.removeNextKey())
+	if err := rekeyStop(4); err != nil {
+		return err
+	}
+	return errors.Join(errs...)
+}
+
+// rekeyStep is nil except in tests, which return an error from it to stop
+// Rekey after the given step, as a crash there would.
+var rekeyStep func(step int) error
+
+func rekeyStop(step int) error {
+	if rekeyStep == nil {
+		return nil
+	}
+	return rekeyStep(step)
+}
+
+// writeNextKey creates NextKeyFileName with st, mode 0600, and syncs it and
+// the directory. The create is exclusive, so a file or a link already at
+// the name makes it fail instead of being written through.
+func (s *Store) writeNextKey(st seal.State) error {
+	f, err := s.root.OpenFile(NextKeyFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("%s is left from an interrupted rekey; inspect and remove it to rekey", NextKeyFileName)
+	}
+	if err != nil {
+		return fmt.Errorf("create %s: %w", NextKeyFileName, err)
+	}
+	err = seal.WriteState(f, st)
+	if err == nil {
+		err = f.Chmod(0o600)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = syncRootDir(s.root)
+	}
+	if err != nil {
+		return errors.Join(fmt.Errorf("write %s: %w", NextKeyFileName, err), s.removeNextKey())
+	}
+	return nil
+}
+
+func (s *Store) removeNextKey() error {
+	if err := s.root.Remove(NextKeyFileName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", NextKeyFileName, err)
+	}
+	return syncRootDir(s.root)
 }
 
 // Last returns the seq, hash and time of the newest entry in the log. It

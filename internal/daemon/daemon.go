@@ -422,6 +422,10 @@ func (d *Daemon) takePendingKey() {
 		return
 	}
 	if err := d.st.Rekey(st.Key); err != nil {
+		if errors.Is(err, store.ErrRekeyNotStarted) {
+			d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
+			return
+		}
 		d.log.Printf("rekey: %v", err)
 		return
 	}
@@ -553,7 +557,7 @@ const powerLossHint = "A power loss within the last sync window can also cause t
 func recoveryFinding(n store.RecoveryNote, ref uint64) store.Draft {
 	f := detect.Finding{Rule: n.Rule, Severity: detect.Critical, Message: n.Message, Ref: ref}
 	switch n.Rule {
-	case store.RuleTornTail, store.RuleKeyRecovered:
+	case store.RuleTornTail, store.RuleKeyRecovered, store.RuleRekeyCompleted, store.RuleRekeyAbandoned:
 		f.Severity = detect.Low
 	case store.RuleKeyLogMismatch:
 		if n.KeyAhead {
