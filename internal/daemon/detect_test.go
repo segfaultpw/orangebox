@@ -473,8 +473,8 @@ func TestBuiltinRulesHoldTheDaemonsRules(t *testing.T) {
 		store.RuleTornTail: detect.Low, store.RuleKeyRecovered: detect.Low, store.RuleKeyLogMismatch: detect.Critical,
 		store.RuleLogCorrupt: detect.Critical, detect.RuleRulesLoadError: detect.High, ruleSubscribersFull: detect.High,
 		RuleRekeyRejected: detect.Critical, store.RuleRekeyCompleted: detect.Low, store.RuleRekeyAbandoned: detect.Low,
-		store.RuleRekeyIncomplete: detect.Critical,
-		ruleIntakeFlood:           detect.Critical, ruleConnsFull: detect.High, ruleStorageLow: detect.Critical, ruleStorageRecovered: detect.Info,
+		store.RuleRekeyIncomplete: detect.Critical, RuleRekeyPendingDiscarded: detect.Low,
+		ruleIntakeFlood: detect.Critical, ruleConnsFull: detect.High, ruleStorageLow: detect.Critical, ruleStorageRecovered: detect.Info,
 		ruleRetentionStalled: detect.Medium, store.RuleChainsLost: detect.Critical, ruleBytesFull: detect.High,
 	} {
 		if got, ok := listed[rule]; !ok || got != sev {
@@ -496,6 +496,10 @@ func TestRecoveryFindingIsADetectFinding(t *testing.T) {
 		{store.RecoveryNote{Rule: store.RuleRekeyCompleted, Message: "done"}, detect.Finding{Rule: "rekey-completed", Severity: detect.Low, Message: "done", Ref: 7}},
 		{store.RecoveryNote{Rule: store.RuleRekeyAbandoned, Message: "undone"}, detect.Finding{Rule: "rekey-abandoned", Severity: detect.Low, Message: "undone", Ref: 7}},
 		{store.RecoveryNote{Rule: store.RuleRekeyIncomplete, Message: "odd"}, detect.Finding{Rule: "rekey-incomplete", Severity: detect.Critical, Message: "odd", Ref: 7}},
+		{
+			store.RecoveryNote{Rule: RuleRekeyPendingDiscarded, Message: "stale"},
+			detect.Finding{Rule: "rekey-pending-discarded", Severity: detect.Low, Message: "stale", Evidence: "rekey.pending", Ref: 7},
+		},
 		{
 			store.RecoveryNote{Rule: store.RuleKeyLogMismatch, Message: "ahead", KeyAhead: true},
 			detect.Finding{Rule: "key-log-mismatch", Severity: detect.Critical, Message: "ahead. " + powerLossHint, Ref: 7},

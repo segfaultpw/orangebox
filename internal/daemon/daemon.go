@@ -22,6 +22,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	// The Claude Code adapter registers itself with the event package.
 	_ "github.com/segfaultpw/orangebox/internal/adapter/claudecode"
 	"github.com/segfaultpw/orangebox/internal/config"
@@ -50,6 +52,9 @@ const (
 	// RuleRekeyRejected is the critical finding recorded when the daemon
 	// does not use a pending key.
 	RuleRekeyRejected = "rekey-rejected"
+	// RuleRekeyPendingDiscarded is the low finding recorded when the daemon
+	// removes, at start, a pending key that a rekey which died left behind.
+	RuleRekeyPendingDiscarded = "rekey-pending-discarded"
 	// RekeyPendingMaxAge is far beyond the few seconds orangebox rekey waits
 	// for the daemon to take a key. An older file was left by a rekey that
 	// died, so nobody was shown its key.
@@ -249,7 +254,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.wrap != nil {
 		d.st = d.wrap(st)
 	}
-	d.discardStalePending()
+	if n, ok := d.discardStalePending(); ok {
+		notes = append(notes, n)
+	}
 	stopAlerts := d.startAlerts()
 	go d.runObservers()
 	d.startEntries(notes)
@@ -682,30 +689,57 @@ func (d *Daemon) storeNotes() {
 // pendingMax is the size of a pending key file.
 const pendingMax = int64(store.OfferSize)
 
+// discardHook is nil except in tests, which set it to act between the look
+// at a stale pending key and its removal.
+var discardHook func()
+
 // discardStalePending removes, at start, a pending key file that is older
 // than orangebox rekey waits: the rekey that wrote it was killed before it
 // could withdraw it, nobody was shown its key, and left in place it would
 // hold the new chain's seal start state on disk until the next reload and
 // stand in the way of the next rekey. A younger file is left for the rekey
-// that may still be waiting on it.
-func (d *Daemon) discardStalePending() {
-	path := filepath.Join(d.cfg.StateDir, RekeyPendingName)
-	fi, err := os.Lstat(path)
-	if err != nil || fi.IsDir() {
-		return
+// that may still be waiting on it. It returns the note to record when it
+// removed one.
+//
+// The file is looked at and removed relative to the state directory's
+// descriptor, and removed only while the name still holds the file judged
+// stale: a rekey removes a stale file itself and writes its own in its
+// place, and that one must stay for the daemon to take.
+func (d *Daemon) discardStalePending() (store.RecoveryNote, bool) {
+	dir, err := unix.Open(d.cfg.StateDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		d.log.Printf("rekey: cannot open %s to look for a %s left behind: %v", d.cfg.StateDir, RekeyPendingName, err)
+		return store.RecoveryNote{}, false
 	}
-	age := time.Since(fi.ModTime())
-	if age <= RekeyPendingMaxAge {
-		return
+	defer func() { _ = unix.Close(dir) }()
+	var st unix.Stat_t
+	if err := unix.Fstatat(dir, RekeyPendingName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if !errors.Is(err, unix.ENOENT) {
+			d.log.Printf("rekey: cannot look at %s: %v", RekeyPendingName, err)
+		}
+		return store.RecoveryNote{}, false
 	}
-	if err := os.Remove(path); err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
+	age := time.Since(time.Unix(st.Mtim.Unix()))
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR || age <= RekeyPendingMaxAge {
+		return store.RecoveryNote{}, false
+	}
+	if discardHook != nil {
+		discardHook()
+	}
+	var now unix.Stat_t
+	if err := unix.Fstatat(dir, RekeyPendingName, &now, unix.AT_SYMLINK_NOFOLLOW); err != nil || now.Dev != st.Dev || now.Ino != st.Ino {
+		return store.RecoveryNote{}, false
+	}
+	if err := unix.Unlinkat(dir, RekeyPendingName, 0); err != nil {
+		if !errors.Is(err, unix.ENOENT) {
 			d.log.Printf("rekey: %s is left from a rekey that did not finish and could not be removed: %v", RekeyPendingName, err)
 		}
-		return
+		return store.RecoveryNote{}, false
 	}
-	d.log.Printf("rekey: removed %s, left %s ago by an orangebox rekey that did not finish; its key was shown to nobody and was not used",
+	msg := fmt.Sprintf("%s, a key offer left %s ago by an orangebox rekey that did not finish, was discarded at start; its key was shown to nobody and no key changed",
 		RekeyPendingName, age.Round(time.Second))
+	d.log.Printf("rekey: %s", msg)
+	return store.RecoveryNote{Rule: RuleRekeyPendingDiscarded, Message: msg}, true
 }
 
 // readPending reads the pending key through one descriptor, opened without
@@ -856,6 +890,8 @@ func recoveryFinding(n store.RecoveryNote, ref uint64) store.Draft {
 	switch n.Rule {
 	case store.RuleTornTail, store.RuleKeyRecovered, store.RuleRekeyCompleted, store.RuleRekeyAbandoned:
 		f.Severity = detect.Low
+	case RuleRekeyPendingDiscarded:
+		f.Severity, f.Evidence = detect.Low, RekeyPendingName
 	case store.RuleKeyLogMismatch:
 		if n.KeyAhead {
 			f.Message += ". " + powerLossHint
