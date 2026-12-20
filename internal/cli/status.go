@@ -648,6 +648,10 @@ func linkCheck(window []chainItem) check {
 		}
 	}
 	ch.ok, ch.text = true, fmt.Sprintf("the last %s link up", count(uint64(len(window)), "entry", "entries"))
+	if len(window) >= chainWindow {
+		// The log may hold more than the window, which only verify reads.
+		ch.text = fmt.Sprintf("the newest %s link up; run orangebox verify for the whole log", count(uint64(len(window)), "entry", "entries"))
+	}
 	return ch
 }
 

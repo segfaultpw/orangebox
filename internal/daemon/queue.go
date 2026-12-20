@@ -37,15 +37,16 @@ const queueFull = "not analysed: the detection queue is full"
 
 // observed is one stored event waiting for the observers. It holds the
 // stored entry without its norm, and so one copy of the event's text, its
-// raw: the event the observers read is made from that when its turn
-// comes, see eventOf.
+// raw, and the event as it came only when the raw holds less: the event
+// the observers read is made from that when its turn comes, see eventOf.
 type observed struct {
 	b entry.Body
 	// unparsed says the entry's raw is the wrapper of a message that was
 	// no envelope, see unparsed.
 	unparsed bool
-	// whole is the raw the entry would have above the free-space floor,
-	// when it was stored without it, see degradedRaw.
+	// whole is the event as it came, when the entry holds less of it: a
+	// raw whose tool input was trimmed, or none below the free-space floor,
+	// see degradedRaw.
 	whole json.RawMessage
 }
 

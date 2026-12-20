@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -626,7 +627,9 @@ func TestStalePendingKeyIsDiscardedAtStart(t *testing.T) {
 		e.assertNoPending()
 		r.send("claude-code", fixture(t, "stop"))
 		r.stop()
-		if !strings.Contains(r.logs.String(), "rekey: removed rekey.pending, left 45s ago by an orangebox rekey that did not finish; its key was shown to nobody and was not used") {
+		const said = "rekey.pending, a key offer left 45s ago by an orangebox rekey that did not finish, was discarded at start; " +
+			"its key was shown to nobody and no key changed"
+		if !strings.Contains(r.logs.String(), "rekey: "+said) {
 			t.Fatalf("log: %s", r.logs.String())
 		}
 		recs := r.records()
@@ -635,6 +638,15 @@ func TestStalePendingKeyIsDiscardedAtStart(t *testing.T) {
 		}
 		if got := findingsOf(t, recs, RuleRekeyRejected); len(got) != 0 {
 			t.Fatalf("findings %+v", got)
+		}
+		// The finding is told with the start it was found at.
+		var start uint64
+		for _, rec := range ofKind(recs, entry.KindDaemonStart) {
+			start = rec.Body.Seq
+		}
+		want := detect.Finding{Rule: RuleRekeyPendingDiscarded, Severity: detect.Low, Message: said, Evidence: RekeyPendingName, Ref: start}
+		if got := findingsOf(t, recs, RuleRekeyPendingDiscarded); len(got) != 1 || !reflect.DeepEqual(got[0], want) {
+			t.Fatalf("findings %+v, want %+v", got, want)
 		}
 		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
 		if err != nil || !rep.OK() {
@@ -658,6 +670,41 @@ func TestStalePendingKeyIsDiscardedAtStart(t *testing.T) {
 		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root, next}})
 		if err != nil || !rep.OK() || len(rep.UnusedRoots) != 0 {
 			t.Fatalf("verify: %+v %v", rep, err)
+		}
+		if got := findingsOf(t, r.records(), RuleRekeyPendingDiscarded); len(got) != 0 {
+			t.Fatalf("findings %+v", got)
+		}
+	})
+	// A rekey that removes the stale file and writes its own offer between
+	// the daemon's look at the file and its removal keeps its offer: the
+	// daemon removes only the file it judged stale.
+	t.Run("replaced while it is judged", func(t *testing.T) {
+		e := newEnv(t)
+		r := e.start()
+		r.stop()
+		e.writePending()
+		old := time.Now().Add(-RekeyPendingMaxAge - 15*time.Second)
+		if err := os.Chtimes(e.pendingPath(), old, old); err != nil {
+			t.Fatal(err)
+		}
+		fresh := e.offer(testKey(t)).Encode()
+		discardHook = func() {
+			tmp := e.pendingPath() + ".new"
+			if err := os.WriteFile(tmp, fresh, 0o600); err != nil {
+				t.Error(err)
+			}
+			if err := os.Rename(tmp, e.pendingPath()); err != nil {
+				t.Error(err)
+			}
+		}
+		t.Cleanup(func() { discardHook = nil })
+		r = e.start()
+		r.stop()
+		if data, err := os.ReadFile(e.pendingPath()); err != nil || !bytes.Equal(data, fresh) {
+			t.Fatalf("the offer that replaced the stale one: %v", err)
+		}
+		if got := findingsOf(t, r.records(), RuleRekeyPendingDiscarded); len(got) != 0 {
+			t.Fatalf("findings %+v", got)
 		}
 	})
 }

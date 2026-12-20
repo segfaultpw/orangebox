@@ -303,6 +303,9 @@ func TestAgo(t *testing.T) {
 		time.Minute:                 "1 minute ago",
 		47 * time.Hour:              "47 hours ago",
 		72 * time.Hour:              "3 days ago",
+		-time.Nanosecond:            "just now",
+		-999 * time.Millisecond:     "just now",
+		-time.Second:                "1 second in the future, ahead of this machine's clock",
 		-90 * time.Second:           "1 minute in the future, ahead of this machine's clock",
 		-(24*time.Hour + time.Hour): "25 hours in the future, ahead of this machine's clock",
 	} {

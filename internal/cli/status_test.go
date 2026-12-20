@@ -239,7 +239,7 @@ func TestStatusChainWindowSpansSegments(t *testing.T) {
 	if len(sc.window) != chainWindow || sc.window[0].seq != sc.last.Body.Seq-chainWindow+1 {
 		t.Fatalf("window of %d entries from seq %d, last %d", len(sc.window), sc.window[0].seq, sc.last.Body.Seq)
 	}
-	if ch := chainCheck(sc); !ch.ok || ch.text != "the last 1,000 entries link up" {
+	if ch := chainCheck(sc); !ch.ok || ch.text != "the newest 1,000 entries link up; run orangebox verify for the whole log" {
 		t.Fatalf("chain: %+v", ch)
 	}
 	if ch := notifierCheck(sc.notifier); !ch.ok {
@@ -291,6 +291,20 @@ func TestStatusLastEntry(t *testing.T) {
 	}
 	if ch := lastEntryCheck(sc.last, time.Minute, logStart.Add(2*time.Minute)); !ch.ok || !strings.HasPrefix(ch.text, "2 minutes ago (seq 2, ") {
 		t.Fatalf("recent: %+v", ch)
+	}
+	// An entry written under live writes can carry a time a little after
+	// the clock status reads; within a second it is now.
+	ts, err := time.Parse(time.RFC3339Nano, sc.last.Body.TS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, before := range []time.Duration{time.Nanosecond, 400 * time.Millisecond, time.Second - time.Nanosecond} {
+		if ch := lastEntryCheck(sc.last, time.Minute, ts.Add(-before)); !ch.ok || !strings.HasPrefix(ch.text, "just now (seq 2, ") {
+			t.Fatalf("written %v after the clock: %+v", before, ch)
+		}
+	}
+	if ch := lastEntryCheck(sc.last, time.Minute, ts.Add(-time.Second)); !strings.HasPrefix(ch.text, "1 second in the future, ahead of this machine's clock (seq 2, ") {
+		t.Fatalf("written a second after the clock: %+v", ch)
 	}
 	ch := lastEntryCheck(sc.last, time.Minute, logStart.Add(time.Hour))
 	if ch.ok || !strings.HasSuffix(ch.text, "; the daemon writes an entry at least every 1m0s while it runs") {

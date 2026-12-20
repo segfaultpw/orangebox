@@ -802,3 +802,12 @@ func TestLargeMessagesWaitForTheirUidsBudget(t *testing.T) {
 		t.Fatalf("%d bytes still charged after everything was written", used)
 	}
 }
+
+// TestHookKnowsWhatIsReadAtOnce: the hook sends a reduced copy of a large
+// event below the size the daemon reads without its sender's budget of
+// large message bytes.
+func TestHookKnowsWhatIsReadAtOnce(t *testing.T) {
+	if smallMessage != client.SmallMessage || client.ReducedMax >= smallMessage {
+		t.Fatalf("the daemon reads %d bytes at once, the hook takes it for %d and keeps a copy to %d", smallMessage, client.SmallMessage, client.ReducedMax)
+	}
+}

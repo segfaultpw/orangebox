@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -295,15 +297,20 @@ func TestRekeyInterruptDuringConfirmEndsTheWait(t *testing.T) {
 	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\nGive verify every key you hold for this log, in any order.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
 	}
-	want := "orangebox: interrupted before the log showed whether orangeboxd recorded the rekey; it took the new key. Keep the key above anyway: " +
-		"if the log later shows a rekey entry, it verifies the entries after it. Until then the old key is still in force. " +
-		"After orangeboxd restarts, \"orangebox verify\" with both keys shows whether the new key took effect.\n"
+	want := "orangebox: interrupted before the log showed a rekey entry, an entry sealed with the new key or a rejection of it; " +
+		"orangeboxd was signalled and the key offer was removed. " + wantUnconfirmed + "\n"
 	if errs != want {
 		t.Fatalf("stderr %q, want %q", errs, want)
 	}
 }
 
+// TestRekeyConfirmDoesNotBlockOnAFIFOSegment: the segment the follower
+// reads is replaced with a FIFO, which a read that blocked would never get
+// past. The follower fails instead, and the check of the segment starts,
+// which does not list a FIFO, sees nothing, so the wait ends at rekeyWait
+// with the follower's error.
 func TestRekeyConfirmDoesNotBlockOnAFIFOSegment(t *testing.T) {
+	shortRekeyWait(t)
 	r := newRekeyLog(t)
 	sys := newFakeSystem()
 	onReload(sys, func() {
@@ -324,8 +331,7 @@ func TestRekeyConfirmDoesNotBlockOnAFIFOSegment(t *testing.T) {
 	})
 	start := time.Now()
 	code, out, errs := runAdmin(sys, r.args()...)
-	// Under rekeyWait, which a rekey blocked on the FIFO waits out.
-	if took, bound := time.Since(start), timingtest.Below(t, 3*time.Second, rekeyWait); took > bound {
+	if took, bound := time.Since(start), timingtest.Plus(t, rekeyWait, time.Second); took > bound {
 		t.Fatalf("rekey took %v, bound %v", took, bound)
 	}
 	if code != 1 || len(recoveryCode.FindAllString(out, -1)) != 1 ||
@@ -374,6 +380,11 @@ func TestRekeyRejectedByDaemonPrintsNoKey(t *testing.T) {
 	}
 }
 
+// wantUnconfirmed ends the message of a rekey that saw neither the handover
+// nor a rejection: nothing tells whether the key printed is in force.
+const wantUnconfirmed = "The key above is in force only if a later orangebox verify accepts it: " +
+	"put every key you hold for this log in a file, this one included, and run \"orangebox verify --key-file <file>\"."
+
 func TestRekeyTakenButNotRecordedStillPrintsKey(t *testing.T) {
 	shortRekeyWait(t)
 	r := newRekeyLog(t)
@@ -387,9 +398,8 @@ func TestRekeyTakenButNotRecordedStillPrintsKey(t *testing.T) {
 	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\nGive verify every key you hold for this log, in any order.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
 	}
-	want := "orangebox: orangeboxd took the new key but recorded no rekey within 300ms. Keep the key above anyway: " +
-		"if the log later shows a rekey entry, it verifies the entries after it. Until then the old key is still in force. " +
-		"After orangeboxd restarts, \"orangebox verify\" with both keys shows whether the new key took effect.\n"
+	want := "orangebox: orangeboxd was signalled and the key offer was removed, but within 300ms the log showed no rekey entry, " +
+		"no entry sealed with the new key and no rejection of it. " + wantUnconfirmed + "\n"
 	if errs != want {
 		t.Fatalf("stderr %q, want %q", errs, want)
 	}
@@ -752,5 +762,127 @@ func TestChainStartIsFoundWithoutReadingTheLog(t *testing.T) {
 	// A chain that began before this rekey read the log is not its own.
 	if _, found, err := chainStart(r.dir, rekeySeq, next, map[string]bool{}); err != nil || found {
 		t.Fatalf("with the log read past the chain's start: found %v, %v", found, err)
+	}
+}
+
+// TestChainStartLooksAgainAfterAFailedRead: a segment whose handover could
+// not be read is looked at again on the next call, so a read error that
+// passes does not hide the handover for the rest of the wait.
+func TestChainStartLooksAgainAfterAFailedRead(t *testing.T) {
+	r := newRekeyLog(t)
+	_, before, err := store.Chains(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := seal.NewRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.st.Rekey(store.OfferNext(r.st, next)); err != nil {
+		t.Fatal(err)
+	}
+	segs, err := store.ListSegments(r.dir)
+	if err != nil || len(segs) != 2 {
+		t.Fatalf("segments %v %v", segs, err)
+	}
+	// The rekey entry ends the first segment. Made unreadable, as a
+	// passing error does, the handover cannot be confirmed.
+	first := filepath.Join(r.dir, segs[0].Name)
+	if err := os.Chmod(first, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(first); err == nil {
+		t.Skip("this process reads a file of mode 0, as root does")
+	}
+	seen := map[string]bool{}
+	if _, found, err := chainStart(r.dir, before, next, seen); found || err == nil {
+		t.Fatalf("with the rekey entry unreadable: found %v, %v", found, err)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("a segment that could not be read counts as seen: %v", seen)
+	}
+	if err := os.Chmod(first, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	pair, found, err := chainStart(r.dir, before, next, seen)
+	if err != nil || !found || pair[0].Body.Kind != entry.KindRekey || pair[1].Body.Kind != entry.KindSegmentHeader {
+		t.Fatalf("once readable again: found %v, %v, %+v", found, err, pair)
+	}
+}
+
+// TestWatchHandoverOutlastsAFailingFollower: the follower fails at every
+// poll, and the check of the segment starts still confirms the handover
+// that comes later; the follower's error alone does not end the wait.
+func TestWatchHandoverOutlastsAFailingFollower(t *testing.T) {
+	r := newRekeyLog(t)
+	_, before, err := store.Chains(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := seal.NewRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer := store.OfferNext(r.st, next)
+	// A follower placed on a FIFO, which no listing of segments holds: each
+	// poll fails, and nothing moves it on.
+	if err := syscall.Mkfifo(filepath.Join(r.dir, "stuck"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fl := &follower{dir: r.dir, cur: store.Segment{Name: "stuck", First: math.MaxUint64}, warn: io.Discard}
+	if err := fl.poll(func(store.Record, error) bool { return true }); err == nil {
+		t.Fatal("test setup: the follower does not fail")
+	}
+	rekeyed := make(chan error, 1)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		rekeyed <- r.st.Rekey(offer)
+	}()
+	h := watchHandover(fl, before, next, offer, nil)
+	if err := <-rekeyed; err != nil {
+		t.Fatal(err)
+	}
+	if !h.sealed || !h.ok || h.readErr != nil || h.misnamed != "" || h.rejected != "" || h.interrupted {
+		t.Fatalf("the handover was not confirmed past the follower's error: %+v", h)
+	}
+}
+
+// TestWatchHandoverEndsWhenBothReadsFail: with the follower and the check
+// of the segment starts both failing, the wait ends before its time with
+// an error to report.
+func TestWatchHandoverEndsWhenBothReadsFail(t *testing.T) {
+	r := newRekeyLog(t)
+	_, before, err := store.Chains(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := seal.NewRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer := store.OfferNext(r.st, next)
+	if err := r.st.Rekey(offer); err != nil {
+		t.Fatal(err)
+	}
+	segs, err := store.ListSegments(r.dir)
+	if err != nil || len(segs) != 2 {
+		t.Fatalf("segments %v %v", segs, err)
+	}
+	if err := os.Chmod(filepath.Join(r.dir, segs[0].Name), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(r.dir, segs[0].Name), 0o640) })
+	if _, err := os.ReadFile(filepath.Join(r.dir, segs[0].Name)); err == nil {
+		t.Skip("this process reads a file of mode 0, as root does")
+	}
+	// The follower reads the first segment from its start, and fails.
+	fl := &follower{dir: r.dir, cur: segs[0], warn: io.Discard}
+	start := time.Now()
+	h := watchHandover(fl, before, next, offer, nil)
+	if took, bound := time.Since(start), timingtest.Below(t, time.Second, rekeyWait); took > bound {
+		t.Fatalf("the wait took %v with both reads failing, bound %v", took, bound)
+	}
+	if h.readErr == nil || h.sealed {
+		t.Fatalf("handover %+v, want a read error", h)
 	}
 }

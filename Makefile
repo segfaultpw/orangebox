@@ -1,4 +1,4 @@
-.PHONY: build test fmt lint check go-dirs
+.PHONY: build test fmt lint check
 
 build:
 	CGO_ENABLED=0 go build -o bin/orangebox ./cmd/orangebox
@@ -17,21 +17,22 @@ test:
 
 # The directories of the module's packages, which is what go vet, the
 # linter and go test read. gofmt on "." would also walk gitignored scratch
-# directories such as .superpowers/. Listed once, when make starts.
-GO_DIRS := $(shell go list -f '{{.Dir}}' ./...)
+# directories such as .superpowers/. Listed by the shell of the recipes
+# that format, not when make starts: install and uninstall run as root and
+# must not run go, which could download modules into root's cache. Without
+# a directory gofmt would read standard input and report nothing.
+LIST_GO_DIRS := dirs=$$(go list -f '{{.Dir}}' ./...) && \
+	{ test -n "$$dirs" || { echo "go list found no package directories"; exit 1; }; }
 
-# Without a directory gofmt would read standard input and report nothing.
-go-dirs:
-	@test -n "$(GO_DIRS)" || { echo "go list found no package directories"; exit 1; }
-
-fmt: go-dirs
-	gofmt -w $(GO_DIRS)
+fmt:
+	@$(LIST_GO_DIRS) && echo gofmt -w $$dirs && gofmt -w $$dirs
 
 lint:
 	golangci-lint run
 
-check: go-dirs
-	@test -z "$$(gofmt -l $(GO_DIRS))" || { echo "gofmt needed on:"; gofmt -l $(GO_DIRS); exit 1; }
+check:
+	@$(LIST_GO_DIRS) && unformatted=$$(gofmt -l $$dirs) && \
+		{ test -z "$$unformatted" || { echo "gofmt needed on:"; echo "$$unformatted"; exit 1; }; }
 	go vet ./...
 	$(MAKE) lint
 	$(MAKE) test

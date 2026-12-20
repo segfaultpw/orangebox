@@ -297,11 +297,7 @@ func (s *Store) finishRekey() error {
 	err := s.finishSteps()
 	if err != nil {
 		if s.finishDone.Rule == "" {
-			s.finishDone = RecoveryNote{
-				Rule: RuleRekeyCompleted,
-				Message: fmt.Sprintf("the rekey that was left unfinished is now complete: its entry is on disk, %s holds the new key and %s is removed; nothing is left to do by hand",
-					KeyFileName, NextKeyFileName),
-			}
+			s.finishDone = rekeyCompleted()
 		}
 		s.finishBackoff = min(max(2*s.finishBackoff, finishBackoffMin), finishBackoffMax)
 		s.finishAt = s.mono().Add(s.finishBackoff)
@@ -313,6 +309,16 @@ func (s *Store) finishRekey() error {
 		s.finishDone = RecoveryNote{}
 	}
 	return rekeyStop(4)
+}
+
+// rekeyCompleted is the note left when a retry finishes a rekey whose
+// unfinished step was already reported.
+func rekeyCompleted() RecoveryNote {
+	return RecoveryNote{
+		Rule: RuleRekeyCompleted,
+		Message: fmt.Sprintf("the rekey that was left unfinished is now complete: its entry is on disk, %s holds the new key and %s is removed; nothing is left to do by hand",
+			KeyFileName, NextKeyFileName),
+	}
 }
 
 func (s *Store) finishSteps() error {

@@ -557,6 +557,62 @@ func TestMakeUninstallKeepsStateAndLocalChanges(t *testing.T) {
 	})
 }
 
+// TestMakeInstallNeedsNoGo: install and uninstall run as root and only copy
+// what make build produced, so they must not run go, which as root could
+// download modules into root's cache. With -n make runs only what it
+// expands while reading the Makefile and the recipes, which is where a go
+// command would hide.
+func TestMakeInstallNeedsNoGo(t *testing.T) {
+	makeBin, err := exec.LookPath("make")
+	if err != nil {
+		t.Skip("make is not installed")
+	}
+	readFile(t, "../Makefile")
+	noGo := t.TempDir()
+	for _, target := range []string{"install", "uninstall"} {
+		cmd := exec.CommandContext(t.Context(), makeBin, "-C", "..", "--no-print-directory", "-n", target, "DESTDIR="+t.TempDir())
+		cmd.Env = append(withoutPath(os.Environ()), "PATH="+noGo)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Errorf("make -n %s without go on PATH: %v\n%s", target, err, out)
+			continue
+		}
+		for line := range strings.Lines(string(out)) {
+			if goCommand.MatchString(line) {
+				t.Errorf("make -n %s runs or would run go: %q\nall output:\n%s", target, line, out)
+			}
+		}
+	}
+
+	// Run for real, with a go on PATH that records being run and fails.
+	bin := buildBinaries(t)
+	shims := t.TempDir()
+	ran := filepath.Join(t.TempDir(), "go-ran")
+	writeFile(t, filepath.Join(shims, "go"), "#!/bin/sh\necho \"$@\" >> "+ran+"\nexit 1\n")
+	if err := os.Chmod(filepath.Join(shims, "go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dest := t.TempDir()
+	for _, target := range []string{"install", "uninstall"} {
+		cmd := exec.CommandContext(t.Context(), makeBin, "-C", "..", "--no-print-directory", target, "DESTDIR="+dest, "BINARIES_DIR="+bin)
+		cmd.Env = append(withoutPath(os.Environ()), "PATH="+shims+string(os.PathListSeparator)+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("make %s: %v\n%s", target, err, out)
+		}
+	}
+	if data, err := os.ReadFile(ran); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("make install or uninstall ran go: %q %v", data, err)
+	}
+}
+
+// goCommand matches a line that runs the go tool, or a shell's complaint
+// that it could not.
+var goCommand = regexp.MustCompile(`(^|[\s;&|(])go(\s|:)|go: (command )?not found`)
+
+func withoutPath(env []string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, "PATH=") })
+}
+
 func TestMakeUninstallRemindsToStopUnits(t *testing.T) {
 	out := runMake(t, "uninstall", "DESTDIR="+t.TempDir())
 	want := "Stop and disable the units first: sudo systemctl disable --now orangeboxd.service orangeboxd.socket orangeboxd-alerts.socket\n"
@@ -582,7 +638,6 @@ printf 'depends=%s\n' "${depends[*]}"
 printf 'optdepends=%s\n' "${optdepends[@]}"
 _goenv
 printf 'GOPATH=%s\nGOMODCACHE=%s\nGOCACHE=%s\n' "$GOPATH" "$GOMODCACHE" "$GOCACHE"
-declare -f package
 `
 	cmd := exec.CommandContext(t.Context(), bash, "-c", script)
 	cmd.Env = append(os.Environ(), "srcdir="+src, "pkgdir="+t.TempDir())
@@ -593,11 +648,10 @@ declare -f package
 	lines := strings.Split(string(out), "\n")
 	for _, want := range []string{
 		"depends=systemd",
-		"optdepends=notification-daemon: desktop notifications of findings on the session bus",
+		"optdepends=notification-daemon: desktop notifications of findings; any other notification server serves as well, such as the desktop environment's, dunst or mako",
 		"GOPATH=" + src + "/go",
 		"GOMODCACHE=" + src + "/go/pkg/mod",
 		"GOCACHE=" + src + "/go-build",
-		`    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"`,
 	} {
 		if !slices.Contains(lines, want) {
 			t.Errorf("PKGBUILD output lacks %q:\n%s", want, out)
@@ -612,23 +666,125 @@ declare -f package
 			t.Errorf("%s() does not set up the Go environment:\n%s", fn, def)
 		}
 	}
-}
-
-func TestPackagingFilesHaveNoEmDash(t *testing.T) {
-	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		if bytes.ContainsRune(readFile(t, path), '\u2014') {
-			t.Errorf("%s contains an em dash", path)
-		}
-		return nil
-	})
+	out, err = exec.CommandContext(t.Context(), bash, "-c", "source arch/PKGBUILD; printf '%s\\n' \"$GOFLAGS\"; _goenv; printf '%s\\n' \"$GOFLAGS\"").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.ContainsRune(readFile(t, "../Makefile"), '\u2014') {
-		t.Error("../Makefile contains an em dash")
+	if flags := strings.Fields(strings.Split(string(out), "\n")[1]); !slices.Contains(flags, "-modcacherw") {
+		t.Errorf("GOFLAGS %q leave the module cache read-only, so makepkg cannot clean $srcdir", flags)
+	}
+}
+
+// TestPKGBUILDPackageInstallsDocsWhenPresent runs package() of the PKGBUILD
+// with make install stubbed out, on a tree with and without the README and
+// docs, and checks where the license and the documentation land.
+func TestPKGBUILDPackageInstallsDocsWhenPresent(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not installed")
+	}
+	readFile(t, "arch/PKGBUILD")
+	for _, c := range []struct {
+		name string
+		tree []string
+		want []string
+	}{
+		{
+			name: "without documentation",
+			tree: []string{"LICENSE"},
+			want: []string{"usr/share/licenses/orangebox/LICENSE"},
+		},
+		{
+			name: "with documentation",
+			tree: []string{"LICENSE", "README.md", "docs/install.md", "docs/rules.md", "docs/docs_test.go", "docs/superpowers/plan.md"},
+			want: []string{
+				"usr/share/doc/orangebox/README.md", "usr/share/doc/orangebox/install.md", "usr/share/doc/orangebox/rules.md",
+				"usr/share/licenses/orangebox/LICENSE",
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			src, pkg := t.TempDir(), t.TempDir()
+			for _, f := range c.tree {
+				writeFile(t, filepath.Join(src, "orangebox", f), f+"\n")
+			}
+			script := "set -e\nsource \"$1\"\nmake() { :; }\npackage\n"
+			cmd := exec.CommandContext(t.Context(), bash, "-c", script, "bash", mustAbs(t, "arch/PKGBUILD"))
+			cmd.Env = append(os.Environ(), "srcdir="+src, "pkgdir="+pkg)
+			// makepkg runs package() in $srcdir, and it changes into $pkgname.
+			cmd.Dir = src
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("package(): %v\n%s", err, out)
+			}
+			if got := regularFiles(t, pkg); !slices.Equal(got, c.want) {
+				t.Fatalf("package() installed\n%v\nwant\n%v", got, c.want)
+			}
+			for _, f := range c.want {
+				checkMode(t, filepath.Join(pkg, f), 0o644)
+			}
+		})
+	}
+}
+
+func TestArchInstallScriptSaysWhatIsLeft(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not installed")
+	}
+	readFile(t, "arch/orangebox.install")
+	out, err := exec.CommandContext(t.Context(), bash, "-c", "set -e; source arch/orangebox.install; post_remove").CombinedOutput()
+	if err != nil {
+		t.Fatalf("post_remove: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"sudo systemctl stop orangeboxd.service orangeboxd.socket orangeboxd-alerts.socket",
+		"sudo systemctl disable orangeboxd.service orangeboxd.socket orangeboxd-alerts.socket",
+		"systemctl --user stop orangebox-notify.service",
+		"systemctl --user disable orangebox-notify.service",
+		"/var/lib/orangebox, which holds the log and its key",
+		"/etc/orangebox/config.toml.pacsave",
+		"/etc/orangebox/rules.d",
+		"the orangebox user and group",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("post_remove does not say %q:\n%s", want, out)
+		}
+	}
+	if !slices.Contains(systemUnits, "orangeboxd.service") || !slices.Equal(userUnits, []string{"orangebox-notify.service"}) {
+		t.Fatal("test setup: the unit lists changed; update the units post_remove names")
+	}
+}
+
+func mustAbs(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
+}
+
+// TestPackagingFilesHaveNoEmDash covers the files around the Go code: this
+// directory, the Makefile and the CI workflows.
+func TestPackagingFilesHaveNoEmDash(t *testing.T) {
+	for _, root := range []string{".", "../Makefile", "../.github"} {
+		n := 0
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			n++
+			if bytes.ContainsRune(readFile(t, path), '\u2014') {
+				t.Errorf("%s contains an em dash", path)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			t.Errorf("%s holds no files to check", root)
+		}
 	}
 }
 

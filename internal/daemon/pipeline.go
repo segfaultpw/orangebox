@@ -30,9 +30,9 @@ const unknownHarness = "unknown"
 func (d *Daemon) process(r *request) {
 	dr, ev, wrapped, received := d.draft(r)
 	d.checkSpaceFor(len(dr.Raw) + len(dr.Norm) + entryOverhead)
-	var whole json.RawMessage
+	whole := wholeFor(dr.Raw, received, wrapped, d.degraded)
 	if d.degraded {
-		whole, dr.Raw = dr.Raw, degradedMarker(received, wrapped, r.cut)
+		dr.Raw = degradedMarker(received, wrapped, r.cut)
 	}
 	b, ok := d.append(dr)
 	close(r.done)
@@ -51,9 +51,34 @@ func (d *Daemon) process(r *request) {
 	// The norm repeats the command and the paths, which the observers get
 	// from the event.
 	b.Norm = nil
+	if whole != nil {
+		// The observers read the event from whole; the stored raw would be
+		// a second copy of its text in the queue.
+		b.Raw = nil
+	}
 	if !d.obsQ.push(observed{b: b, unparsed: wrapped, whole: whole}) {
 		d.skipped(ev.Harness+"\x00"+ev.SessionID, b.Seq, now)
 	}
+}
+
+// wholeFor is what the observers read the event of an entry from in place
+// of its raw, or nil when they read the raw: raw is the raw the entry was
+// drafted with and received the event as it came, see draft. A raw that
+// was trimmed, or one replaced by the marker of degraded mode, holds less
+// than came, and detection is to read the whole of it.
+func wholeFor(raw, received json.RawMessage, wrapped, degraded bool) json.RawMessage {
+	switch {
+	case wrapped:
+		// The wrapper of a message that is no envelope is never trimmed.
+		if degraded {
+			return raw
+		}
+	case degraded || !bytes.Equal(raw, received):
+		// A copy: received is a part of the buffer the message was read
+		// into, which can be much larger than the event.
+		return bytes.Clone(received)
+	}
+	return nil
 }
 
 // runObservers runs every observer on each queued event, in append order,
@@ -115,23 +140,26 @@ func (d *Daemon) draft(r *request) (dr store.Draft, ev event.Event, wrapped bool
 		Kind:    entry.KindEvent,
 		Peer:    r.peer,
 		Harness: unknownHarness,
-		Norm:    normJSON(ev),
+		Norm:    d.normJSON(ev),
 		Raw:     unparsed(r.msg, r.cut),
 	}, ev, true, r.msg
 }
 
+// eventDraft normalizes the event before its raw is trimmed: a tool input
+// over the cap is replaced in the raw by its head, from which the command,
+// the paths and the content can no longer be read.
 func (d *Daemon) eventDraft(peer *entry.Peer, harness string, raw json.RawMessage) (store.Draft, event.Event) {
 	var ev event.Event
 	if a, ok := event.Lookup(harness); ok {
-		raw = a.Trim(raw, event.Caps{InputMax: d.cfg.InputMaxBytes, ResponseMax: d.cfg.ResponseMaxBytes})
 		var err error
 		if ev, err = a.Normalize(raw); err != nil {
 			ev = event.Fallback(harness, raw)
 		}
+		raw = a.Trim(raw, event.Caps{InputMax: d.cfg.InputMaxBytes, ResponseMax: d.cfg.ResponseMaxBytes})
 	} else {
 		ev = event.Fallback(harness, raw)
 	}
-	return store.Draft{Kind: entry.KindEvent, Peer: peer, Harness: harness, Norm: normJSON(ev), Raw: raw}, ev
+	return store.Draft{Kind: entry.KindEvent, Peer: peer, Harness: harness, Norm: d.normJSON(ev), Raw: raw}, ev
 }
 
 var errNotEnvelope = errors.New("not an envelope")
@@ -218,7 +246,9 @@ func unparsed(msg []byte, cut bool) json.RawMessage {
 	return b
 }
 
-func normJSON(ev event.Event) json.RawMessage {
-	b, _ := json.Marshal(ev) // an Event holds only strings and string slices
+// normJSON is the norm of ev. Its command is cut to the cap the raw keeps
+// a tool input whole up to.
+func (d *Daemon) normJSON(ev event.Event) json.RawMessage {
+	b, _ := json.Marshal(ev.Norm(d.cfg.InputMaxBytes)) // an Event holds only strings, string slices, a bool and an int
 	return b
 }

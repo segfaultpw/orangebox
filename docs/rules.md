@@ -160,6 +160,7 @@ described above. Rules marked "Cannot be suppressed" ignore suppressions.
 | `rekey-abandoned` | low | A rekey interrupted before its entry was written was undone at start, or its temporary key file, which could not be removed then, was removed later; the old key stays in force. |
 | `log-chains-lost` | critical | At start the log does not name its key chains, because its segments or its first header are gone; it cannot verify, and the way out is a new log. |
 | `rekey-incomplete` | critical | A rekey did not finish: at start its temporary key file could not be used or removed, or a rekey entry's key is missing; while running its entry could not be synced, the key file could not be switched or the temporary key file could not be removed. The message says what needs a person. |
+| `rekey-pending-discarded` | low | A key offer left by an interrupted orangebox rekey was discarded at start; no key changed. |
 | `alert-subscribers-full` | high | A subscriber to the alert stream was refused because its uid, or the stream, had no slot left; the desktop notifier may be shut out. |
 | `intake-flood` | critical | One uid kept sending events faster than flood.events_per_second for flood.sustain_seconds; every event is still recorded. |
 | `intake-conns-full` | high | One uid had flood.max_conns_per_uid connections open to the ingest socket, and its oldest silent ones, or new ones, were closed; an event on a closed connection is not recorded unless it is sent again. |

@@ -1,12 +1,14 @@
 package client
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -278,5 +280,126 @@ func TestSendTriesAgainOnceWhenClosedWithoutAnAck(t *testing.T) {
 	err = Send(path, "claude-code", raw, 300*time.Millisecond)
 	if took := time.Since(start); err == nil || took < 250*time.Millisecond || took > 600*time.Millisecond {
 		t.Fatalf("two tries in a budget of 300ms took %v: %v", took, err)
+	}
+}
+
+// arrival is one message a fake daemon read, and when it was in.
+type arrival struct {
+	msg []byte
+	at  time.Time
+}
+
+// largeNeverAcked is a fake daemon that acks every message below
+// SmallMessage and never answers a larger one, as the daemon does not
+// while its sender's budget of large message bytes is held.
+func largeNeverAcked(t *testing.T, l *net.UnixListener) <-chan arrival {
+	t.Helper()
+	out := make(chan arrival, 16)
+	var (
+		mu   sync.Mutex
+		held []net.Conn
+	)
+	t.Cleanup(func() {
+		_ = l.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range held {
+			_ = c.Close()
+		}
+	})
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			msg, _ := io.ReadAll(c)
+			out <- arrival{msg: msg, at: time.Now()}
+			if len(msg) < SmallMessage {
+				_, _ = c.Write([]byte{Ack})
+				_ = c.Close()
+				continue
+			}
+			mu.Lock()
+			held = append(held, c)
+			mu.Unlock()
+		}
+	}()
+	return out
+}
+
+func largeWrite(size int) []byte {
+	return []byte(`{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/w/big.txt","content":"` +
+		strings.Repeat("A", size) + `"}}`)
+}
+
+// TestSendEventSendsAReducedCopyInTime: the whole event is offered for its
+// part of the budget, and when it is not acked, the reduced copy follows
+// and is acked within the budget.
+func TestSendEventSendsAReducedCopyInTime(t *testing.T) {
+	path := socketPath(t)
+	got := largeNeverAcked(t, listen(t, path))
+	raw := largeWrite(1 << 20)
+	const budget = 400 * time.Millisecond
+	start := time.Now()
+	reduced, err := SendEvent(path, "claude-code", raw, budget)
+	took := time.Since(start)
+	if err != nil || !reduced {
+		t.Fatalf("SendEvent: reduced %v, %v", reduced, err)
+	}
+	if bound := timingtest.Scale(t, budget); took > bound {
+		t.Fatalf("SendEvent took %v, bound %v", took, bound)
+	}
+	whole, small := <-got, <-got
+	if !bytes.Equal(whole.msg, Envelope("claude-code", raw)) {
+		t.Fatalf("the first message is not the whole event: %d bytes", len(whole.msg))
+	}
+	// The copy goes once the whole event's part of the budget is over.
+	if wait := small.at.Sub(start); wait < FullTry {
+		t.Fatalf("the reduced copy came %v after the start, before the %v the whole event is offered for", wait, FullTry)
+	}
+	if len(small.msg) > ReducedMax || !bytes.Contains(small.msg, []byte(`"orangebox_reduced":{"reason":"the daemon did not acknowledge the whole event within 250ms"`)) ||
+		!bytes.Contains(small.msg, []byte(`"file_path":"/w/big.txt"`)) {
+		t.Fatalf("the second message is not the reduced copy: %.300s", small.msg)
+	}
+	select {
+	case a := <-got:
+		t.Fatalf("a third message: %.100s", a.msg)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// TestSendEventSendsNoCopyOfAnAckedEvent: a large event the daemon acks
+// in time, and a small one, are sent once, whole.
+func TestSendEventSendsNoCopyOfAnAckedEvent(t *testing.T) {
+	for name, raw := range map[string][]byte{"large": largeWrite(1 << 20), "small": largeWrite(100)} {
+		path := socketPath(t)
+		got := serve(t, listen(t, path), 0, []byte{Ack})
+		if reduced, err := SendEvent(path, "claude-code", raw, 400*time.Millisecond); err != nil || reduced {
+			t.Fatalf("%s: reduced %v, %v", name, reduced, err)
+		}
+		if r := <-got; !bytes.Equal(r.msg, Envelope("claude-code", raw)) {
+			t.Fatalf("%s: the daemon got %d bytes", name, len(r.msg))
+		}
+	}
+}
+
+// TestSendEventSplitsAShortBudget: with less than the hook's budget the
+// whole event gets five eighths of it, and the copy still comes in time.
+func TestSendEventSplitsAShortBudget(t *testing.T) {
+	path := socketPath(t)
+	got := largeNeverAcked(t, listen(t, path))
+	const budget = 240 * time.Millisecond
+	start := time.Now()
+	reduced, err := SendEvent(path, "claude-code", largeWrite(1<<20), budget)
+	if err != nil || !reduced {
+		t.Fatalf("SendEvent: reduced %v, %v", reduced, err)
+	}
+	if took, bound := time.Since(start), timingtest.Scale(t, budget); took > bound {
+		t.Fatalf("SendEvent took %v, bound %v", took, bound)
+	}
+	<-got
+	if wait := (<-got).at.Sub(start); wait < budget*5/8 {
+		t.Fatalf("the copy came after %v, before five eighths of %v", wait, budget)
 	}
 }

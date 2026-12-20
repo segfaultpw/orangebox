@@ -65,6 +65,7 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 	if name, ok := eventNames[str(top, "hook_event_name")]; ok {
 		e.Event = name
 	}
+	_, e.Reduced = event.ReductionOf(top)
 
 	switch e.Event {
 	case event.Prompt:
@@ -81,9 +82,11 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 	e.ToolKind = toolKind(e.ToolName)
 
 	in := object(input)
+	// cmdKey is the member of tool_input the command came from.
+	var cmdKey string
 	switch e.ToolName {
 	case "Bash", "PowerShell":
-		e.Command = str(in, "command")
+		e.Command, cmdKey = str(in, "command"), "command"
 	case "Write":
 		e.Paths = appendNonEmpty(e.Paths, str(in, "file_path"))
 		e.Content = str(in, "content")
@@ -106,11 +109,16 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 		e.URLs = appendNonEmpty(e.URLs, str(in, "url"))
 	}
 	if e.ToolKind == event.KindMCP || e.ToolKind == event.KindOther {
-		e.Command = shellField(in)
+		e.Command, cmdKey = shellField(in)
 		// A tool that is given a file and its content names them in fields
 		// of its own; both must be there for either to count.
 		if p, c := firstField(in, pathFields), firstField(in, contentFields); p != "" && c != "" {
 			e.Paths, e.Content = appendNonEmpty(e.Paths, p), c
+		}
+	}
+	if r, ok := event.ReductionOf(top); ok && e.Command != "" {
+		if c, ok := r.CutAt("/tool_input/" + event.PointerToken(cmdKey)); ok {
+			e.CommandTruncated, e.CommandBytes = true, c.Bytes
 		}
 	}
 	return e, nil
@@ -149,17 +157,17 @@ func newStrings(raw json.RawMessage) []string {
 // tool: a command, cmd, script or shell field, or code whose language is a
 // shell. Such a tool runs commands outside the Bash tool, and they must
 // not escape the shell analysis.
-func shellField(in map[string]json.RawMessage) string {
+func shellField(in map[string]json.RawMessage) (command, key string) {
 	for _, k := range []string{"command", "cmd", "script", "shell"} {
 		if v := str(in, k); v != "" {
-			return v
+			return v, k
 		}
 	}
 	switch strings.ToLower(str(in, "language")) {
 	case "sh", "bash", "shell", "zsh":
-		return str(in, "code")
+		return str(in, "code"), "code"
 	}
-	return ""
+	return "", ""
 }
 
 func toolKind(name string) string {

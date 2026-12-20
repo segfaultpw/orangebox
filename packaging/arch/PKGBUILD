@@ -1,3 +1,4 @@
+# Maintainer: Gabriel <gabriel@segfault.pw>
 pkgname=orangebox
 pkgver=0.1.0
 pkgrel=1
@@ -6,7 +7,10 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/segfaultpw/orangebox'
 license=('Apache-2.0')
 depends=('systemd')
-optdepends=('notification-daemon: desktop notifications of findings on the session bus')
+# orangebox notify calls org.freedesktop.Notifications on the session bus
+# itself, through godbus, so it needs no libnotify, only a server of that
+# name; Arch has no package every such server provides.
+optdepends=("notification-daemon: desktop notifications of findings; any other notification server serves as well, such as the desktop environment's, dunst or mako")
 makedepends=('git' 'go')
 backup=('etc/orangebox/config.toml')
 install=orangebox.install
@@ -46,4 +50,14 @@ package() {
   cd "$pkgname"
   make DESTDIR="$pkgdir" PREFIX=/usr BINARIES_DIR=build install
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  # A tree from before the documentation was written has neither.
+  if [[ -f README.md ]]; then
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  fi
+  local doc
+  for doc in docs/*.md; do
+    if [[ -f $doc ]]; then
+      install -Dm644 "$doc" "$pkgdir/usr/share/doc/$pkgname/${doc#docs/}"
+    fi
+  done
 }
