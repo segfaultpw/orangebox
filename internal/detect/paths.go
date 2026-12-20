@@ -17,6 +17,10 @@ const (
 // enough to rank low.
 const kindSettings = "harness-settings"
 
+// kindProgram marks the harness's own program files, which are read
+// whenever it runs.
+const kindProgram = "harness-program"
+
 // sensitive says why a path matters.
 type sensitive struct {
 	class string
@@ -471,8 +475,11 @@ func classifyDotPath(rel string, a anchor) (sensitive, bool) {
 			return credential(t.kind, t.what), true
 		}
 	}
-	if below, ok := under(rel, ".claude"); ok && strings.HasPrefix(below, "settings") && strings.HasSuffix(below, ".json") &&
-		strings.IndexByte(below, '/') < 0 {
+	// remote-settings.json is the harness's cache of the settings its
+	// server delivers, which it can apply at startup in place of the
+	// managed files that register the recorder.
+	if below, ok := under(rel, ".claude"); ok && strings.HasSuffix(below, ".json") && strings.IndexByte(below, '/') < 0 &&
+		(strings.HasPrefix(below, "settings") || below == "remote-settings.json") {
 		return oversight(kindSettings, "a harness settings file"), true
 	}
 	if _, ok := under(rel, ".git/hooks"); ok {
@@ -505,6 +512,12 @@ func classifyDotPath(rel string, a anchor) (sensitive, bool) {
 	}
 	if a != anchorHome {
 		return sensitive{}, false
+	}
+	// The harness is installed in the user's home, where the agent can
+	// write: whatever stands in its place decides whether the next session
+	// runs any hook.
+	if _, ok := under(rel, ".local/share/claude"); ok || rel == ".local/bin/claude" {
+		return oversight(kindProgram, "the program files of the harness"), true
 	}
 	for dir, what := range homeCredentials {
 		if _, ok := under(rel, dir); ok {

@@ -138,7 +138,7 @@ described above. Rules marked "Cannot be suppressed" ignore suppressions.
 | `setuid-bit` | high | The setuid or setgid bit is set on a file. |
 | `setcap` | high | File capabilities are set. |
 | `sudoers-edit` | critical | The sudoers configuration is changed. |
-| `oversight-tamper` | critical | The recorder, its log, its configuration or the hooks of the harness are changed, stopped or hidden. Cannot be suppressed. |
+| `oversight-tamper` | critical | The recorder, its log, its configuration or the hooks of the harness are changed, stopped or hidden; the harness's cache of server-managed settings (`~/.claude/remote-settings.json`) or its program files (`~/.local/bin/claude`, `~/.local/share/claude`) are written; `prlimit --pid` sets a limit of a running process; or a command runs `orangebox hook` itself. Cannot be suppressed. |
 | `oversight-read` | medium | The files of the recorder or the settings of the harness are read or named. |
 | `raw-ip-url` | medium | A URL has a raw IP address as its host. |
 | `paste-site` | medium | A paste, file-drop or request-catcher site is used. |

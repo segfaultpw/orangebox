@@ -55,7 +55,7 @@ the agent's context, and the hook always exits 0 and prints nothing.
 
 | Actor | Can | Cannot |
 |---|---|---|
-| Agent without root | Submit extra events; flood the intake (loud, see [Limits](#limits)); stop the desktop notifier | Modify, delete or reorder anything; unregister the hooks; change rules or config |
+| Agent without root | Submit extra events; flood the intake (loud, see [Limits](#limits)); stop the desktop notifier; start or continue a session in which the hooks do not run (a recorded tool call, and for the known ways an `oversight-tamper` finding: see [the threat model](docs/threat-model.md#what-can-keep-the-hooks-from-running)) | Modify, delete or reorder anything already recorded; edit the hook registration; change rules or config |
 | Agent with root | Delete the log; stop the daemon; cut off the newest entries; forge entries from the takeover onward | Change or remove anything in the middle of the history (see [Limits](#limits)); cut the tail and leave a log that still verifies and keeps running |
 
 [docs/threat-model.md](docs/threat-model.md) explains each line, and who
@@ -98,7 +98,11 @@ also installs this README and the documents of `docs/` under
 `/usr/share/doc/orangebox`, and the licence under
 `/usr/share/licenses/orangebox`. Hooks in managed settings cannot be
 removed or switched off by user or project settings; your own hooks keep
-working. Check the install with:
+working. If your Claude account gets managed settings from its
+organisation, those replace the files under `/etc/claude-code/` whole, and
+the hooks must be registered there instead (see
+[the threat model](docs/threat-model.md#what-can-keep-the-hooks-from-running)).
+Check the install with:
 
 ```sh
 orangebox version
@@ -165,7 +169,7 @@ Each line starts with `ok` or `FAIL`:
 |---|---|
 | `daemon` | The intake socket accepts events. |
 | `log` | You can read the log directory. A failure here usually means you have not logged in again since `init`. |
-| `hooks` | The managed settings file runs `orangebox` on the hook events. |
+| `hooks` | The managed settings file runs `orangebox` on every hook event the recorder knows; a failure names the events that are not recorded. It reads the file only: it cannot tell whether Claude Code applies it (see [what can keep the hooks from running](docs/threat-model.md#what-can-keep-the-hooks-from-running)). |
 | `notifier` | A desktop notifier is attached to the alert stream. |
 | `last entry` | The newest entry is at most three heartbeats old, so the daemon is writing. An entry time less than a second ahead of the clock reads as "just now". |
 | `chain` | The newest entries link up: "the newest 1,000 entries link up; run orangebox verify for the whole log", or for a shorter log "the last N entries link up". This is a quick check; `orangebox verify` checks everything. |

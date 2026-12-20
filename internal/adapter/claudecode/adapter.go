@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/segfaultpw/orangebox/internal/event"
@@ -37,6 +38,17 @@ var eventNames = map[string]string{
 	"ConfigChange":         event.ConfigChange,
 	"Stop":                 event.Stop,
 	"PreCompact":           event.Compact,
+}
+
+// HookEvents returns the names of the Claude Code hook events the recorder
+// is registered on, sorted.
+func HookEvents() []string {
+	names := make([]string, 0, len(eventNames))
+	for name := range eventNames {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 // Adapter implements event.Adapter for Claude Code.

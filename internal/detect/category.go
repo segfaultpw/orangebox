@@ -334,7 +334,7 @@ func (rs *rules) textPath(s sensitive, ev string, write bool, who string, ceilin
 }
 
 func oversightReadSeverity(s sensitive) Severity {
-	if s.kind == kindSettings {
+	if s.kind == kindSettings || s.kind == kindProgram {
 		return Low
 	}
 	return Medium

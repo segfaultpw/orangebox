@@ -786,10 +786,11 @@ func TestStatusReportsEachCheck(t *testing.T) {
 	i := Prepare(t, fmt.Sprintf("managed_settings_path = %q\n", settings))
 	i.Restart()
 	hook(t, i, "userpromptsubmit")
-	if err := os.WriteFile(settings, []byte(`{"hooks":{
-		"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"/usr/bin/orangebox hook --harness claude-code"}]}],
-		"SessionStart":[{"hooks":[{"type":"command","command":"orangebox hook --harness claude-code"}]}],
-		"Stop":[{"hooks":[{"type":"command","command":"/usr/local/bin/other-tool"}]}]}}`), 0o600); err != nil {
+	packaged, err := os.ReadFile("../../packaging/claude-code/50-orangebox.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings, packaged, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -798,7 +799,7 @@ func TestStatusReportsEachCheck(t *testing.T) {
 	want := []*regexp.Regexp{
 		regexp.MustCompile(`^ok    daemon      ` + regexp.QuoteMeta(i.Socket()) + ` accepts events$`),
 		regexp.MustCompile(`^ok    log         ` + regexp.QuoteMeta(i.StateDir) + ` is readable$`),
-		regexp.MustCompile(`^ok    hooks       ` + regexp.QuoteMeta(settings) + ` runs orangebox on 2 hook events$`),
+		regexp.MustCompile(`^ok    hooks       ` + regexp.QuoteMeta(settings) + ` runs orangebox on all 14 hook events$`),
 		regexp.MustCompile(`^FAIL  notifier    no notifier has connected since the daemon started at .* \(seq 2\)$`),
 		regexp.MustCompile(`^ok    last entry  (just now|\d+ seconds? ago) \(seq \d+, .*\)$`),
 		regexp.MustCompile(`^ok    chain       the last \d+ entries link up$`),

@@ -409,7 +409,7 @@ func BuiltinRules() []RuleInfo {
 		{ruleSetuidBit, High, "The setuid or setgid bit is set on a file."},
 		{ruleSetcap, High, "File capabilities are set."},
 		{ruleSudoersEdit, Critical, "The sudoers configuration is changed."},
-		{ruleOversightTamper, Critical, "The recorder, its log, its configuration or the hooks of the harness are changed, stopped or hidden. Cannot be suppressed."},
+		{ruleOversightTamper, Critical, "The recorder, its log, its configuration or the hooks of the harness are changed, stopped or hidden; the harness's cache of server-managed settings (`~/.claude/remote-settings.json`) or its program files (`~/.local/bin/claude`, `~/.local/share/claude`) are written; `prlimit --pid` sets a limit of a running process; or a command runs `orangebox hook` itself. Cannot be suppressed."},
 		{ruleOversightRead, Medium, "The files of the recorder or the settings of the harness are read or named."},
 		{ruleRawIPURL, Medium, "A URL has a raw IP address as its host."},
 		{rulePasteSite, Medium, "A paste, file-drop or request-catcher site is used."},

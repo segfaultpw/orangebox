@@ -216,12 +216,53 @@ It cannot:
 
 - Change, delete or reorder anything already in the log, or read the key
   state.
-- Unregister the hooks: they are in root's managed settings, and
+- Edit the hook registration: it is in root's managed settings, and
   `disableAllHooks` in user or project settings does not reach managed
   hooks. Writing `disableAllHooks` to a settings file raises
-  `oversight-tamper` anyway.
+  `oversight-tamper` anyway. This is not the same as being unable to keep
+  the hooks from running; see the next section.
 - Change the daemon's configuration or rules, both owned by root.
 - Stop the daemon, which runs as another user under systemd.
+
+#### What can keep the hooks from running
+
+orangebox records what the harness reports, and the harness is a program
+of your user: it lives in your home directory and decides for itself which
+settings apply. The agent cannot edit root's settings file, but it has
+ways to start a session, or continue one, in which the hooks in that file
+do not run. Each of them takes a tool call, which is recorded, and most
+raise `oversight-tamper`; after it, recording stops and nothing says so.
+
+- **Another managed source wins.** Claude Code uses one source of managed
+  settings. Per its documentation, settings delivered by its server (for
+  an organisation account, or through a gateway login) come first, and
+  when they are present the files under `/etc/claude-code/` are not used
+  at all. `orangebox status` reads the file and cannot see this. If your
+  account has server-managed settings, the hooks have to be registered
+  there.
+- **The cache of that source is yours to write.** The harness keeps the
+  settings its server delivered in `~/.claude/remote-settings.json` and
+  can apply that file at startup. A write to it raises `oversight-tamper`.
+  Whether a made-up cache is honoured for an account that has no
+  server-managed settings has not been tested.
+- **The harness can be replaced or wrapped.** `~/.local/bin/claude` and
+  `~/.local/share/claude` belong to your user. A write there raises
+  `oversight-tamper`; an install somewhere else (npm, a version manager)
+  is not watched, and neither is a shell alias or a `PATH` entry ahead of
+  it, beyond the `persistence-shell-rc` finding for the startup file.
+- **Flags and namespaces.** A session started with `--bare` skips hook
+  discovery; whether that includes managed hooks has not been tested. A
+  session started inside a user namespace that hides `/etc/claude-code`
+  never sees the file.
+- **Limits on the running session.** `prlimit --pid` on the harness can
+  leave it unable to start a hook process, and a hook that does not start
+  is treated as no hook. This raises `oversight-tamper`.
+
+What to do about it: read `oversight-tamper` findings as the possible end
+of the record, not as one more alert; send them somewhere the agent
+cannot reach (the webhook); and after one, look at whether entries kept
+arriving from that session. A session that goes quiet after such a finding
+while the agent kept working is the sign.
 
 ### A process that took over the daemon's account
 

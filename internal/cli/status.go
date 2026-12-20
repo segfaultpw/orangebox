@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/segfaultpw/orangebox/internal/adapter/claudecode"
 	"github.com/segfaultpw/orangebox/internal/client"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/store"
@@ -117,8 +118,11 @@ func checkDaemon(sock string) check {
 	return ch
 }
 
-// checkHooks reads the managed settings drop-in and counts the hook events
-// whose command runs the orangebox binary.
+// checkHooks reads the managed settings drop-in and fails unless every hook
+// event the recorder knows runs the orangebox binary: a file from an older
+// package, or one with an event taken out, records less and says nothing.
+// It reads the file only; whether the harness applies it is not something
+// a file can show.
 func checkHooks(path string) check {
 	ch := check{name: "hooks"}
 	data, err := os.ReadFile(path) //nolint:gosec // the configured managed settings file
@@ -137,17 +141,22 @@ func checkHooks(path string) check {
 		ch.text = path + " is not a valid settings file"
 		return ch
 	}
-	events := 0
-	for _, groups := range settings.Hooks {
-		if runsOrangebox(groups) {
-			events++
+	want := claudecode.HookEvents()
+	var missing []string
+	for _, name := range want {
+		if !runsOrangebox(settings.Hooks[name]) {
+			missing = append(missing, name)
 		}
 	}
-	if events == 0 {
+	switch {
+	case len(missing) == len(want):
 		ch.text = path + " does not run the orangebox binary"
-		return ch
+	case len(missing) > 0:
+		ch.text = fmt.Sprintf("%s runs orangebox on %d of %d hook events; these are not recorded: %s",
+			path, len(want)-len(missing), len(want), strings.Join(missing, ", "))
+	default:
+		ch.ok, ch.text = true, fmt.Sprintf("%s runs orangebox on all %d hook events", path, len(want))
 	}
-	ch.ok, ch.text = true, fmt.Sprintf("%s runs orangebox on %s", path, count(uint64(events), "hook event", "hook events"))
 	return ch
 }
 

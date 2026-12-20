@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/segfaultpw/orangebox/internal/adapter/claudecode"
 	"github.com/segfaultpw/orangebox/internal/client"
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
@@ -68,6 +69,20 @@ func TestCheckDaemon(t *testing.T) {
 	}
 }
 
+// hookSettings is a settings file that runs command on every hook event
+// the recorder knows.
+func hookSettings(command string) string {
+	hooks := map[string]any{}
+	for _, name := range claudecode.HookEvents() {
+		hooks[name] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command}}}}
+	}
+	data, err := json.Marshal(map[string]any{"hooks": hooks})
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}
+
 func TestCheckHooks(t *testing.T) {
 	write := func(text string) string {
 		p := filepath.Join(t.TempDir(), "50-orangebox.json")
@@ -76,12 +91,24 @@ func TestCheckHooks(t *testing.T) {
 		}
 		return p
 	}
-	ok := checkHooks(write(`{"hooks":{
+	ok := checkHooks(write(hookSettings(`"/usr/bin/orangebox" hook --harness claude-code`)))
+	if !ok.ok || !strings.HasSuffix(ok.text, " runs orangebox on all 14 hook events") {
+		t.Fatalf("registered: %+v", ok)
+	}
+	// The drop-in the package installs passes.
+	if ch := checkHooks("../../packaging/claude-code/50-orangebox.json"); !ch.ok {
+		t.Fatalf("the packaged drop-in: %+v", ch)
+	}
+	// One event registered beside another tool's hook still counts; an
+	// event that runs only something else, or is absent, does not.
+	partial := checkHooks(write(`{"hooks":{
 		"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"\"/usr/bin/orangebox\" hook --harness claude-code"}]}],
 		"Stop":[{"hooks":[{"type":"command","command":"other"}]},{"hooks":[{"type":"command","command":"orangebox hook"}]}],
 		"SessionEnd":[{"hooks":[{"type":"command","command":"/usr/bin/orangeboxd"}]}]}}`))
-	if !ok.ok || !strings.HasSuffix(ok.text, " runs orangebox on 2 hook events") {
-		t.Fatalf("registered: %+v", ok)
+	if partial.ok || !strings.Contains(partial.text, " runs orangebox on 2 of 14 hook events; these are not recorded: ConfigChange, ") ||
+		!strings.Contains(partial.text, "PreSkillShellCommand") || !strings.Contains(partial.text, "SessionEnd") ||
+		strings.Contains(partial.text, "PreToolUse") || strings.Contains(partial.text, ", Stop") {
+		t.Fatalf("partly registered: %+v", partial)
 	}
 	for _, tc := range []struct {
 		path, want string
@@ -336,7 +363,7 @@ func TestStatusCommand(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(settings, []byte(`{"hooks":{"Stop":[{"hooks":[{"command":"orangebox hook"}]}]}}`), 0o600); err != nil {
+	if err := os.WriteFile(settings, []byte(hookSettings("orangebox hook")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	code, out, errs := runMain([]string{"status", "--config", cfg}, nil)
@@ -347,7 +374,7 @@ func TestStatusCommand(t *testing.T) {
 	for k, prefix := range []string{
 		"FAIL  daemon      " + filepath.Join(runDir, "ingest.sock") + " is not reachable",
 		"ok    log         " + l.dir + " is readable",
-		"ok    hooks       " + settings + " runs orangebox on 1 hook event",
+		"ok    hooks       " + settings + " runs orangebox on all 14 hook events",
 		"ok    notifier    attached since ",
 		"ok    last entry  ",
 		"ok    chain       the last 3 entries link up",
