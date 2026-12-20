@@ -116,7 +116,7 @@ func TestPruneThenVerify(t *testing.T) {
 	for d, step := range []time.Duration{0, 24 * time.Hour, 24 * time.Hour, 48 * time.Hour} {
 		now = now.Add(step)
 		if d == 1 {
-			if err := st.Rekey(second); err != nil {
+			if err := st.Rekey(store.OfferNext(st, second)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -127,8 +127,10 @@ func TestPruneThenVerify(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// One segment a day, and one more on the second day, in which the new
+	// chain starts.
 	old, err := store.ListSegments(i.StateDir)
-	if err != nil || len(old) != 4 {
+	if err != nil || len(old) != 5 {
 		t.Fatalf("segments of the earlier run: %v %v", old, err)
 	}
 
@@ -144,24 +146,24 @@ func TestPruneThenVerify(t *testing.T) {
 	if err := json.Unmarshal(ofKind(recs, entry.KindPrune)[0].Body.Data, &data); err != nil {
 		t.Fatal(err)
 	}
-	if len(data.Segments) != 3 || data.Segments[0].Name != old[0].Name || data.Segments[2].Name != old[2].Name || data.Segments[0].FirstSeq != 1 {
-		t.Fatalf("prune data %+v, want the three oldest of %v", data, old)
+	if len(data.Segments) != 4 || data.Segments[0].Name != old[0].Name || data.Segments[3].Name != old[3].Name || data.Segments[0].FirstSeq != 1 {
+		t.Fatalf("prune data %+v, want the four oldest of %v", data, old)
 	}
 	if _, err := time.Parse(time.RFC3339Nano, data.Cutoff); err != nil {
 		t.Fatalf("cutoff %q: %v", data.Cutoff, err)
 	}
 	first := recs[0]
-	if first.Body.Seq != data.Segments[2].LastSeq+1 || first.Body.Kind != entry.KindSegmentHeader || first.Segment != old[3].Name {
+	if first.Body.Seq != data.Segments[3].LastSeq+1 || first.Body.Kind != entry.KindSegmentHeader || first.Segment != old[4].Name {
 		t.Fatalf("history starts with %s at seq %d in %s", first.Body.Kind, first.Body.Seq, first.Segment)
 	}
 	// The daemon says so after it has removed the segments, which the test
 	// has seen already.
-	if lines := i.WaitStderr("orangeboxd: pruned "); len(lines) != 1 || !strings.HasPrefix(lines[0], "orangeboxd: pruned 3 segments older than ") {
+	if lines := i.WaitStderr("orangeboxd: pruned "); len(lines) != 1 || !strings.HasPrefix(lines[0], "orangeboxd: pruned 4 segments older than ") {
 		t.Fatalf("prune lines %q, want one for 3 segments", lines)
 	}
 
 	status := i.CLI("status")
-	date, err := time.Parse("20060102", old[3].Date)
+	date, err := time.Parse("20060102", old[4].Date)
 	if err != nil {
 		t.Fatal(err)
 	}

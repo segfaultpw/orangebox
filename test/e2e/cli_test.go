@@ -699,7 +699,7 @@ func clockedLog(t *testing.T, steps []struct {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := seal.SaveState(filepath.Join(dir, store.KeyFileName), seal.State{Seq: 1, Key: root}); err != nil {
+	if err := store.Seed(dir, root); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)

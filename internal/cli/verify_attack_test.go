@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +73,7 @@ func (w *world) rekey() {
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	if err := w.st.Rekey(k); err != nil {
+	if err := w.st.Rekey(store.OfferNext(w.st, k)); err != nil {
 		w.t.Fatal(err)
 	}
 	w.keys = append(w.keys, k)
@@ -380,4 +381,105 @@ func TestVerifyFirstHeaderAlteredInPlace(t *testing.T) {
 		expect(t, "every key", w.dir, w.keys, 1, []string{"Hash chain:  FAILED", "does not link to entry", "Signatures:  FAILED"}, nil)
 		expect(t, "no key", w.dir, nil, 1, []string{"Hash chain:  FAILED", "does not link to entry"}, nil)
 	})
+}
+
+// forgeLog writes, in a directory of its own, a log whose first entry is a
+// segment header at seq start that is sealed with state and names chain
+// after earlier, with three entries after it: what someone who read a key
+// state from the disk can leave in place of the real log.
+func forgeLog(t *testing.T, start uint64, state seal.Key, chain store.ChainRef, earlier []store.ChainRef) string {
+	t.Helper()
+	dir := t.TempDir()
+	hdr, err := json.Marshal(store.SegmentHeader{Chain: &chain, Earlier: earlier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	var buf []byte
+	prev := ""
+	for i := range uint64(4) {
+		b := entry.Body{Seq: start + i, TS: ts.Add(time.Duration(i) * time.Second).Format("2006-01-02T15:04:05.000000000Z07:00"), Prev: prev, Kind: entry.KindHeartbeat}
+		if i == 0 {
+			b.Kind, b.Data = entry.KindSegmentHeader, hdr
+		}
+		l, err := entry.Seal(b, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf = append(append(buf, l.Encode()...), '\n')
+		prev, state = l.Hash, seal.Next(state)
+	}
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("20261120-%012d.jsonl", start)), buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := seal.SaveState(filepath.Join(dir, store.KeyFileName), seal.State{Seq: start + 4, Key: state}); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestVerifyHolderOfASealStartState: the attacker read the seal start state
+// of chain 0 between init and the daemon's first start, and that of chain
+// 1 from the files of its rekey, the two moments one is on disk. With them
+// it replaces the log. It cannot compute a chain tag, which takes the tag
+// key, another derivation of the root that is in no file: every claim of
+// another ordinal or start fails, whatever it puts where the tag belongs.
+// What is left is to rewrite a chain from its start under its true name,
+// which hides the chains after it; the owner who gives every key is told,
+// and verify exits 1 every time.
+func TestVerifyHolderOfASealStartState(t *testing.T) {
+	w := days(t, 6, 2, 4)
+	w.close()
+	real, _, err := store.Chains(w.dir)
+	if err != nil || len(real) != 3 {
+		t.Fatalf("chains of the real log: %+v %v", real, err)
+	}
+	expect(t, "the real log, every key", w.dir, w.keys, 0, nil, nil)
+	k := w.keys
+	s0, s1 := seal.Start(k[0]), seal.Start(k[1])
+	above := real[2].Start + 100
+	guess := func(state seal.Key, ordinal, start uint64) store.ChainRef {
+		return store.ChainRef{Ordinal: ordinal, Start: start, Tag: seal.ChainTag(state, ordinal, start)}
+	}
+	orders := [][]seal.Key{{k[0], k[1], k[2]}, {k[2], k[1], k[0]}, {k[1], k[2], k[0]}}
+	notChain := func(n int, ordinal, start uint64) string {
+		return fmt.Sprintf("verifies the entries from seq %d on, but it is not the key of chain %d starting at seq %d", start, ordinal, start)
+	}
+
+	for name, c := range map[string]struct {
+		state   seal.Key
+		start   uint64
+		chain   store.ChainRef
+		earlier []store.ChainRef
+		has     string
+	}{
+		"r1: chain 1's state as chain 3, a tag made with the state": {s1, above, guess(s1, 3, above), real, notChain(2, 3, above)},
+		"r1 with chain 1's public tag":                              {s1, above, store.ChainRef{Ordinal: 3, Start: above, Tag: real[1].Tag}, real, notChain(2, 3, above)},
+		"r1 with chain 2's public tag":                              {s1, above, store.ChainRef{Ordinal: 3, Start: above, Tag: real[2].Tag}, real, notChain(2, 3, above)},
+		"r2: chain 0's state as chain 3, a tag made with the state": {s0, above, guess(s0, 3, above), real, notChain(1, 3, above)},
+		"r2 with chain 0's public tag":                              {s0, above, store.ChainRef{Ordinal: 3, Start: above, Tag: real[0].Tag}, real, notChain(1, 3, above)},
+		"chain 1 moved to a later start":                            {s1, above, store.ChainRef{Ordinal: 1, Start: above, Tag: real[1].Tag}, real[:1], notChain(2, 1, above)},
+		"chain 1's state under chain 2's name and start":            {s1, real[2].Start, real[2], real[:2], notChain(2, 2, real[2].Start)},
+		// Under its true name the header holds, and the key of the chain
+		// that is hidden is left over.
+		"chain 1 rewritten from its start, hiding chain 2": {s1, real[1].Start, real[1], real[:1], "key number %d matches nothing in this log"},
+		"chain 0 rewritten from seq 1, hiding the rest":    {s0, 1, real[0], nil, "key number %d matches nothing in this log"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := forgeLog(t, c.start, c.state, c.chain, c.earlier)
+			for _, keys := range orders {
+				// The entries themselves are sealed with a true key state,
+				// so it is the chain's name that fails, or a key is left.
+				has, failed := c.has, "Hash chain:  FAILED"
+				if strings.Contains(has, "%d") {
+					has, failed = fmt.Sprintf(has, slices.Index(keys, k[2])+1), "Signatures:  FAILED"
+				}
+				expect(t, "every key", dir, keys, 1, []string{has, failed}, nil)
+			}
+		})
+	}
+	// The limit that remains is the old one of a cut tail: the rewrite of
+	// chain 1 passes for someone who was never given the key of chain 2.
+	dir := forgeLog(t, real[1].Start, s1, real[1], real[:1])
+	expect(t, "chain 1 rewritten, for a holder of k0 and k1 only", dir, k[:2], 0, []string{"Signatures:  OK"}, nil)
 }

@@ -54,7 +54,7 @@ func TestSmallMessagesAreServedAheadOfLargeOnes(t *testing.T) {
 		send(fixture(t, "stop"))
 	}
 	r.waitFor("every message to wait", func() bool { return r.d.ingest.deliveredOf(uid) == 1+large+small })
-	close(g.open)
+	g.release()
 	senders.Wait()
 	r.stop()
 

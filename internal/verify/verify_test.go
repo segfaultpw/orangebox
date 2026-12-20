@@ -45,7 +45,7 @@ func newLog(t *testing.T, segmentMaxBytes int64) *testLog {
 		root: testRoot(0x11),
 		clk:  &clock{t: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)},
 	}
-	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), seal.State{Seq: 1, Key: l.root}); err != nil {
+	if err := store.Seed(l.dir, l.root); err != nil {
 		t.Fatal(err)
 	}
 	l.open(segmentMaxBytes)
@@ -101,7 +101,7 @@ func (l *testLog) events(n int) []entry.Body {
 
 func (l *testLog) rekey(next seal.Key) {
 	l.t.Helper()
-	if err := l.s.Rekey(next); err != nil {
+	if err := l.s.Rekey(store.OfferNext(l.s, next)); err != nil {
 		l.t.Fatal(err)
 	}
 	l.clk.Advance(time.Second)
@@ -316,7 +316,8 @@ func TestPrunedPrefixVerifiesFromFirstPresentSeq(t *testing.T) {
 func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 	l := newLog(t, 0)
 	r2, r3 := testRoot(0x22), testRoot(0x33)
-	// With the first segment's header the rekey entries are at seq 3 and 6.
+	// With the first segment's header and the header each new chain starts
+	// with, the rekey entries are at seq 3 and 7.
 	l.events(1)
 	l.rekey(r2)
 	l.events(2)
@@ -329,8 +330,8 @@ func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 		t.Fatalf("rekeyed log does not verify with every root: %+v", all)
 	}
 	assertMACsOK(t, all)
-	if !slices.Equal(all.Rekeys, []uint64{3, 6}) {
-		t.Fatalf("rekeys = %v, want [3 6]", all.Rekeys)
+	if !slices.Equal(all.Rekeys, []uint64{3, 7}) {
+		t.Fatalf("rekeys = %v, want [3 7]", all.Rekeys)
 	}
 
 	for _, tc := range []struct {
@@ -339,7 +340,7 @@ func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 		unchecked uint64
 	}{
 		{"first root only", []seal.Key{l.root}, 4},
-		{"first two roots", []seal.Key{l.root, r2}, 7},
+		{"first two roots", []seal.Key{l.root, r2}, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := l.verify(tc.roots...)
@@ -361,9 +362,9 @@ func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 			t.Fatalf("OK %v MACOK %v bad MACs %v unchecked from %d unused roots %v, want a failure with the middle chain unchecked from 4, nothing bad and the second root unused",
 				r.OK(), r.MACOK, r.BadMACs, r.MACUncheckedFrom, r.UnusedRoots)
 		}
-		want := []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 6, State: ChainUnchecked}, {Start: 7, End: 8, State: ChainVerified}}
+		want := []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 7, State: ChainUnchecked}, {Start: 8, End: 10, State: ChainVerified}}
 		if !slices.Equal(r.KeyChains, want) {
-			t.Fatalf("key chains = %+v, want %+v: the third root still checks 7 and 8", r.KeyChains, want)
+			t.Fatalf("key chains = %+v, want %+v: the third root still checks 8 to 10", r.KeyChains, want)
 		}
 		assertChainOK(t, r)
 	})

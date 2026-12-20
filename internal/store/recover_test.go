@@ -208,7 +208,12 @@ func TestKeyAheadOfEmptyLogNotesMismatch(t *testing.T) {
 	dir, root := initDir(t)
 	setKey(t, dir, seal.State{Seq: 5, Key: seal.At(root, 5)})
 	s, notes := openWithNotes(t, dir)
-	if n := onlyNote(t, notes, RuleKeyLogMismatch); !n.KeyAhead {
+	// With every entry gone the log's chains are gone as well, which a
+	// note of its own says, at this start and at every later one.
+	if len(notes) != 2 || notes[0].Rule != RuleChainsLost || !strings.Contains(notes[0].Message, "the key file is at seq 5 and the log has no entries") {
+		t.Fatalf("notes = %+v, want log-chains-lost and key-log-mismatch", notes)
+	}
+	if n := onlyNote(t, notes[1:], RuleKeyLogMismatch); !n.KeyAhead {
 		t.Fatal("note does not mark the key as ahead of the empty log")
 	}
 	b := mustAppend(t, s, event(1))
@@ -368,7 +373,11 @@ func TestKeyBehindPositionMissingFromLogNotesMismatch(t *testing.T) {
 	}
 	setKey(t, dir, seal.State{Seq: 2, Key: seal.At(root, 2)})
 	s, notes := openWithNotes(t, dir)
-	n := onlyNote(t, notes, RuleKeyLogMismatch)
+	// The lines that were cut held the log's only segment header.
+	if len(notes) != 2 || notes[0].Rule != RuleChainsLost || !strings.Contains(notes[0].Message, "no segment header that names a key chain is left in the log") {
+		t.Fatalf("notes = %+v, want log-chains-lost and key-log-mismatch", notes)
+	}
+	n := onlyNote(t, notes[1:], RuleKeyLogMismatch)
 	if !strings.Contains(n.Message, "entry 2 is not in the log") {
 		t.Fatalf("note %q", n.Message)
 	}

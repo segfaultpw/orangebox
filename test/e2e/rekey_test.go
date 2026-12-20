@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,6 +17,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/cli"
 	"github.com/segfaultpw/orangebox/internal/daemon"
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/leaktest"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/verify"
 )
@@ -85,6 +87,18 @@ func TestRekeyEndToEnd(t *testing.T) {
 	hook(t, i, "pretooluse_bash")
 	hook(t, i, "stop")
 	i.Stop()
+
+	// Neither root key, nor the tag key of either, is in a file of the
+	// state directory or in what the daemon wrote: the daemon never had
+	// them.
+	secrets := append(leaktest.Of("first", i.Root), leaktest.Of("new", next)...)
+	found, err := leaktest.InDir(i.StateDir, secrets...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found = append(found, leaktest.In("the daemon's stderr", []byte(i.Stderr()), secrets...)...); len(found) > 0 {
+		t.Fatalf("key material that must stay with the owner:\n%s", strings.Join(found, "\n"))
+	}
 
 	var rekeys []uint64
 	for _, r := range i.Log() {
@@ -165,9 +179,15 @@ func TestRekeyWhoseKeyIsLost(t *testing.T) {
 	}
 	// The log is cut after the rekey entry and the key file put back on the
 	// old chain at that entry: the switch never reached the disk.
+	// The new chain's own segment goes whole; the first ends with the
+	// rekey entry.
 	segs, err := filepath.Glob(filepath.Join(i.StateDir, "*.jsonl"))
-	if err != nil || len(segs) != 1 {
+	if err != nil || len(segs) != 2 {
 		t.Fatalf("segments %v %v", segs, err)
+	}
+	slices.Sort(segs)
+	if err := os.Remove(segs[1]); err != nil {
+		t.Fatal(err)
 	}
 	data, err := os.ReadFile(segs[0])
 	if err != nil {

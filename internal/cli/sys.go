@@ -193,6 +193,18 @@ func (d *stateDir) removeIfHeld(name string, fi fs.FileInfo) (removed bool, err 
 	return true, nil
 }
 
+// removeStale removes what is at name, which must not be a directory, and
+// reports whether something was there.
+func (d *stateDir) removeStale(name string) (removed bool, err error) {
+	if err := unix.Unlinkat(d.fd, name, 0); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, &fs.PathError{Op: "remove", Path: d.join(name), Err: err}
+	}
+	return true, nil
+}
+
 // checkInfo confirms that fi, of the file at path, has the type, owner and
 // permissions the daemon, which runs as another user, needs.
 func checkInfo(path string, fi fs.FileInfo, dir bool, uid, gid int, perm fs.FileMode) error {
@@ -235,6 +247,12 @@ func afterStep(step string) {
 // still the one created here, so no key is left behind that nobody was
 // shown. It returns the file's identity for later checks of the name.
 func writeKeyFile(sys System, d *stateDir, name string, s seal.State, uid, gid int) (fs.FileInfo, error) {
+	return writeOwned(sys, d, name, func(f *os.File) error { return seal.WriteState(f, s) }, int64(keyFileBytes), 0o600, uid, gid)
+}
+
+// writeOwned is writeKeyFile for any content: write puts size bytes into
+// the new file, which gets mode.
+func writeOwned(sys System, d *stateDir, name string, write func(*os.File) error, size int64, mode fs.FileMode, uid, gid int) (fs.FileInfo, error) {
 	f, err := d.create(name)
 	if err != nil {
 		return nil, err
@@ -245,10 +263,10 @@ func writeKeyFile(sys System, d *stateDir, name string, s seal.State, uid, gid i
 		return nil, err
 	}
 	afterStep("created")
-	err = seal.WriteState(f, s)
+	err = write(f)
 	afterStep("written")
 	if err == nil {
-		err = f.Chmod(0o600)
+		err = f.Chmod(mode)
 		afterStep("chmod")
 	}
 	if err == nil {
@@ -259,7 +277,7 @@ func writeKeyFile(sys System, d *stateDir, name string, s seal.State, uid, gid i
 		err = f.Sync()
 	}
 	if err == nil {
-		err = checkKeyFile(f, uid, gid)
+		err = checkKeyFile(f, size, mode, uid, gid)
 	}
 	if err == nil && !d.holds(name, created) {
 		err = fmt.Errorf("%s was replaced while it was written", f.Name())
@@ -280,16 +298,16 @@ func writeKeyFile(sys System, d *stateDir, name string, s seal.State, uid, gid i
 // checkKeyFile confirms through the descriptor that the key file is what
 // was written: a regular file with one name, 0600, the daemon's owner and
 // the key file's size.
-func checkKeyFile(f *os.File, uid, gid int) error {
+func checkKeyFile(f *os.File, size int64, mode fs.FileMode, uid, gid int) error {
 	fi, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	if err := checkInfo(f.Name(), fi, false, uid, gid, 0o600); err != nil {
+	if err := checkInfo(f.Name(), fi, false, uid, gid, mode); err != nil {
 		return err
 	}
-	if fi.Size() != int64(keyFileBytes) {
-		return fmt.Errorf("%s has %d bytes, want %d", f.Name(), fi.Size(), keyFileBytes)
+	if fi.Size() != size {
+		return fmt.Errorf("%s has %d bytes, want %d", f.Name(), fi.Size(), size)
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 1 {
 		return fmt.Errorf("%s does not have exactly one name", f.Name())

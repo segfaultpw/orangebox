@@ -39,7 +39,7 @@ func initDir(t *testing.T) (string, seal.Key) {
 	t.Helper()
 	dir := t.TempDir()
 	root := testRoot(0x11)
-	if err := seal.SaveState(filepath.Join(dir, KeyFileName), seal.State{Seq: 1, Key: root}); err != nil {
+	if err := Seed(dir, root); err != nil {
 		t.Fatal(err)
 	}
 	return dir, root
@@ -126,7 +126,8 @@ func segmentNames(t *testing.T, dir string) []string {
 
 func checkChain(t *testing.T, recs []Record, root seal.Key) {
 	t.Helper()
-	key := root
+	// The first entry is sealed with the seal start state of the root.
+	key := seal.Start(root)
 	prev := ""
 	for i, r := range recs {
 		if want := uint64(i + 1); r.Body.Seq != want {
@@ -572,19 +573,27 @@ func TestRekeySwitchesChain(t *testing.T) {
 	s := mustOpen(t, Options{Dir: dir, Now: newClock().Now})
 	mustAppend(t, s, event(1))
 	mustAppend(t, s, event(2))
-	if err := s.Rekey(next); err != nil {
+	if err := s.Rekey(OfferNext(s, next)); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := seal.LoadState(filepath.Join(dir, KeyFileName)); err != nil || st != (seal.State{Seq: 5, Key: next}) {
-		t.Fatalf("key file after rekey = %+v, %v; want seq 5 with the new root", st, err)
+	// The new chain's first entry, the header of a new segment, is written
+	// with the rekey: the key file is past the chain's seal start state.
+	if st, err := seal.LoadState(filepath.Join(dir, KeyFileName)); err != nil || st != (seal.State{Seq: 6, Key: seal.At(next, 2)}) {
+		t.Fatalf("key file after rekey = %+v, %v; want seq 6 with the second key of the new chain", st, err)
+	}
+	if st := loadKey(t, dir); st.Key == next || st.Key == seal.Start(next) {
+		t.Fatal("the key file holds the new root or its seal start state after the rekey")
 	}
 	mustAppend(t, s, event(3))
 	mustAppend(t, s, event(4))
 	mustClose(t, s)
 
 	recs := readAll(t, dir)
-	if len(afterHeader(t, recs)) != 5 {
-		t.Fatalf("got %d records, want the header and 5", len(recs))
+	if len(afterHeader(t, recs)) != 6 {
+		t.Fatalf("got %d records, want the header and 6", len(recs))
+	}
+	if names := segmentNames(t, dir); !slices.Equal(names, []string{"20261219-000000000001.jsonl", "20261219-000000000005.jsonl"}) {
+		t.Fatalf("segments = %v, want the new chain in a segment of its own", names)
 	}
 	rk := recs[3]
 	if rk.Body.Kind != entry.KindRekey || rk.Body.Seq != 4 {
@@ -596,13 +605,18 @@ func TestRekeySwitchesChain(t *testing.T) {
 	if !rk.Line.MACOK(seal.At(root, 4)) {
 		t.Fatal("rekey entry is not signed by the old chain")
 	}
-	if !recs[4].Line.MACOK(next) {
-		t.Fatal("first entry after rekey is not signed by the new root")
+	hdr := recs[4]
+	wantHdr := `{"prev_segment":"20261219-000000000001.jsonl","chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1, 5) + `"},"earlier":[` + chain0(root) + `]}`
+	if hdr.Body.Kind != entry.KindSegmentHeader || hdr.Segment != "20261219-000000000005.jsonl" || string(hdr.Body.Data) != wantHdr {
+		t.Fatalf("first entry of the new chain = %s %s in %s, want the header %s", hdr.Body.Kind, hdr.Body.Data, hdr.Segment, wantHdr)
 	}
-	if !recs[5].Line.MACOK(seal.Next(next)) {
-		t.Fatal("second entry after rekey is not signed by Next(new root)")
+	if !hdr.Line.MACOK(seal.Start(next)) || hdr.Line.MACOK(next) {
+		t.Fatal("first entry after rekey is not sealed by the seal start state of the new root")
 	}
-	if recs[4].Line.MACOK(seal.At(root, 5)) {
+	if !recs[5].Line.MACOK(seal.At(next, 2)) {
+		t.Fatal("second entry after rekey is not sealed by the next key of the new chain")
+	}
+	if hdr.Line.MACOK(seal.At(root, 5)) {
 		t.Fatal("entry after rekey still verifies under the old chain")
 	}
 	prev := ""
@@ -612,12 +626,12 @@ func TestRekeySwitchesChain(t *testing.T) {
 		}
 		prev = r.Line.Hash
 	}
-	if st, err := seal.LoadState(filepath.Join(dir, KeyFileName)); err != nil || st != (seal.State{Seq: 7, Key: seal.At(next, 3)}) {
-		t.Fatalf("key file = %+v, %v; want seq 7 with At(next, 3)", st, err)
+	if st, err := seal.LoadState(filepath.Join(dir, KeyFileName)); err != nil || st != (seal.State{Seq: 8, Key: seal.At(next, 4)}) {
+		t.Fatalf("key file = %+v, %v; want seq 8 with At(next, 4)", st, err)
 	}
 	s = mustOpen(t, Options{Dir: dir, Now: newClock().Now})
-	if b := mustAppend(t, s, event(5)); b.Seq != 7 {
-		t.Fatalf("seq after reopen = %d, want 7", b.Seq)
+	if b := mustAppend(t, s, event(5)); b.Seq != 8 {
+		t.Fatalf("seq after reopen = %d, want 8", b.Seq)
 	}
 	mustClose(t, s)
 }
@@ -643,7 +657,7 @@ func TestClosedStoreRefusesAppend(t *testing.T) {
 	if _, err := s.Append(event(1)); err == nil {
 		t.Fatal("Append after Close succeeded")
 	}
-	if err := s.Rekey(testRoot(3)); err == nil {
+	if err := s.Rekey(OfferNext(s, testRoot(3))); err == nil {
 		t.Fatal("Rekey after Close succeeded")
 	}
 	if err := s.Close(); err != nil {
@@ -800,23 +814,23 @@ func TestRekeyRightAfterDateRotation(t *testing.T) {
 	mustAppend(t, s, event(1))
 	clk.Advance(2 * time.Second)
 	next := testRoot(0x33)
-	if err := s.Rekey(next); err != nil {
+	if err := s.Rekey(OfferNext(s, next)); err != nil {
 		t.Fatal(err)
 	}
 	mustAppend(t, s, event(2))
 	mustClose(t, s)
 	recs := readAll(t, dir)
 	recs = afterHeader(t, recs)
-	if len(recs) != 4 {
-		t.Fatalf("got %d records after the first header, want event, header, rekey, event", len(recs))
+	if len(recs) != 5 {
+		t.Fatalf("got %d records after the first header, want event, header, rekey, header, event", len(recs))
 	}
-	if recs[1].Body.Kind != entry.KindSegmentHeader || recs[2].Body.Kind != entry.KindRekey {
-		t.Fatalf("kinds = %s %s", recs[1].Body.Kind, recs[2].Body.Kind)
+	if recs[1].Body.Kind != entry.KindSegmentHeader || recs[2].Body.Kind != entry.KindRekey || recs[3].Body.Kind != entry.KindSegmentHeader {
+		t.Fatalf("kinds = %s %s %s", recs[1].Body.Kind, recs[2].Body.Kind, recs[3].Body.Kind)
 	}
 	if want := `{"next_seq":5,"chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1, 5) + `"}}`; string(recs[2].Body.Data) != want {
 		t.Fatalf("rekey data = %s", recs[2].Body.Data)
 	}
-	if !recs[1].Line.MACOK(seal.At(root, 3)) || !recs[2].Line.MACOK(seal.At(root, 4)) || !recs[3].Line.MACOK(next) {
-		t.Fatal("MACs do not follow old chain then new root")
+	if !recs[1].Line.MACOK(seal.At(root, 3)) || !recs[2].Line.MACOK(seal.At(root, 4)) || !recs[3].Line.MACOK(seal.Start(next)) || !recs[4].Line.MACOK(seal.At(next, 2)) {
+		t.Fatal("MACs do not follow the old chain and then the new one")
 	}
 }

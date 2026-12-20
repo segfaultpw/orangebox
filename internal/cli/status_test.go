@@ -18,6 +18,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
 )
 
@@ -238,7 +239,7 @@ func TestStatusChainWindowSpansSegments(t *testing.T) {
 	if len(sc.window) != chainWindow || sc.window[0].seq != sc.last.Body.Seq-chainWindow+1 {
 		t.Fatalf("window of %d entries from seq %d, last %d", len(sc.window), sc.window[0].seq, sc.last.Body.Seq)
 	}
-	if ch := chainCheck(sc.window); !ch.ok || ch.text != "the last 1,000 entries link up" {
+	if ch := chainCheck(sc); !ch.ok || ch.text != "the last 1,000 entries link up" {
 		t.Fatalf("chain: %+v", ch)
 	}
 	if ch := notifierCheck(sc.notifier); !ch.ok {
@@ -266,7 +267,7 @@ func TestStatusChainWindowSpansSegments(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			return chainCheck(sc.window)
+			return chainCheck(sc)
 		}
 		t.Fatalf("seq %d not found", seq)
 		return check{}
@@ -303,7 +304,7 @@ func TestStatusLastEntry(t *testing.T) {
 	if ch := lastEntryCheck(sc.last, time.Minute, logStart); ch.ok || ch.text != "the log has no entries" {
 		t.Fatalf("empty: %+v", ch)
 	}
-	if ch := chainCheck(sc.window); !ch.ok || ch.text != "no entries to check" {
+	if ch := chainCheck(sc); !ch.ok || ch.text != "no entries to check" {
 		t.Fatalf("empty chain: %+v", ch)
 	}
 }
@@ -541,5 +542,62 @@ func TestStatusListsStorageIntakeAndRetention(t *testing.T) {
 	if len(checks) != 7 || checks[4].text != "not checked, the log cannot be read" || checks[5].text != "not checked, the log cannot be read" ||
 		!strings.HasPrefix(checks[6].text, "segments older than 14 days are pruned; ") {
 		t.Fatalf("checks of an unreadable log: %+v", checks)
+	}
+}
+
+// TestStatusChainOfALogThatLostItsChains: a log whose headers name no key
+// chain links up entry by entry and still cannot verify. status says so in
+// verify's words, with the way out.
+func TestStatusChainOfALogThatLostItsChains(t *testing.T) {
+	dir := t.TempDir()
+	root, err := seal.NewRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The key file is past seq 1 and the log is empty: every segment was
+	// deleted.
+	if err := seal.SaveState(filepath.Join(dir, store.KeyFileName), seal.State{Seq: 40, Key: seal.At(root, 40)}); err != nil {
+		t.Fatal(err)
+	}
+	st, notes, err := store.Open(store.Options{Dir: dir, Now: func() time.Time { return logStart }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) == 0 || notes[0].Rule != store.RuleChainsLost {
+		t.Fatalf("notes %+v", notes)
+	}
+	for range 3 {
+		if _, err := st.Append(store.Draft{Kind: entry.KindHeartbeat}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sc, err := scanLog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := chainCheck(sc)
+	want := "the segment header at seq 40 in 20261219-000000000040.jsonl does not name its key chain: the log has lost its key chains and orangebox verify fails on it; " +
+		"the way out is a new log: move the state directory aside and run orangebox init"
+	if ch.ok || ch.text != want {
+		t.Fatalf("chain check: ok %v %q, want %q", ch.ok, ch.text, want)
+	}
+	// verify says the same of the same header.
+	code, out, _ := runMain([]string{"verify", "--dir", dir, "--no-key"}, nil)
+	if code != 1 || !strings.Contains(out, "the segment header at seq 40 in 20261219-000000000040.jsonl, the first entry of the log, does not name its key chain") {
+		t.Fatalf("verify: %d\n%s", code, out)
+	}
+
+	// A log that names its chains is fine.
+	l := newTestLog(t)
+	l.event(event.Event{Event: event.Stop}, "")
+	l.close()
+	if sc, err = scanLog(l.dir); err != nil {
+		t.Fatal(err)
+	}
+	if ch := chainCheck(sc); !ch.ok || ch.text != "the last 2 entries link up" {
+		t.Fatalf("chain check of a healthy log: %+v", ch)
 	}
 }

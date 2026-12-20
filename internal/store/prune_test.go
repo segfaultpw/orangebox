@@ -1,10 +1,8 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,7 +48,7 @@ func (d *dayLog) add(n int) {
 func (d *dayLog) rekey() {
 	d.t.Helper()
 	k := key(byte(0x30 + len(d.keys)))
-	if err := d.s.Rekey(k); err != nil {
+	if err := d.s.Rekey(store.OfferNext(d.s, k)); err != nil {
 		d.t.Fatal(err)
 	}
 	d.keys = append(d.keys, k)
@@ -105,10 +103,12 @@ func (d *dayLog) prune(olderThan time.Time) []string {
 // sixDays is a log of six days and three key chains: days 0 and 1 in the
 // first chain, a rekey as day 2 starts, days 2 and 3 in the second, a rekey
 // as day 4 starts, days 4 and 5 in the third. Day 5 is the active segment.
-// Every day starts with a segment header and has three events, so day 0 is
-// seqs 1 to 4, day 1 seqs 5 to 8, day 2 seqs 9 to 13 with the rekey entry
-// at 10, day 3 seqs 14 to 17, day 4 seqs 18 to 22 with the rekey entry at
-// 19, and day 5 seqs 23 to 26.
+// Every day starts with a segment header and has three events, and a new
+// chain starts in a segment of its own, so the log has eight segments: day
+// 0 is seqs 1 to 4 and day 1 seqs 5 to 8; day 2 is a segment with the
+// header 9 and the rekey entry 10, and one with seqs 11 to 14; day 3 is
+// seqs 15 to 18; day 4 is a segment with the header 19 and the rekey entry
+// 20, and one with seqs 21 to 24; day 5 is seqs 25 to 28.
 func sixDays(t *testing.T) *dayLog {
 	t.Helper()
 	d := newDayLog(t)
@@ -121,8 +121,8 @@ func sixDays(t *testing.T) *dayLog {
 		}
 		d.add(3)
 	}
-	if got := len(d.segments()); got != 6 {
-		t.Fatalf("%d segments, want one a day for six days", got)
+	if got := len(d.segments()); got != 8 {
+		t.Fatalf("%d segments, want one a day for six days and one more for each of the two rekeys", got)
 	}
 	return d
 }
@@ -153,7 +153,7 @@ func TestPruneRemovesOldSegmentsAndLogsIt(t *testing.T) {
 	}
 	recs := d.records()
 	last := recs[len(recs)-1]
-	if last.Body.Kind != entry.KindPrune || last.Segment != before[5] {
+	if last.Body.Kind != entry.KindPrune || last.Segment != before[7] {
 		t.Fatalf("last entry is a %s in %s, want the prune entry in the active segment", last.Body.Kind, last.Segment)
 	}
 	var data store.PruneData
@@ -196,11 +196,11 @@ func TestPruneNeverTouchesActiveSegment(t *testing.T) {
 	before := d.segments()
 	// Everything is older than a cutoff in the far future.
 	removed := d.prune(d.now.Add(1000 * day))
-	if !slices.Equal(removed, before[:5]) {
+	if !slices.Equal(removed, before[:7]) {
 		t.Fatalf("removed %v, want every segment but the active one", removed)
 	}
-	if got := d.segments(); !slices.Equal(got, before[5:]) {
-		t.Fatalf("segments left %v, want only the active one %v", got, before[5:])
+	if got := d.segments(); !slices.Equal(got, before[7:]) {
+		t.Fatalf("segments left %v, want only the active one %v", got, before[7:])
 	}
 	d.add(2)
 	d.close()
@@ -222,7 +222,7 @@ func TestPruneNeverTouchesActiveSegment(t *testing.T) {
 
 	t.Run("the plan may not name it", func(t *testing.T) {
 		d := sixDays(t)
-		active := d.segments()[5]
+		active := d.segments()[7]
 		err := d.s.RecordPrune(store.PrunePlan{Cutoff: d.now, Segments: []store.PrunedSegment{{Name: active, FirstSeq: 1, LastSeq: 2}}})
 		if err == nil || !strings.Contains(err.Error(), "is the active one") {
 			t.Fatalf("RecordPrune of the active segment: %v", err)
@@ -354,24 +354,97 @@ func (d *dayLog) refs(rekeys ...uint64) []store.ChainRef {
 
 func TestChainTag(t *testing.T) {
 	root := key(0x11)
+	// The tag comes from the tag key of the root, which is neither the
+	// root nor the state that seals the chain.
 	tag := store.ChainTag(root, 3, 77)
-	// HMAC-SHA256 keyed with the root over the label, the ordinal and the
-	// start, the two as 8 bytes big endian.
-	mac := hmac.New(sha256.New, root[:])
-	mac.Write([]byte("orangebox chain"))
-	mac.Write([]byte{0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 77})
-	if want := hex.EncodeToString(mac.Sum(nil)); tag != want || len(tag) != 64 {
+	if want := seal.ChainTag(seal.TagKey(root), 3, 77); tag != want || len(tag) != 64 {
 		t.Fatalf("tag %s, want %s", tag, want)
 	}
 	for name, other := range map[string]string{
-		"another root":    store.ChainTag(key(0x12), 3, 77),
-		"another ordinal": store.ChainTag(root, 4, 77),
-		"another start":   store.ChainTag(root, 3, 78),
-		"the two swapped": store.ChainTag(root, 77, 3),
+		"another root":            store.ChainTag(key(0x12), 3, 77),
+		"another ordinal":         store.ChainTag(root, 4, 77),
+		"another start":           store.ChainTag(root, 3, 78),
+		"the root as the tag key": seal.ChainTag(root, 3, 77),
+		"the seal start state":    seal.ChainTag(seal.Start(root), 3, 77),
 	} {
 		if other == tag {
 			t.Errorf("%s gives the same tag", name)
 		}
+	}
+}
+
+func TestChainOffer(t *testing.T) {
+	root := key(0x22)
+	o := store.OfferChain(root, 2, 40, 5)
+	if o.Start != seal.Start(root) || o.Ordinal != 2 || o.FirstStart != 40 || len(o.Tags) != 5 {
+		t.Fatalf("offer %+v", o)
+	}
+	for i, tag := range o.Tags {
+		if want := store.ChainTag(root, 2, 40+uint64(i)); tag != want { //nolint:gosec // an index is not negative
+			t.Fatalf("tag %d = %s, want that of a chain starting at seq %d", i, tag, 40+i)
+		}
+	}
+	enc := o.Encode()
+	if int64(len(enc)) != store.OfferSize(5) || string(enc[:4]) != "OBXP" {
+		t.Fatalf("encoded offer: %d bytes, %q", len(enc), enc[:4])
+	}
+	// The root and its tag key are not in what goes to the daemon.
+	tagKey := seal.TagKey(root)
+	if bytes.Contains(enc, root[:]) || bytes.Contains(enc, tagKey[:]) {
+		t.Fatal("the encoded offer holds the root key or the tag key")
+	}
+	back, err := store.DecodeOffer(enc)
+	if err != nil || !reflect.DeepEqual(back, o) {
+		t.Fatalf("decoded %+v, %v", back, err)
+	}
+	for name, bad := range map[string][]byte{
+		"empty":           nil,
+		"another magic":   append([]byte("OBX1"), enc[4:]...),
+		"a tag cut short": enc[:len(enc)-1],
+		"a byte too many": append(slices.Clone(enc), 0),
+		"no tags":         enc[:store.OfferSize(0)],
+	} {
+		if _, err := store.DecodeOffer(bad); err == nil {
+			t.Errorf("%s was decoded", name)
+		}
+	}
+}
+
+// TestRekeyNeedsAnOfferForItsChain: the store takes a new chain only with
+// the tag for the ordinal the chain gets and the seq it starts at.
+func TestRekeyNeedsAnOfferForItsChain(t *testing.T) {
+	l := newRekeyLog(t)
+	s, _ := l.open()
+	l.appendEvents(s, 2)
+	ord, first, known := s.NextChain()
+	if ord != 1 || first != 5 || !known {
+		t.Fatalf("next chain %d from seq %d (known %v), want chain 1 from seq 5", ord, first, known)
+	}
+	for name, tc := range map[string]struct {
+		offer store.ChainOffer
+		want  string
+	}{
+		"another ordinal":     {store.OfferChain(l.next, 2, 5, 8), "the key was prepared for chain 2, and the next chain of this log is chain 1"},
+		"seqs that are past":  {store.OfferChain(l.next, 1, 2, 3), "the new chain would start at seq 5, outside the 3 seqs from 2 on that the key was prepared for"},
+		"seqs still to come":  {store.OfferChain(l.next, 1, 6, 8), "the new chain would start at seq 5, outside the 8 seqs from 6 on"},
+		"an offer of nothing": {store.ChainOffer{Start: seal.Start(l.next), Ordinal: 1, FirstStart: 5}, "outside the 0 seqs from 5 on"},
+	} {
+		err := s.Rekey(tc.offer)
+		if !errors.Is(err, store.ErrRekeyNotStarted) || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if present(l.path(store.NextKeyFileName)) {
+			t.Fatalf("%s: a temporary key file was left", name)
+		}
+	}
+	if err := s.Rekey(store.OfferChain(l.next, 1, 3, 8)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rep := l.verify(l.root, l.next); !rep.OK() || len(rep.UnusedRoots) != 0 {
+		t.Fatalf("verify: %+v", rep)
 	}
 }
 
@@ -388,53 +461,61 @@ func TestSegmentHeadersNameTheirChain(t *testing.T) {
 			rekeys = append(rekeys, rec)
 		}
 	}
-	if len(rekeys) != 2 || rekeys[0].Body.Seq != 10 || rekeys[1].Body.Seq != 19 || len(got) != 6 {
+	if len(rekeys) != 2 || rekeys[0].Body.Seq != 10 || rekeys[1].Body.Seq != 20 || len(got) != 8 {
 		t.Fatalf("rekeys %v headers %+v", rekeys, got)
 	}
 	segs := d.segments()
-	c := d.refs(10, 19)
+	c := d.refs(10, 20)
 	want := []store.SegmentHeader{
 		// The first segment of a log has a header as well.
 		{PrevSegment: "", Chain: &c[0]},
 		{PrevSegment: segs[0], Chain: &c[0]},
 		// The header of the day a rekey starts is written before the rekey
-		// entry, so it is still in the chain before.
+		// entry, so it is still in the chain before. The chain the rekey
+		// starts begins with a header of its own, in a new segment.
 		{PrevSegment: segs[1], Chain: &c[0]},
 		{PrevSegment: segs[2], Chain: &c[1], Earlier: c[:1]},
 		{PrevSegment: segs[3], Chain: &c[1], Earlier: c[:1]},
-		{PrevSegment: segs[4], Chain: &c[2], Earlier: c[:2]},
+		{PrevSegment: segs[4], Chain: &c[1], Earlier: c[:1]},
+		{PrevSegment: segs[5], Chain: &c[2], Earlier: c[:2]},
+		{PrevSegment: segs[6], Chain: &c[2], Earlier: c[:2]},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("headers\n%s\nwant\n%s", asJSON(t, got), asJSON(t, want))
 	}
 	// The first entry of the log, to the letter.
-	first := d.records()[0]
+	recs := d.records()
+	first := recs[0]
 	if first.Body.Seq != 1 || string(first.Body.Data) != `{"prev_segment":"","chain":{"ordinal":0,"start":1,"tag":"`+c[0].Tag+`"}}` {
 		t.Fatalf("first entry: seq %d %s", first.Body.Seq, first.Body.Data)
 	}
-	// Each rekey entry names the chain it starts.
+	// Each rekey entry names the chain it starts, and the entry after it
+	// is that chain's header, sealed with the chain's seal start state.
 	for i, rec := range rekeys {
 		wantData := fmt.Sprintf(`{"next_seq":%d,"chain":{"ordinal":%d,"start":%d,"tag":%q}}`, rec.Body.Seq+1, i+1, rec.Body.Seq+1, c[i+1].Tag)
 		if string(rec.Body.Data) != wantData {
 			t.Fatalf("rekey entry %d: %s, want %s", rec.Body.Seq, rec.Body.Data, wantData)
 		}
+		next := recs[rec.Body.Seq]
+		if next.Body.Kind != entry.KindSegmentHeader || next.Segment == rec.Segment || !next.Line.MACOK(seal.Start(d.keys[i+1])) {
+			t.Fatalf("the entry after the rekey at %d is a %s in %s", rec.Body.Seq, next.Body.Kind, next.Segment)
+		}
 	}
 
 	// A store that starts on this log lists the same chains: from the
-	// newest header alone, from the rekey entry after a header, and after a
-	// prune has removed the segments the earlier chains were in.
-	for _, name := range []string{"header last", "rekey after the header", "pruned"} {
+	// newest header alone, right after a rekey, and after a prune has
+	// removed the segments the earlier chains were in.
+	for _, name := range []string{"header last", "after a rekey", "pruned"} {
 		t.Run(name, func(t *testing.T) {
 			d := sixDays(t)
-			rekeySeqs := []uint64{10, 19}
+			rekeySeqs := []uint64{10, 20}
 			switch name {
-			case "rekey after the header":
-				// A third rekey in the active segment, after its header.
+			case "after a rekey":
 				d.rekey()
 				seq, _, _ := d.s.Last()
-				rekeySeqs = append(rekeySeqs, seq)
+				rekeySeqs = append(rekeySeqs, seq-1)
 			case "pruned":
-				if removed := d.prune(d.midnight(5)); len(removed) != 5 {
+				if removed := d.prune(d.midnight(5)); len(removed) != 7 {
 					t.Fatalf("removed %v", removed)
 				}
 			}
@@ -501,7 +582,7 @@ func TestStoreWithoutItsChains(t *testing.T) {
 	}
 	s, _ := l.open()
 	l.appendEvents(s, 2)
-	if err := s.Rekey(l.next); err != nil {
+	if err := s.Rekey(store.OfferNext(s, l.next)); err != nil {
 		t.Fatal(err)
 	}
 	l.now = l.now.Add(day)
@@ -525,7 +606,9 @@ func TestStoreWithoutItsChains(t *testing.T) {
 		}
 		kinds = append(kinds, string(rec.Body.Kind))
 	}
-	if strings.Join(kinds, ",") != "segment_header,event,event,rekey,segment_header,event" {
+	// The chain a rekey starts gets a segment of its own, and so does the
+	// next day.
+	if strings.Join(kinds, ",") != "segment_header,event,event,rekey,segment_header,segment_header,event" {
 		t.Fatalf("kinds %v", kinds)
 	}
 	rep := l.verify(l.root, l.next)
@@ -544,17 +627,18 @@ func TestPrunedLogStillVerifies(t *testing.T) {
 		}
 		d.close()
 		rep := d.verify(d.keys...)
-		if !rep.OK() || len(rep.UnusedRoots) != 0 || len(rep.PrunedRoots) != 0 || rep.FirstSeq != 5 || rep.FirstChain != d.refs(10, 19)[0] || len(rep.EarlierChains) != 0 {
+		if !rep.OK() || len(rep.UnusedRoots) != 0 || len(rep.PrunedRoots) != 0 || rep.FirstSeq != 5 || rep.FirstChain != d.refs(10, 20)[0] || len(rep.EarlierChains) != 0 {
 			t.Fatalf("verify: %+v", rep)
 		}
 	})
 
 	// past prunes the days before day n: with 3 the whole first chain and
-	// the first rekey entry go, with 5 the second chain as well.
+	// the first rekey entry go, four segments, with 5 the second chain as
+	// well, seven segments.
 	past := func(t *testing.T, n int) *dayLog {
 		t.Helper()
 		d := sixDays(t)
-		if removed := d.prune(d.midnight(n)); len(removed) != n {
+		if removed := d.prune(d.midnight(n)); len(removed) != map[int]int{3: 4, 5: 7}[n] {
 			t.Fatalf("removed %v", removed)
 		}
 		d.close()
@@ -563,10 +647,10 @@ func TestPrunedLogStillVerifies(t *testing.T) {
 
 	t.Run("past one rekey with every key", func(t *testing.T) {
 		d := past(t, 3)
-		c := d.refs(10, 19)
+		c := d.refs(10, 20)
 		rep := d.verify(d.keys...)
 		if !rep.OK() || len(rep.UnusedRoots) != 0 || !slices.Equal(prunedChains(rep), []verify.PrunedRoot{{Root: 0, Chain: 0}}) ||
-			rep.FirstChain != c[1] || !slices.Equal(rep.EarlierChains, c[:1]) || rep.FirstSeq != 14 {
+			rep.FirstChain != c[1] || !slices.Equal(rep.EarlierChains, c[:1]) || rep.FirstSeq != 15 {
 			t.Fatalf("verify: %+v", rep)
 		}
 		// The order of the keys and a second copy of one change nothing.
@@ -586,7 +670,7 @@ func TestPrunedLogStillVerifies(t *testing.T) {
 
 	t.Run("past two rekeys", func(t *testing.T) {
 		d := past(t, 5)
-		c := d.refs(10, 19)
+		c := d.refs(10, 20)
 		for name, tc := range map[string]struct {
 			roots  []seal.Key
 			pruned []verify.PrunedRoot
@@ -626,8 +710,8 @@ func TestPrunedLogStillVerifies(t *testing.T) {
 
 	t.Run("cut back", func(t *testing.T) {
 		d := past(t, 3)
-		// The newest two segments hold the second rekey entry and the
-		// whole third chain.
+		// The newest two segments are the whole third chain; the rekey
+		// entry that started it is the last entry left.
 		segs := d.segments()
 		for _, name := range segs[len(segs)-2:] {
 			if err := os.Remove(d.path(name)); err != nil {
@@ -719,7 +803,9 @@ func TestLostRekeyIsNotCountedAsAChain(t *testing.T) {
 			d.add(2)
 			d.nextDay()
 			d.rekey()
+			// The rekey entry is followed by the new chain's header.
 			second, _, _ := d.s.Last()
+			second--
 			d.add(2)
 			d.nextDay()
 			d.add(1)
@@ -734,7 +820,10 @@ func TestLostRekeyIsNotCountedAsAChain(t *testing.T) {
 					headers = append(headers, headerOf(t, rec))
 				}
 			}
-			if len(headers) != 5 {
+			// The first header, the one the start after the lost rekey
+			// wrote, two days' headers, then the header of the chain that
+			// took effect and the last day's.
+			if len(headers) != 6 {
 				t.Fatalf("headers %+v", headers)
 			}
 			for i, h := range headers[:4] {
@@ -742,8 +831,10 @@ func TestLostRekeyIsNotCountedAsAChain(t *testing.T) {
 					t.Fatalf("header %d names chain %+v after %+v; the lost rekey started no chain", i, *h.Chain, h.Earlier)
 				}
 			}
-			if h := headers[4]; *h.Chain != took || !slices.Equal(h.Earlier, []store.ChainRef{first}) {
-				t.Fatalf("header after the rekey that took effect: %+v after %+v", *h.Chain, h.Earlier)
+			for _, h := range headers[4:] {
+				if *h.Chain != took || !slices.Equal(h.Earlier, []store.ChainRef{first}) {
+					t.Fatalf("header after the rekey that took effect: %+v after %+v", *h.Chain, h.Earlier)
+				}
 			}
 			if rep := d.verify(d.keys...); !rep.OK() || rep.RekeyNotInEffect != rekeySeq || len(rep.UnusedRoots) != 0 {
 				t.Fatalf("verify before the prune: %+v", rep)
@@ -816,7 +907,7 @@ func TestPruneStopsAtASegmentWhoseAgeIsNotKnown(t *testing.T) {
 	}
 	// The first segment cannot go alone either: the damaged one after it
 	// has no header to start the log with.
-	if len(removed) != 0 || len(d.segments()) != 6 {
+	if len(removed) != 0 || len(d.segments()) != 8 {
 		t.Fatalf("removed %v", removed)
 	}
 	d.close()

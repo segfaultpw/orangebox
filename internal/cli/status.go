@@ -193,6 +193,10 @@ type logScan struct {
 	start, storage, flood *store.Record
 	event                 *store.Record
 	eventDegraded         bool
+	// header is the newest segment header, and headerChained says it names
+	// its key chain.
+	header        *store.Record
+	headerChained bool
 }
 
 // degraded reports whether the newest thing the log says about the storage
@@ -245,6 +249,11 @@ func degradedMark(raw json.RawMessage) bool {
 func (sc *logScan) take(r *store.Record, degraded bool) {
 	newer := func(have *store.Record) bool { return have == nil || r.Body.Seq > have.Body.Seq }
 	switch r.Body.Kind {
+	case entry.KindSegmentHeader:
+		if newer(sc.header) {
+			h, err := store.ParseSegmentHeader(r.Body.Data)
+			sc.header, sc.headerChained = r, err == nil && h.Chain != nil
+		}
 	case entry.KindEvent:
 		if newer(sc.event) {
 			sc.event, sc.eventDegraded = r, degraded
@@ -385,7 +394,7 @@ func checkLog(dir string, heartbeat time.Duration, retentionDays int, now time.T
 	}
 	logCh.ok, logCh.text = true, dir+" is readable"
 	return []check{
-		logCh, notifierCheck(sc.notifier), lastEntryCheck(sc.last, heartbeat, now), chainCheck(sc.window),
+		logCh, notifierCheck(sc.notifier), lastEntryCheck(sc.last, heartbeat, now), chainCheck(sc),
 		storageCheck(sc), intakeCheck(sc, now), retentionCheck(dir, retentionDays),
 	}
 }
@@ -597,7 +606,20 @@ func lastEntryCheck(rec *store.Record, heartbeat time.Duration, now time.Time) c
 	return ch
 }
 
-func chainCheck(window []chainItem) check {
+// chainCheck tells whether the newest entries link up, and whether the log
+// still names its key chains: a log whose newest segment header names none
+// links up entry by entry and cannot verify.
+func chainCheck(sc logScan) check {
+	ch := linkCheck(sc.window)
+	if ch.ok && sc.header != nil && !sc.headerChained {
+		ch.ok = false
+		ch.text = fmt.Sprintf("the segment header at seq %d in %s does not name its key chain: the log has lost its key chains and orangebox verify fails on it; "+
+			"the way out is a new log: move the state directory aside and run orangebox init", sc.header.Body.Seq, clean(sc.header.Segment))
+	}
+	return ch
+}
+
+func linkCheck(window []chainItem) check {
 	ch := check{name: "chain"}
 	if len(window) == 0 {
 		ch.ok, ch.text = true, "no entries to check"

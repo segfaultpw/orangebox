@@ -116,8 +116,10 @@ func Prepare(t *testing.T, extra string) *Instance {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(base) })
 	i := &Instance{
-		t:          t,
-		StateDir:   filepath.Join(base, "state"),
+		t: t,
+		// Only the sockets need the short path; the log goes where the
+		// test's own files go.
+		StateDir:   filepath.Join(t.TempDir(), "state"),
 		RunDir:     filepath.Join(base, "run"),
 		RulesDir:   filepath.Join(base, "rules.d"),
 		ConfigPath: filepath.Join(base, "config.toml"),
@@ -129,7 +131,7 @@ func Prepare(t *testing.T, extra string) *Instance {
 	if i.Root, err = seal.NewRoot(); err != nil {
 		t.Fatal(err)
 	}
-	if err := seal.SaveState(filepath.Join(i.StateDir, store.KeyFileName), seal.State{Seq: 1, Key: i.Root}); err != nil {
+	if err := store.Seed(i.StateDir, i.Root); err != nil {
 		t.Fatal(err)
 	}
 	text := fmt.Sprintf("state_dir = %q\nrun_dir = %q\nrules_dir = %q\n", i.StateDir, i.RunDir, i.RulesDir) + extra

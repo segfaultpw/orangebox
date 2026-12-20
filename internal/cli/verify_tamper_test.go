@@ -17,14 +17,18 @@ import (
 	"github.com/segfaultpw/orangebox/internal/verify"
 )
 
-// threeChains is a log of 17 entries in three key chains: seq 1 to 6, the
-// first segment's header and four events with a rekey at 6, seq 7 to 13
-// with a rekey at 13, and seq 14 to 17.
+// threeChains is a log of 17 entries in three key chains, each in a
+// segment of its own: seq 1 to 6, the first segment's header and four
+// events with a rekey at 6; seq 7 to 13, the chain's header and five events
+// with a rekey at 13; and seq 14 to 17, the chain's header and three events.
 type threeChains struct {
 	*testLog
-	keys [3]seal.Key
-	path string
+	keys  [3]seal.Key
+	paths []string
 }
+
+// chainSizes are the entries of each of the three segments.
+var chainSizes = []int{6, 7, 4}
 
 func newThreeChains(t *testing.T) *threeChains {
 	t.Helper()
@@ -32,7 +36,7 @@ func newThreeChains(t *testing.T) *threeChains {
 	c := &threeChains{testLog: l}
 	c.keys[0] = l.root
 	next := 1
-	for _, n := range []int{4, 6, 4} {
+	for _, n := range []int{4, 5, 3} {
 		for range n {
 			l.event(event.Event{SessionID: "s1", Event: event.Prompt}, "")
 		}
@@ -43,38 +47,57 @@ func newThreeChains(t *testing.T) *threeChains {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := l.st.Rekey(k); err != nil {
+		if err := l.st.Rekey(store.OfferNext(l.st, k)); err != nil {
 			t.Fatal(err)
 		}
 		c.keys[next] = k
 		next++
 	}
 	l.close()
-	segs, err := filepath.Glob(filepath.Join(l.dir, "*.jsonl"))
-	if err != nil || len(segs) != 1 {
+	segs, err := store.ListSegments(l.dir)
+	if err != nil || len(segs) != len(chainSizes) {
 		t.Fatalf("segments %v %v", segs, err)
 	}
-	c.path = segs[0]
+	for _, sg := range segs {
+		c.paths = append(c.paths, filepath.Join(l.dir, sg.Name))
+	}
 	return c
 }
 
+// lines are the 17 entries, in order, from the three segments.
 func (c *threeChains) lines() [][]byte {
 	c.t.Helper()
-	raw, err := os.ReadFile(c.path)
-	if err != nil {
-		c.t.Fatal(err)
-	}
-	lines := bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
-	if len(lines) != 17 {
-		c.t.Fatalf("%d entries, want 17", len(lines))
+	var lines [][]byte
+	for i, path := range c.paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		in := bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+		if len(in) != chainSizes[i] {
+			c.t.Fatalf("%d entries in segment %d, want %d", len(in), i, chainSizes[i])
+		}
+		lines = append(lines, in...)
 	}
 	return lines
 }
 
+// write puts lines back into the segments they came from. A segment none
+// of them belongs to is removed, as a log that was cut back has it.
 func (c *threeChains) write(lines [][]byte) {
 	c.t.Helper()
-	if err := os.WriteFile(c.path, append(bytes.Join(lines, []byte("\n")), '\n'), 0o640); err != nil {
-		c.t.Fatal(err)
+	for i, path := range c.paths {
+		n := min(chainSizes[i], len(lines))
+		if n == 0 {
+			if err := os.Remove(path); err != nil {
+				c.t.Fatal(err)
+			}
+			continue
+		}
+		if err := os.WriteFile(path, append(bytes.Join(lines[:n], []byte("\n")), '\n'), 0o640); err != nil {
+			c.t.Fatal(err)
+		}
+		lines = lines[n:]
 	}
 }
 

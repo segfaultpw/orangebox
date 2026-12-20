@@ -58,7 +58,7 @@ func rekeyedLog(t *testing.T) (*testLog, seal.Key, uint64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.st.Rekey(next); err != nil {
+	if err := l.st.Rekey(store.OfferNext(l.st, next)); err != nil {
 		t.Fatal(err)
 	}
 	from := l.event(event.Event{SessionID: "s1", Event: event.Stop}, "")
@@ -74,7 +74,7 @@ func TestVerifyRekeyedLogWithMissingKeyFails(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Signatures:  FAILED using key from ",
-		"entries " + thousands(from) + " to " + thousands(from) + " do not verify with any key given: either their key is missing, or they were altered.",
+		"entries 4 to " + thousands(from) + " do not verify with any key given: either their key is missing, or they were altered.",
 		"Rekeys:      at seq 3\n",
 	} {
 		if !strings.Contains(out, want) {
@@ -83,7 +83,7 @@ func TestVerifyRekeyedLogWithMissingKeyFails(t *testing.T) {
 	}
 
 	code, out, _ = runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root), "", seal.EncodeRoot(next), "")}, nil)
-	if code != 0 || !strings.Contains(out, "Signatures:  OK (4 entries) using 2 keys from ") {
+	if code != 0 || !strings.Contains(out, "Signatures:  OK (5 entries) using 2 keys from ") {
 		t.Fatalf("both keys: %d\n%s", code, out)
 	}
 }
@@ -95,7 +95,7 @@ func TestVerifyPromptsForKeys(t *testing.T) {
 	// line ends the list.
 	asked := fakeTerminal(t, seal.EncodeRoot(l.root), " "+strings.ToLower(seal.EncodeRoot(next))+" ", "")
 	code, out, errs := runMain([]string{"verify", "--dir", l.dir}, nil)
-	if code != 0 || *asked != 3 || !strings.Contains(out, "Signatures:  OK (4 entries) using 2 keys from prompt\n") {
+	if code != 0 || *asked != 3 || !strings.Contains(out, "Signatures:  OK (5 entries) using 2 keys from prompt\n") {
 		t.Fatalf("two keys and an empty line: %d asked %d\n%s\n%s", code, *asked, out, errs)
 	}
 	if errs != intro+"Recovery code 1: \nRecovery code 2: \nRecovery code 3: \n" {
@@ -105,7 +105,7 @@ func TestVerifyPromptsForKeys(t *testing.T) {
 	asked = fakeTerminal(t, seal.EncodeRoot(l.root), "")
 	code, out, _ = runMain([]string{"verify", "--dir", l.dir}, nil)
 	seq := strconv.FormatUint(from, 10)
-	if code != 1 || *asked != 2 || !strings.Contains(out, "entries "+seq+" to "+seq+" do not verify with any key given: either their key is missing, or they were altered.") {
+	if code != 1 || *asked != 2 || !strings.Contains(out, "entries 4 to "+seq+" do not verify with any key given: either their key is missing, or they were altered.") {
 		t.Fatalf("second key left out: %d asked %d\n%s", code, *asked, out)
 	}
 
@@ -113,7 +113,7 @@ func TestVerifyPromptsForKeys(t *testing.T) {
 	// same number.
 	asked = fakeTerminal(t, "obx1-AAAA", seal.EncodeRoot(l.root), "not a code", seal.EncodeRoot(next), "")
 	code, out, errs = runMain([]string{"verify", "--dir", l.dir}, nil)
-	if code != 0 || *asked != 5 || !strings.Contains(out, "Signatures:  OK (4 entries) using 2 keys from prompt\n") {
+	if code != 0 || *asked != 5 || !strings.Contains(out, "Signatures:  OK (5 entries) using 2 keys from prompt\n") {
 		t.Fatalf("two malformed codes among two keys: %d asked %d\n%s\n%s", code, *asked, out, errs)
 	}
 	if !strings.HasPrefix(errs, intro+"Recovery code 1: \norangebox: recovery code has the wrong length; enter it again\nRecovery code 1: \nRecovery code 2: \norangebox: ") ||
@@ -324,17 +324,21 @@ func cutBackLog(t *testing.T) (*testLog, seal.Key) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.st.Rekey(next); err != nil {
+	if err := l.st.Rekey(store.OfferNext(l.st, next)); err != nil {
 		t.Fatal(err)
 	}
 	l.event(event.Event{SessionID: "s1", Event: event.Stop}, "")
 	l.close()
+	// The second day has two segments: the rekey entry is in the first,
+	// and the new chain has its own.
 	segs, err := store.ListSegments(l.dir)
-	if err != nil || len(segs) != 2 {
+	if err != nil || len(segs) != 3 {
 		t.Fatalf("segments %v %v", segs, err)
 	}
-	if err := os.Remove(filepath.Join(l.dir, segs[1].Name)); err != nil {
-		t.Fatal(err)
+	for _, sg := range segs[1:] {
+		if err := os.Remove(filepath.Join(l.dir, sg.Name)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return l, next
 }
@@ -375,7 +379,7 @@ func TestVerifyPrunedLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.st.Rekey(next); err != nil {
+	if err := l.st.Rekey(store.OfferNext(l.st, next)); err != nil {
 		t.Fatal(err)
 	}
 	l.event(event.Event{SessionID: "s1", Event: event.Stop}, "")
@@ -387,7 +391,9 @@ func TestVerifyPrunedLog(t *testing.T) {
 	l.at(72 * time.Hour)
 	l.kind(entry.KindHeartbeat, "")
 	removed, err := l.st.Prune(logStart.Add(48 * time.Hour).Truncate(24 * time.Hour))
-	if err != nil || len(removed) != 2 {
+	// The first day's segment and the two of the second day: the one the
+	// rekey entry is in, and the new chain's own.
+	if err != nil || len(removed) != 3 {
 		t.Fatalf("Prune removed %v: %v", removed, err)
 	}
 	l.close()
@@ -398,8 +404,8 @@ func TestVerifyPrunedLog(t *testing.T) {
 		t.Fatalf("every key: %d %q\n%s", code, errs, out)
 	}
 	for _, want := range []string{
-		"History:     starts at seq 6 (earlier entries were pruned or are missing)\n" +
-			"             the newest prune entry, seq 11, removed entries 1 to 5, older than 2026-12-21T00:00:00.000000000Z\n",
+		"History:     starts at seq 7 (earlier entries were pruned or are missing)\n" +
+			"             the newest prune entry, seq 12, removed entries 1 to 6, older than 2026-12-21T00:00:00.000000000Z\n",
 		"Signatures:  OK (6 entries) using 2 keys from ",
 		"\n             key number 1 is the key of chain 0, which was pruned\n",
 	} {

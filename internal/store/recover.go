@@ -40,6 +40,9 @@ const (
 	// RuleRekeyAbandoned: a rekey stopped before its entry was written; the
 	// old chain stays in force.
 	RuleRekeyAbandoned = "rekey-abandoned"
+	// RuleChainsLost: the log no longer names its key chains, at every
+	// start in that state. Such a log does not verify.
+	RuleChainsLost = "log-chains-lost"
 	// RuleRekeyIncomplete: NextKeyFileName is not a file Rekey wrote and
 	// was neither used nor removed, or it could not be removed, or the key
 	// of a rekey entry is missing.
@@ -93,10 +96,15 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 		return nil, err
 	}
 	notes = append(notes, rekeyNotes...)
-	if s.chains, err = chainsOf(s.dir, segs, st, lost); err != nil {
+	var lastRekey uint64
+	if s.chains, lastRekey, err = chainsOf(s.dir, segs, st.Seq == 1, lost); err != nil {
 		return nil, err
 	}
 	s.accountRekey = lost != 0
+	if s.chains == nil {
+		notes = append(notes, RecoveryNote{Rule: RuleChainsLost, Message: s.chainsLost(len(segs) == 0, st.Seq)})
+	}
+	defer func() { s.startChain(lastRekey) }()
 
 	s.state = st
 	if len(segs) == 0 {
@@ -141,7 +149,7 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 			return nil, err
 		}
 		if problem != "" {
-			if err := s.advance(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
+			if err := s.advance(seal.State{Seq: next, Key: seal.Advance(st.Key, next-st.Seq)}); err != nil {
 				return nil, err
 			}
 			notes = append(notes, RecoveryNote{
@@ -182,7 +190,7 @@ func (s *Store) recoverCorrupt(segs []segment, st seal.State, problem string, no
 		return notes, nil
 	}
 	next := known + 1
-	if err := s.advance(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
+	if err := s.advance(seal.State{Seq: next, Key: seal.Advance(st.Key, next-st.Seq)}); err != nil {
 		return nil, err
 	}
 	return append(notes, RecoveryNote{
@@ -347,7 +355,7 @@ func onChain(dir string, segs []segment, st, first seal.State) bool {
 	if !ok || st.Seq > last+1 {
 		return false
 	}
-	return st.Key == seal.At(first.Key, st.Seq-first.Seq+1)
+	return st.Key == seal.Advance(first.Key, st.Seq-first.Seq)
 }
 
 // nextKeyOpenHook is nil except in tests, which set it to act between the
@@ -665,4 +673,33 @@ func entries(n uint64) string {
 		return "1 entry"
 	}
 	return fmt.Sprintf("%d entries", n)
+}
+
+// chainsLost is the message of the note for a log that does not name its
+// key chains.
+func (s *Store) chainsLost(empty bool, seq uint64) string {
+	why := "no segment header that names a key chain is left in the log"
+	switch {
+	case empty && seq == 1:
+		why = ChainFileName + ", in which orangebox init names the first key chain, is missing or is not what init writes"
+	case empty:
+		why = fmt.Sprintf("the key file is at seq %d and the log has no entries", seq)
+	}
+	return why + ", so the log does not name its key chains: its segment headers from here on name none, and orangebox verify fails on it whatever is recorded. " +
+		"Recording goes on. The way out is a new log: move this state directory aside and run orangebox init"
+}
+
+// startChain writes the header of a new segment when the log ends with a
+// rekey entry that took effect: the rekey was interrupted before the new
+// chain's first entry, and until that entry is written the key file holds
+// the chain's seal start state. A failure leaves the rotation owed to the
+// next entry.
+func (s *Store) startChain(lastRekey uint64) {
+	if s.seg == nil || lastRekey == 0 || lastRekey != s.lastSeq || s.accountRekey || s.state.Seq != s.lastSeq+1 {
+		return
+	}
+	s.rotate = true
+	if s.prepare(s.now()) == nil {
+		_ = s.Sync()
+	}
 }

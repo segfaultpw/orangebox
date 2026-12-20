@@ -21,6 +21,9 @@ const (
 	// ruleConnsFull is the finding of connections to the ingest socket
 	// that were closed because their uid had flood.max_conns_per_uid open.
 	ruleConnsFull = "intake-conns-full"
+	// ruleBytesFull is the finding of connections that were closed because
+	// their uid had its budget of large message bytes in memory.
+	ruleBytesFull = "intake-bytes-full"
 	// floodEvery is the least time between two intake-flood findings for
 	// one uid, and connsEvery that between two intake-conns-full findings.
 	floodEvery = 60 * time.Second
@@ -221,8 +224,20 @@ type ingestConn struct {
 	c   *net.UnixConn
 	key uint64
 	// delivered says its message was read whole, after which it is not
-	// evicted; evicted says it was closed to make room.
+	// evicted; evicted says it was closed to make room, and gone is closed
+	// with it.
 	delivered, evicted bool
+	gone               chan struct{}
+}
+
+// evictable returns the channel that tells of the eviction of ic, for a
+// connection that did not deliver a whole message; for one that did, which
+// is never evicted, it returns nil.
+func (ic *ingestConn) evictable(whole bool) <-chan struct{} {
+	if whole {
+		return nil
+	}
+	return ic.gone
 }
 
 // connCounts counts the connections of one uid closed at its cap since
@@ -233,6 +248,10 @@ type connCounts struct {
 	limit            int
 	told             time.Time
 	evicted, refused int
+	// starved counts the connections closed for want of room in the uid's
+	// budget of message bytes, which is budget.
+	starved int
+	budget  int64
 }
 
 func newConnCap(every time.Duration) *connCap {
@@ -254,9 +273,10 @@ func (c *connCap) admit(key uint64, limit int, nc *net.UnixConn) (ic, evict *ing
 		}
 		evict = open[at]
 		evict.evicted = true
+		close(evict.gone)
 		open = slices.Delete(open, at, at+1)
 	}
-	ic = &ingestConn{c: nc, key: key}
+	ic = &ingestConn{c: nc, key: key, gone: make(chan struct{})}
 	c.conns[key] = append(open, ic)
 	return ic, evict
 }
@@ -272,6 +292,37 @@ func (c *connCap) deliver(ic *ingestConn) bool {
 	}
 	ic.delivered = true
 	return true
+}
+
+// isEvicted reports whether ic was closed to make room.
+func (c *connCap) isEvicted(ic *ingestConn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return ic.evicted
+}
+
+// noteStarved counts a connection of peer that was closed because its uid
+// had budget bytes of large messages in memory and no room came free in
+// time.
+func (c *connCap) noteStarved(peer *entry.Peer, budget int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.countsOf(peer)
+	r.starved++
+	r.budget = budget
+}
+
+// countsOf returns the counts of the uid of peer, which it now names as
+// the newest connection that met a limit. The caller holds the lock.
+func (c *connCap) countsOf(peer *entry.Peer) *connCounts {
+	key := peerKey(peer)
+	r, ok := c.counts[key]
+	if !ok {
+		r = &connCounts{}
+		c.counts[key] = r
+	}
+	r.peer = peer
+	return r
 }
 
 // release gives back the slot of ic, unless an eviction took it already.
@@ -295,13 +346,8 @@ func (c *connCap) release(ic *ingestConn) {
 func (c *connCap) note(peer *entry.Peer, limit int, evicted bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	key := peerKey(peer)
-	r, ok := c.counts[key]
-	if !ok {
-		r = &connCounts{}
-		c.counts[key] = r
-	}
-	r.peer, r.limit = peer, limit
+	r := c.countsOf(peer)
+	r.limit = limit
 	if evicted {
 		r.evicted++
 	} else {
@@ -318,11 +364,16 @@ func (c *connCap) due(now time.Time, all bool) (out []store.Draft, next time.Tim
 	for key, r := range c.counts {
 		end := r.told.Add(c.every)
 		ended := r.told.IsZero() || !now.Before(end)
-		held := r.evicted+r.refused > 0
+		held := r.evicted+r.refused+r.starved > 0
 		switch {
 		case held && (all || ended):
-			out = append(out, connsFinding(r, !r.told.IsZero()))
-			r.told, r.evicted, r.refused = now, 0, 0
+			if r.evicted+r.refused > 0 {
+				out = append(out, connsFinding(r, !r.told.IsZero()))
+			}
+			if r.starved > 0 {
+				out = append(out, bytesFinding(r, !r.told.IsZero()))
+			}
+			r.told, r.evicted, r.refused, r.starved = now, 0, 0, 0
 		case held:
 			if next.IsZero() || end.Before(next) {
 				next = end
@@ -358,6 +409,26 @@ func connsFinding(r *connCounts, again bool) store.Draft {
 	return findingDraft(detect.Finding{
 		Rule: ruleConnsFull, Severity: detect.High, Message: msg,
 		Evidence: "uid=" + who + " evicted=" + strconv.Itoa(r.evicted) + " refused=" + strconv.Itoa(r.refused) + " limit=" + strconv.Itoa(r.limit),
+	})
+}
+
+// bytesFinding is the finding of the connections closed for want of room
+// in the byte budget of r's uid; again says an earlier one was told.
+func bytesFinding(r *connCounts, again bool) store.Draft {
+	who, pid := "unknown", "unknown"
+	if r.peer != nil {
+		who, pid = strconv.FormatUint(uint64(r.peer.UID), 10), strconv.FormatInt(int64(r.peer.PID), 10)
+	}
+	msg := "uid " + who + " had " + sizeText(uint64(max(r.budget, 0))) + " of large messages to the ingest socket in memory, which is what one uid may have: " + //nolint:gosec // not negative
+		strconv.Itoa(r.starved) + " of its connections with a message of more than " + sizeText(smallMessage) +
+		" got no room before the time to send it was over, and were closed unread (the newest came from pid " + pid +
+		"). Their messages were not recorded. Messages up to " + sizeText(smallMessage) + ", as the hooks send them, are not held up by this"
+	if again {
+		msg += "; the count is since the last such finding"
+	}
+	return findingDraft(detect.Finding{
+		Rule: ruleBytesFull, Severity: detect.High, Message: msg,
+		Evidence: "uid=" + who + " closed=" + strconv.Itoa(r.starved) + " budget=" + strconv.FormatInt(r.budget, 10),
 	})
 }
 

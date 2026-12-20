@@ -475,7 +475,7 @@ func TestBuiltinRulesHoldTheDaemonsRules(t *testing.T) {
 		RuleRekeyRejected: detect.Critical, store.RuleRekeyCompleted: detect.Low, store.RuleRekeyAbandoned: detect.Low,
 		store.RuleRekeyIncomplete: detect.Critical,
 		ruleIntakeFlood:           detect.Critical, ruleConnsFull: detect.High, ruleStorageLow: detect.Critical, ruleStorageRecovered: detect.Info,
-		ruleRetentionStalled: detect.Medium,
+		ruleRetentionStalled: detect.Medium, store.RuleChainsLost: detect.Critical, ruleBytesFull: detect.High,
 	} {
 		if got, ok := listed[rule]; !ok || got != sev {
 			t.Errorf("%s: listed %v at %s, want %s", rule, ok, got, sev)

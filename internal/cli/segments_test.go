@@ -118,7 +118,7 @@ func TestFollowerAndStatusSeeWhatReadSees(t *testing.T) {
 				t.Fatalf("status scan:\n%v\nRead:\n%v", scanned, want)
 			}
 
-			ch := chainCheck(sc.window)
+			ch := chainCheck(sc)
 			damaged := name == "torn tail in an old segment" || name == "garbage line in the middle"
 			if ch.ok == damaged {
 				t.Fatalf("chain check %+v on %s", ch, name)

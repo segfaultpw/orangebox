@@ -251,6 +251,7 @@ func (c *connCap) openOf(key uint64) int {
 type storeGate struct {
 	*store.Store
 	open    chan struct{}
+	once    sync.Once
 	waiting atomic.Int64
 }
 
@@ -270,6 +271,9 @@ func withGate(e *env) *storeGate {
 	}
 	return g
 }
+
+// release opens the gate, once.
+func (g *storeGate) release() { g.once.Do(func() { close(g.open) }) }
 
 func connsEvidence(t *testing.T, f detect.Finding) (uid, evicted, refused, limit int) {
 	t.Helper()
@@ -409,7 +413,7 @@ func TestConnectionCapPerUID(t *testing.T) {
 		if !closedUnacked(t, r.dialIngest()) {
 			t.Fatal("a fourth connection was served past a cap of connections that all delivered")
 		}
-		close(g.open)
+		g.release()
 		senders.Wait()
 		r.stop()
 		recs := r.records()
@@ -586,5 +590,215 @@ func TestIdleConnectionReadTimeoutsAreLoggedOnce(t *testing.T) {
 	}
 	if n := strings.Count(r.logs.String(), "i/o timeout"); n != 1 {
 		t.Fatalf("%d read timeout lines for 20 idle connections within 10s, want 1: %q", n, r.logs.String())
+	}
+}
+
+// TestStalledSendersStayEvictable: a connection that sent part of a message
+// and then stalls holds its slot no more firmly than a silent one. It can
+// be evicted until its message is whole, also after the daemon gave up
+// reading it and while what it sent waits to be recorded. What a stalled
+// sender left is still recorded once, when its turn comes.
+func TestStalledSendersStayEvictable(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Flood.MaxConnsPerUID = 4
+	e.setup = func(d *Daemon) { d.readTimeout = 100 * time.Millisecond }
+	g := withGate(e)
+	r := e.start()
+	// A failure with the gate shut must still let the daemon stop.
+	t.Cleanup(g.release)
+	uid := uint64(os.Getuid())
+	var senders sync.WaitGroup
+	send := func() {
+		senders.Go(func() {
+			if err := client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, "stop"), waitLimit); err != nil {
+				t.Errorf("a whole event: %v", err)
+			}
+		})
+	}
+	// One whole event is in the store's hands, which does not move.
+	send()
+	r.waitFor("the first event to reach the store", func() bool { return g.waiting.Load() == 1 })
+	// Three connections send ten bytes each and nothing more.
+	var stalled []*net.UnixConn
+	for i := range 3 {
+		c := r.dialIngest()
+		if _, err := fmt.Fprintf(c, "partial %02d", i); err != nil {
+			t.Fatal(err)
+		}
+		stalled = append(stalled, c)
+	}
+	r.waitFor("the cap to be full", func() bool { return r.d.ingest.openOf(uid) == 4 })
+	// The daemon gives up reading them; what they sent now waits for the
+	// store behind the first event.
+	time.Sleep(3 * 100 * time.Millisecond)
+	if n := r.d.ingest.deliveredOf(uid); n != 1 {
+		t.Fatalf("%d connections count as having delivered a whole message, want only the first event's", n)
+	}
+	// A whole event still gets in, at the cost of the oldest stalled one.
+	send()
+	r.waitFor("the new event to be admitted", func() bool { return r.d.ingest.deliveredOf(uid) == 2 })
+	if reply, _ := io.ReadAll(stalled[0]); len(reply) != 0 {
+		t.Fatalf("the oldest stalled connection got %q, want to be closed without an ack", reply)
+	}
+	g.release()
+	senders.Wait()
+	for _, c := range stalled[1:] {
+		if err := c.SetDeadline(time.Now().Add(waitLimit)); err != nil {
+			t.Fatal(err)
+		}
+		if reply, _ := io.ReadAll(c); !bytes.Equal(reply, []byte{client.Ack}) {
+			t.Fatalf("a stalled connection that was not evicted got %q, want the ack for what it had sent", reply)
+		}
+	}
+	r.stop()
+	var whole int
+	var partial []string
+	for _, rec := range r.records() {
+		if rec.Body.Kind != entry.KindEvent {
+			continue
+		}
+		if rec.Body.Harness == unknownHarness {
+			msg, _ := unparsedOf(t, rec)
+			partial = append(partial, string(msg))
+		} else {
+			whole++
+		}
+	}
+	slices.Sort(partial)
+	if whole != 2 || !slices.Equal(partial, []string{"partial 01", "partial 02"}) {
+		t.Fatalf("%d whole events and the partial messages %q; want the two events and what the two stalled senders that were not evicted left, once each", whole, partial)
+	}
+}
+
+func TestByteBudget(t *testing.T) {
+	b := newByteBudget(100)
+	far := time.Now().Add(waitLimit)
+	if !b.acquire(1, 60, far, nil) || !b.acquire(1, 40, far, nil) || b.usedBy(1) != 100 {
+		t.Fatalf("within the budget: %d used", b.usedBy(1))
+	}
+	// Another uid has a budget of its own, and one that holds nothing gets
+	// even more than the budget, so that one large message is always read.
+	if !b.acquire(2, 250, far, nil) {
+		t.Fatal("a uid that held nothing was kept waiting")
+	}
+	// No room: the wait ends at the deadline, or when the connection is
+	// evicted.
+	start := time.Now()
+	if b.acquire(1, 1, start.Add(50*time.Millisecond), nil) || time.Since(start) < 50*time.Millisecond {
+		t.Fatal("bytes past the budget were granted, or refused before the deadline")
+	}
+	gone := make(chan struct{})
+	close(gone)
+	if b.acquire(1, 1, far, gone) {
+		t.Fatal("bytes were granted to a connection that is gone")
+	}
+	// Room that comes free wakes a waiter.
+	got := make(chan bool, 1)
+	go func() { got <- b.acquire(1, 30, far, nil) }()
+	time.Sleep(20 * time.Millisecond)
+	b.release(1, 40)
+	select {
+	case ok := <-got:
+		if !ok || b.usedBy(1) != 90 {
+			t.Fatalf("after a release: granted %v, %d used", ok, b.usedBy(1))
+		}
+	case <-time.After(waitLimit):
+		t.Fatal("a waiter was not woken by a release")
+	}
+	b.release(1, 90)
+	b.release(2, 250)
+	b.release(2, 0)
+	if b.usedBy(1) != 0 || b.usedBy(2) != 0 || len(b.used) != 0 {
+		t.Fatalf("after every release: %v", b.used)
+	}
+}
+
+// TestLargeMessagesWaitForTheirUidsBudget: with the budget of bytes in
+// flight taken by messages that wait for the writer, another large message
+// is not read into memory: its connection waits, and when no room comes it
+// is closed without an ack and counted. A small event goes through all the
+// while, and nothing that was acked is missing.
+func TestLargeMessagesWaitForTheirUidsBudget(t *testing.T) {
+	e := newEnv(t)
+	e.setup = func(d *Daemon) {
+		d.readTimeout = 300 * time.Millisecond
+		d.inflight = newByteBudget(3 << 20)
+	}
+	g := withGate(e)
+	r := e.start()
+	t.Cleanup(g.release)
+	uid := uint64(os.Getuid())
+	big := bashHook(t, "echo "+strings.Repeat("c", 900<<10))
+	var acked, closed atomic.Int64
+	var senders sync.WaitGroup
+	sendBig := func() {
+		senders.Go(func() {
+			c := r.dialIngest()
+			if err := c.SetDeadline(time.Now().Add(waitLimit)); err != nil {
+				t.Error(err)
+				return
+			}
+			// The daemon may stop reading and close while this is written.
+			_, _ = c.Write(client.Envelope("claude-code", big))
+			_ = c.CloseWrite()
+			if reply, _ := io.ReadAll(c); bytes.Equal(reply, []byte{client.Ack}) {
+				acked.Add(1)
+			} else {
+				closed.Add(1)
+			}
+		})
+	}
+	// A reader takes room for the largest message before it reads past
+	// 64 KiB, which a budget of 3 MiB grants only to a uid that holds
+	// nothing. When the 900 KiB are in, in a buffer of 1 MiB, it keeps
+	// that megabyte, and the next reader finds no room for a largest one.
+	sendBig()
+	r.waitFor("the first large message to reach the store", func() bool { return g.waiting.Load() == 1 })
+	held := r.d.inflight.usedBy(uid)
+	if held == 0 || held > 3<<20 {
+		t.Fatalf("%d bytes charged for one message of %d", held, len(big))
+	}
+	for range 5 {
+		sendBig()
+	}
+	// The small event is not held up by any of this.
+	start := time.Now()
+	smallDone := make(chan error, 1)
+	go func() { smallDone <- client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, "stop"), waitLimit) }()
+	r.waitFor("the waiting senders to be given up", func() bool { return closed.Load() >= 3 })
+	if used := r.d.inflight.usedBy(uid); used > 3<<20 {
+		t.Fatalf("%d bytes in flight with a budget of %d", used, 3<<20)
+	}
+	g.release()
+	if err := <-smallDone; err != nil {
+		t.Fatalf("the small event: %v after %v", err, time.Since(start))
+	}
+	senders.Wait()
+	r.stop()
+	recs := r.records()
+	large := 0
+	for _, rec := range recs {
+		if isLarge(rec) {
+			large++
+		}
+	}
+	if int64(large) != acked.Load() || acked.Load()+closed.Load() != 6 || closed.Load() == 0 {
+		t.Fatalf("%d large messages recorded, %d acked and %d closed of 6", large, acked.Load(), closed.Load())
+	}
+	// Every one that was closed is counted.
+	counted := 0
+	for _, f := range findingsOf(t, recs, ruleBytesFull) {
+		var u, n int
+		var budget int64
+		if _, err := fmt.Sscanf(f.Evidence, "uid=%d closed=%d budget=%d", &u, &n, &budget); err != nil || f.Severity != detect.High || budget != 3<<20 || u != os.Getuid() {
+			t.Fatalf("finding %+v: %v", f, err)
+		}
+		counted += n
+	}
+	if int64(counted) != closed.Load() {
+		t.Fatalf("the findings count %d closed connections, the senders saw %d", counted, closed.Load())
+	}
+	if used := r.d.inflight.usedBy(uid); used != 0 {
+		t.Fatalf("%d bytes still charged after everything was written", used)
 	}
 }

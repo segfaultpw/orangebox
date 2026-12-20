@@ -55,21 +55,40 @@ func newRekeyLog(t *testing.T) *rekeyLog {
 // file, rekey, then write the reload's config_load under the new key.
 func (r *rekeyLog) take() {
 	r.t.Helper()
-	st, err := seal.LoadState(r.pending)
-	if err != nil {
-		r.t.Error(err)
+	offer, ok := r.readPending()
+	if !ok {
 		return
 	}
 	if err := os.Remove(r.pending); err != nil {
 		r.t.Error(err)
 		return
 	}
-	r.rekeyWith(st.Key)
+	if err := r.st.Rekey(offer); err != nil {
+		r.t.Error(err)
+		return
+	}
+	r.kind(entry.KindConfigLoad, `{"file":"/etc/orangebox/config.toml","missing":true}`)
+}
+
+// readPending reads the offer orangebox rekey left for the daemon.
+func (r *rekeyLog) readPending() (store.ChainOffer, bool) {
+	r.t.Helper()
+	data, err := os.ReadFile(r.pending)
+	if err != nil {
+		r.t.Error(err)
+		return store.ChainOffer{}, false
+	}
+	offer, err := store.DecodeOffer(data)
+	if err != nil {
+		r.t.Error(err)
+		return store.ChainOffer{}, false
+	}
+	return offer, true
 }
 
 func (r *rekeyLog) rekeyWith(k seal.Key) {
 	r.t.Helper()
-	if err := r.st.Rekey(k); err != nil {
+	if err := r.st.Rekey(store.OfferNext(r.st, k)); err != nil {
 		r.t.Error(err)
 		return
 	}
@@ -297,8 +316,9 @@ func TestRekeyConfirmDoesNotBlockOnAFIFOSegment(t *testing.T) {
 	sys := newFakeSystem()
 	onReload(sys, func() {
 		r.take()
+		// The rekey entry ends the first segment; the new chain has its own.
 		segs, err := store.ListSegments(r.dir)
-		if err != nil || len(segs) != 1 {
+		if err != nil || len(segs) != 2 {
 			t.Errorf("segments %v %v", segs, err)
 			return
 		}
@@ -388,15 +408,24 @@ func TestRekeyUnconfirmedHandoverStillPrintsKey(t *testing.T) {
 	r := newRekeyLog(t)
 	sys := newFakeSystem()
 	onReload(sys, func() {
-		st, err := seal.LoadState(r.pending)
-		if err != nil {
-			t.Error(err)
+		offer, ok := r.readPending()
+		if !ok {
 			return
 		}
 		if err := os.Remove(r.pending); err != nil {
 			t.Error(err)
 		}
-		if err := r.st.Rekey(st.Key); err != nil {
+		if err := r.st.Rekey(offer); err != nil {
+			t.Error(err)
+		}
+		// The daemon stops right after the rekey entry: the header of the
+		// new chain's segment, which would confirm the key, is not there.
+		segs, err := store.ListSegments(r.dir)
+		if err != nil || len(segs) != 2 {
+			t.Errorf("segments %v %v", segs, err)
+			return
+		}
+		if err := os.Remove(filepath.Join(r.dir, segs[1].Name)); err != nil {
 			t.Error(err)
 		}
 	})

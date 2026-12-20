@@ -3,6 +3,7 @@ package verify
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -12,23 +13,38 @@ import (
 	"github.com/segfaultpw/orangebox/internal/store"
 )
 
-// lostRekey appends a rekey entry whose key is then lost: the key file is
-// put back on the first chain at the rekey entry, as a crash before the
-// switch leaves it, and the temporary key file is not there. The store that
-// starts on this goes on with the old chain ratcheted past the entry, and
-// first writes a segment header, at the seq after the rekey entry, that
-// says so. The log must still be in its first chain.
+// lostRekey appends a rekey entry whose key is then lost, and returns its
+// seq: the new chain's segment, which the store starts with the rekey, is
+// removed, the key file is put back on the first chain at the rekey entry,
+// as a crash before the switch leaves it, and the temporary key file is not
+// there. The store that starts on this goes on with the old chain ratcheted
+// past the entry, and first writes a segment header, at the seq after the
+// rekey entry, that says so. The log must still be in its first chain.
 func (l *testLog) lostRekey() uint64 {
 	l.t.Helper()
 	l.rekey(testRoot(0xEE))
 	l.close()
+	l.dropLastSegment()
 	seq, _, _ := l.s.Last()
+	seq--
 	st := seal.State{Seq: seq, Key: seal.At(l.root, seq)}
 	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), st); err != nil {
 		l.t.Fatal(err)
 	}
 	l.open(0)
 	return seq
+}
+
+// dropLastSegment removes the newest segment of the log.
+func (l *testLog) dropLastSegment() {
+	l.t.Helper()
+	segs, err := store.ListSegments(l.dir)
+	if err != nil || len(segs) < 2 {
+		l.t.Fatalf("segments %v %v", segs, err)
+	}
+	if err := os.Remove(filepath.Join(l.dir, segs[len(segs)-1].Name)); err != nil {
+		l.t.Fatal(err)
+	}
 }
 
 func (l *testLog) finding(rule string, ref uint64) entry.Body {
@@ -67,7 +83,9 @@ func lostKeyLog(t *testing.T, noted func(l *testLog)) (l *testLog, r3 seal.Key, 
 	}
 	l.events(1)
 	l.rekey(r3)
+	// The rekey entry is followed by the header of the new chain.
 	second, _, _ = l.s.Last()
+	second--
 	l.events(3)
 	l.close()
 	return l, r3, second
@@ -94,7 +112,8 @@ func TestLostRekeyKeyIsReportedAsContinued(t *testing.T) {
 	want := []KeyChain{
 		{Start: 1, End: 3, State: ChainVerified},
 		{Start: 4, End: 7, State: ChainContinued, NotedSeq: 5},
-		{Start: 8, End: 10, State: ChainVerified},
+		// The header of the chain's own segment and three events.
+		{Start: 8, End: 11, State: ChainVerified},
 	}
 	for name, tc := range map[string]struct {
 		roots  []seal.Key
@@ -122,7 +141,7 @@ func TestLostRekeyKeyIsReportedAsContinued(t *testing.T) {
 		if r.OK() || !r.MACOK || r.MACUncheckedFrom != 8 || len(r.UnusedRoots) != 0 {
 			t.Fatalf("OK %v MACOK %v unchecked from %d unused roots %v, want a failure with only the last chain unchecked", r.OK(), r.MACOK, r.MACUncheckedFrom, r.UnusedRoots)
 		}
-		assertChains(t, r, want[0], want[1], KeyChain{Start: 8, End: 10, State: ChainUnchecked})
+		assertChains(t, r, want[0], want[1], KeyChain{Start: 8, End: 11, State: ChainUnchecked})
 	})
 	t.Run("last key only", func(t *testing.T) {
 		r := l.verify(r3)
@@ -164,7 +183,7 @@ func TestFindingAboutARekeyThatDidNotTakeEffect(t *testing.T) {
 			assertChains(t, r,
 				KeyChain{Start: 1, End: 3, State: ChainVerified},
 				KeyChain{Start: 4, End: second, State: ChainContinued, NotedSeq: tc.notedSeq},
-				KeyChain{Start: second + 1, End: second + 3, State: ChainVerified})
+				KeyChain{Start: second + 1, End: second + 4, State: ChainVerified})
 		})
 	}
 }
@@ -178,7 +197,8 @@ func TestRootsMatchChainsInAnyOrder(t *testing.T) {
 	l.rekey(r3)
 	l.events(2)
 	l.close()
-	want := []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 6, State: ChainVerified}, {Start: 7, End: 8, State: ChainVerified}}
+	// Each new chain starts with the header of a segment of its own.
+	want := []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 7, State: ChainVerified}, {Start: 8, End: 10, State: ChainVerified}}
 	for _, roots := range [][]seal.Key{
 		{l.root, r2, r3}, {l.root, r3, r2}, {r2, l.root, r3}, {r2, r3, l.root}, {r3, l.root, r2}, {r3, r2, l.root},
 		{testRoot(0x99), r3, r2, testRoot(0x98), l.root},
@@ -196,7 +216,7 @@ func TestRootsMatchChainsInAnyOrder(t *testing.T) {
 		if r.OK() || !r.MACOK || r.MACUncheckedFrom != 4 {
 			t.Fatalf("OK %v MACOK %v unchecked from %d, want a failure with only the middle chain unchecked", r.OK(), r.MACOK, r.MACUncheckedFrom)
 		}
-		assertChains(t, r, want[0], KeyChain{Start: 4, End: 6, State: ChainUnchecked}, want[2])
+		assertChains(t, r, want[0], KeyChain{Start: 4, End: 7, State: ChainUnchecked}, want[2])
 	})
 }
 
@@ -209,9 +229,9 @@ func TestAlteredChainStartIsBadNotUnchecked(t *testing.T) {
 		victim uint64
 		want   []KeyChain
 	}{
-		{"first chain", 1, []KeyChain{{Start: 1, End: 3, State: ChainBad, BadSeq: 1}, {Start: 4, End: 7, State: ChainVerified}}},
-		{"chain after a rekey", 4, []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 7, State: ChainBad, BadSeq: 4}}},
-		{"two entries", 5, []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 7, State: ChainBad, BadSeq: 4}}},
+		{"first chain", 1, []KeyChain{{Start: 1, End: 3, State: ChainBad, BadSeq: 1}, {Start: 4, End: 8, State: ChainVerified}}},
+		{"chain after a rekey", 4, []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 8, State: ChainBad, BadSeq: 4}}},
+		{"two entries", 5, []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 8, State: ChainBad, BadSeq: 4}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := newLog(t, 0)
@@ -220,19 +240,32 @@ func TestAlteredChainStartIsBadNotUnchecked(t *testing.T) {
 			l.rekey(r2)
 			l.events(4)
 			l.close()
-			path := onlySegment(t, l.dir)
-			lines := readLines(t, path)
+			// The first chain is seqs 1 to 3 in the first segment; the
+			// second starts at seq 4 with the header of its own segment.
+			segs, err := store.ListSegments(l.dir)
+			if err != nil || len(segs) != 2 || segs[1].First != 4 {
+				t.Fatalf("segments %v %v", segs, err)
+			}
+			paths := []string{filepath.Join(l.dir, segs[0].Name), filepath.Join(l.dir, segs[1].Name)}
+			lines := [][][]byte{readLines(t, paths[0]), readLines(t, paths[1])}
+			at := func(seq uint64) *[]byte {
+				if seq < 4 {
+					return &lines[0][seq-1]
+				}
+				return &lines[1][seq-4]
+			}
 			wantBad := []uint64{tc.victim}
 			if tc.victim == 5 {
 				wantBad = []uint64{4, 5}
 			}
-			donor, _ := parseLine(t, lines[6])
+			donor, _ := parseLine(t, *at(7))
 			for _, seq := range wantBad {
-				line, _ := parseLine(t, lines[seq-1])
+				line, _ := parseLine(t, *at(seq))
 				line.MAC = donor.MAC
-				lines[seq-1] = line.Encode()
+				*at(seq) = line.Encode()
 			}
-			writeLines(t, path, lines)
+			writeLines(t, paths[0], lines[0])
+			writeLines(t, paths[1], lines[1])
 
 			r := l.verify(r2, l.root)
 			if r.OK() || r.MACUncheckedFrom != 0 || !slices.Equal(r.BadMACs, wantBad) || r.MACBadSeq != wantBad[0] || r.BadMACCount != uint64(len(wantBad)) {
@@ -274,6 +307,8 @@ func TestRekeyAsLastEntryOpensNoChain(t *testing.T) {
 	l.events(1)
 	l.rekey(testRoot(0x22))
 	l.close()
+	// The new chain's segment, which holds its header, is cut off.
+	l.dropLastSegment()
 	r := l.verify(l.root)
 	if !r.OK() || r.MACUncheckedFrom != 0 {
 		t.Fatalf("OK %v unchecked from %d; no entry follows the rekey", r.OK(), r.MACUncheckedFrom)

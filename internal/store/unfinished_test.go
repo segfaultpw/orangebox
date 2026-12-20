@@ -52,7 +52,7 @@ func TestOpenNeverFailsOnAnUnremovableSideFile(t *testing.T) {
 					}
 					return nil
 				})
-				err := s.Rekey(l.next)
+				err := s.Rekey(store.OfferNext(s, l.next))
 				store.SetRekeyStep(nil)
 				if !errors.Is(err, store.ErrRekeyUnfinished) {
 					t.Fatalf("Rekey: %v", err)
@@ -99,7 +99,7 @@ func TestOpenNeverFailsOnAnUnremovableSideFile(t *testing.T) {
 			if !present(l.path(side)) || len(s.TakeNotes()) != 0 {
 				t.Fatal("the side file went, or a note came, while the directory was read-only")
 			}
-			if err := s.Rekey(key(0x44)); !errors.Is(err, store.ErrRekeyNotStarted) {
+			if err := s.Rekey(store.OfferNext(s, key(0x44))); !errors.Is(err, store.ErrRekeyNotStarted) {
 				t.Fatalf("a rekey with the side file still there: %v", err)
 			}
 			chmod(t, l.dir, 0o750)
@@ -147,7 +147,7 @@ func TestRekeyEntrySyncFailure(t *testing.T) {
 			return nil
 		})
 		l.events(s, 2)
-		err := s.Rekey(l.next)
+		err := s.Rekey(store.OfferNext(s, l.next))
 		if !errors.Is(err, store.ErrRekeyUnfinished) || !errors.Is(err, store.ErrRekeyEntryNotSynced) ||
 			errors.Is(err, store.ErrRekeyNotStarted) || errors.Is(err, store.ErrRekeyKeyFileNotSwitched) {
 			t.Fatalf("Rekey with a failing segment sync: %v", err)
@@ -163,7 +163,7 @@ func TestRekeyEntrySyncFailure(t *testing.T) {
 		if !present(l.path(store.NextKeyFileName)) {
 			t.Fatal("the side file is gone before the switch was finished")
 		}
-		if err := s.Rekey(key(0x44)); !errors.Is(err, store.ErrRekeyNotStarted) {
+		if err := s.Rekey(store.OfferNext(s, key(0x44))); !errors.Is(err, store.ErrRekeyNotStarted) {
 			t.Fatalf("a second rekey with the first unfinished: %v", err)
 		}
 		return l, s, &failing, &clock
@@ -214,9 +214,14 @@ func TestRekeyEntrySyncFailure(t *testing.T) {
 		if present(l.path(store.NextKeyFileName)) {
 			t.Fatal("the side file is still there after a due retry")
 		}
-		// Two events came after the rekey entry.
-		if st := l.keyFile(); st.Seq != rekeySeq+3 || st.Key != seal.At(l.next, 3) {
-			t.Fatalf("key file at seq %d after the retry, want the new chain at %d", st.Seq, rekeySeq+3)
+		// An event came after the rekey entry while it was not on disk,
+		// then, with the entry synced, the header of the new chain's own
+		// segment and the second event.
+		if st := l.keyFile(); st.Seq != rekeySeq+4 || st.Key != seal.At(l.next, 4) {
+			t.Fatalf("key file at seq %d after the retry, want the new chain at %d", st.Seq, rekeySeq+4)
+		}
+		if segs, err := store.ListSegments(l.dir); err != nil || len(segs) != 2 || segs[1].First != rekeySeq+2 {
+			t.Fatalf("segments %v %v, want the new chain's segment from seq %d", segs, err, rekeySeq+2)
 		}
 		got := s.TakeNotes()
 		if len(got) != 1 || got[0].Rule != store.RuleRekeyCompleted {
@@ -241,7 +246,7 @@ func TestRekeyKeyFileFailureIsNamed(t *testing.T) {
 		return nil
 	})
 	l.events(s, 2)
-	err := s.Rekey(l.next)
+	err := s.Rekey(store.OfferNext(s, l.next))
 	if !errors.Is(err, store.ErrRekeyUnfinished) || !errors.Is(err, store.ErrRekeyKeyFileNotSwitched) || errors.Is(err, store.ErrRekeyEntryNotSynced) {
 		t.Fatalf("Rekey with a failing key file sync: %v", err)
 	}

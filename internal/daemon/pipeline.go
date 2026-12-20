@@ -166,10 +166,14 @@ func decodeEnvelope(msg []byte) (string, json.RawMessage, error) {
 			return "", nil, errNotEnvelope
 		}
 		seen[key] = true
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
+		// The value is taken as a part of msg, not as a copy: the event of
+		// a large message is megabytes.
+		var size valueSize
+		if err := dec.Decode(&size); err != nil {
 			return "", nil, err
 		}
+		end := dec.InputOffset()
+		val := json.RawMessage(msg[end-int64(size) : end])
 		switch key {
 		case "v":
 			if string(val) != "1" {
@@ -195,6 +199,15 @@ func decodeEnvelope(msg []byte) (string, json.RawMessage, error) {
 		return "", nil, errNotEnvelope
 	}
 	return harness, ev, nil
+}
+
+// valueSize takes the length of a JSON value as the decoder hands it over,
+// without keeping the value.
+type valueSize int64
+
+func (v *valueSize) UnmarshalJSON(b []byte) error {
+	*v = valueSize(len(b))
+	return nil
 }
 
 func unparsed(msg []byte, cut bool) json.RawMessage {

@@ -213,3 +213,31 @@ func TestLostRekeyKeyFindingNamesTheRekeyEntry(t *testing.T) {
 		}
 	}
 }
+
+// TestLostChainsIsACriticalFindingAtEveryStart: a log that no longer names
+// its key chains cannot verify. The daemon records on and says so each
+// time it starts, not only the first.
+func TestLostChainsIsACriticalFindingAtEveryStart(t *testing.T) {
+	e := newEnv(t)
+	// The key file is past seq 1 and there is no segment.
+	if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: 9, Key: seal.At(e.root, 9)}); err != nil {
+		t.Fatal(err)
+	}
+	for start := 1; start <= 3; start++ {
+		r := e.start()
+		r.send("claude-code", fixture(t, "stop"))
+		r.stop()
+		got := findingsOf(t, r.records(), store.RuleChainsLost)
+		if len(got) != start {
+			t.Fatalf("%d log-chains-lost findings after %d starts", len(got), start)
+		}
+		f := got[start-1]
+		if f.Severity != detect.Critical || !strings.Contains(f.Message, "orangebox verify fails on it") || !strings.Contains(f.Message, "run orangebox init") {
+			t.Fatalf("finding %+v", f)
+		}
+	}
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	if err != nil || rep.OK() || !strings.Contains(rep.ChainBreak, "does not name its key chain") {
+		t.Fatalf("verify: %+v %v", rep, err)
+	}
+}

@@ -15,8 +15,10 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/verify"
 )
 
 // fakeSystem records what init and rekey ask of the machine. Accounts map
@@ -147,6 +149,29 @@ func loadKey(t *testing.T, dir string) seal.State {
 	return st
 }
 
+// printedKey is the root key init printed in out, once. It checks that the
+// key file holds the seal start state of that root at seq 1, and not the
+// root, and that the chain record names chain 0 with the root's tag.
+func printedKey(t *testing.T, dir, out string) seal.Key {
+	t.Helper()
+	codes := recoveryCode.FindAllString(out, -1)
+	if len(codes) != 1 {
+		t.Fatalf("the key is printed %d times:\n%s", len(codes), out)
+	}
+	root, err := seal.DecodeRoot(codes[0])
+	if err != nil {
+		t.Fatalf("printed key %q: %v", codes[0], err)
+	}
+	if st := loadKey(t, dir); st != (seal.State{Seq: 1, Key: seal.Start(root)}) || st.Key == root {
+		t.Fatalf("key file holds seq %d and %x; want seq 1 and the seal start state of the printed key, never the key itself", st.Seq, st.Key)
+	}
+	chain, err := os.ReadFile(filepath.Join(dir, store.ChainFileName))
+	if want := `{"ordinal":0,"start":1,"tag":"` + store.ChainTag(root, 0, 1) + `"}` + "\n"; err != nil || string(chain) != want {
+		t.Fatalf("%s holds %q (%v), want %q", store.ChainFileName, chain, err, want)
+	}
+	return root
+}
+
 func checkMode(t *testing.T, path string, want fs.FileMode) {
 	t.Helper()
 	fi, err := os.Lstat(path)
@@ -182,34 +207,40 @@ func TestInitCreatesKeyAndPrintsItOnce(t *testing.T) {
 	if code != 0 || errs != "" {
 		t.Fatalf("init: %d %q %q", code, out, errs)
 	}
-	st := loadKey(t, dir)
-	if st.Seq != 1 {
-		t.Fatalf("key file at seq %d, want 1", st.Seq)
-	}
-	if !strings.HasPrefix(out, wantInitBlock(st.Key)) {
-		t.Fatalf("stdout:\n%s\nwant it to start with:\n%s", out, wantInitBlock(st.Key))
-	}
-	codes := recoveryCode.FindAllString(out, -1)
-	if len(codes) != 1 {
-		t.Fatalf("the key is printed %d times", len(codes))
-	}
-	printed, err := seal.DecodeRoot(codes[0])
-	if err != nil || printed != st.Key {
-		t.Fatalf("printed key %q decodes to %x, %v; the key file holds %x", codes[0], printed, err, st.Key)
+	printed := printedKey(t, dir, out)
+	if !strings.HasPrefix(out, wantInitBlock(printed)) {
+		t.Fatalf("stdout:\n%s\nwant it to start with:\n%s", out, wantInitBlock(printed))
 	}
 	checkMode(t, dir, fs.ModeDir|0o750)
-	keyPath := filepath.Join(dir, store.KeyFileName)
+	keyPath, chainPath := filepath.Join(dir, store.KeyFileName), filepath.Join(dir, store.ChainFileName)
 	checkMode(t, keyPath, 0o600)
+	checkMode(t, chainPath, 0o640)
 	owner := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
 	calls := sys.recorded()
-	for _, want := range []string{"chown " + dir + " " + owner, "chown " + keyPath + " " + owner} {
+	for _, want := range []string{"chown " + dir + " " + owner, "chown " + keyPath + " " + owner, "chown " + chainPath + " " + owner} {
 		if !slices.Contains(calls, want) {
 			t.Fatalf("calls %v lack %q", calls, want)
 		}
 	}
 	ents, err := os.ReadDir(dir)
-	if err != nil || len(ents) != 1 {
-		t.Fatalf("state directory holds %v, %v; want only the key file", ents, err)
+	if err != nil || len(ents) != 2 {
+		t.Fatalf("state directory holds %v, %v; want only the key file and the chain record", ents, err)
+	}
+	// The daemon's first start puts the chain init named into the first
+	// header, and the log verifies with the printed key.
+	st, _, err := store.Open(store.Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Append(store.Draft{Kind: entry.KindHeartbeat}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := verify.Run(verify.Options{Dir: dir, Roots: []seal.Key{printed}}); err != nil || !rep.OK() || len(rep.UnusedRoots) != 0 ||
+		rep.FirstChain != store.InitialChain(printed) {
+		t.Fatalf("verify with the printed key: %+v %v", rep, err)
 	}
 }
 
@@ -224,7 +255,7 @@ func TestInitRefusesWhenAlreadyInitialized(t *testing.T) {
 	if code != 1 || out != "" || errs != "orangebox: already initialized; use \"sudo orangebox rekey\" to start a new key\n" {
 		t.Fatalf("init over a key: %d %q %q", code, out, errs)
 	}
-	if st := loadKey(t, dir); st.Key != root || st.Seq != 1 {
+	if st := loadKey(t, dir); st.Key != seal.Start(root) || st.Seq != 1 {
 		t.Fatal("init changed the existing key file")
 	}
 	if calls := sys.recorded(); len(calls) != 0 {
@@ -312,7 +343,7 @@ func TestInitNotifyFailureIsOnlyAWarning(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("init exit %d: %q %q", code, out, errs)
 	}
-	if !strings.HasPrefix(out, wantInitBlock(loadKey(t, dir).Key)) {
+	if !strings.HasPrefix(out, wantInitBlock(printedKey(t, dir, out))) {
 		t.Fatalf("stdout %q", out)
 	}
 	want := "orangebox: warning: the desktop notifier was not enabled for alice: Failed to connect to bus: No medium found. " +
@@ -347,7 +378,7 @@ func TestInitStepFailureKeepsThePrintedKey(t *testing.T) {
 			if code != 1 || errs != c.want {
 				t.Fatalf("init: %d %q, want stderr %q", code, errs, c.want)
 			}
-			if !strings.HasPrefix(out, wantInitBlock(loadKey(t, dir).Key)) {
+			if !strings.HasPrefix(out, wantInitBlock(printedKey(t, dir, out))) {
 				t.Fatalf("stdout %q", out)
 			}
 			// The steps do not depend on each other, so a failed one does not
@@ -369,7 +400,7 @@ func TestInitWithUnknownSudoUser(t *testing.T) {
 	if code != 1 || errs != want {
 		t.Fatalf("init: %d %q, want stderr %q", code, errs, want)
 	}
-	if !strings.HasPrefix(out, wantInitBlock(loadKey(t, dir).Key)) {
+	if !strings.HasPrefix(out, wantInitBlock(printedKey(t, dir, out))) {
 		t.Fatalf("stdout %q", out)
 	}
 	var steps []string
@@ -398,7 +429,7 @@ func TestInitWithoutSudoUser(t *testing.T) {
 			if code != 0 || errs != "" {
 				t.Fatalf("init: %d %q %q", code, out, errs)
 			}
-			want := wantInitBlock(loadKey(t, dir).Key) + "\n" +
+			want := wantInitBlock(printedKey(t, dir, out)) + "\n" +
 				"No sudo user was found, so no account was added to group \"orangebox\". Add yours with:\n" +
 				"  sudo usermod -aG orangebox <user>\n" +
 				"and enable the desktop notifier as that user with:\n" +
@@ -423,7 +454,7 @@ func TestInitWithoutSystemd(t *testing.T) {
 	if code != 0 || errs != "" {
 		t.Fatalf("init: %d %q %q", code, out, errs)
 	}
-	want := wantInitBlock(loadKey(t, dir).Key) + "\n" +
+	want := wantInitBlock(printedKey(t, dir, out)) + "\n" +
 		"No units were enabled (--no-systemd). Start them with:\n" +
 		"  systemctl enable --now orangeboxd.socket orangeboxd-alerts.socket orangeboxd.service\n" +
 		"  systemctl --user enable --now orangebox-notify.service   (as alice)\n" +

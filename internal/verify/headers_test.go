@@ -293,23 +293,25 @@ func reasons(r Report) []string {
 func TestHeaderThatMisnamesItsChainIsABreak(t *testing.T) {
 	r2 := testRoot(0x22)
 	// The log is: the first header, two events, a day's header at seq 4, an
-	// event, a rekey at seq 6, an event, then the header under test at seq
-	// 8, in chain 1 which started at seq 7.
+	// event, a rekey at seq 6, the header of chain 1 in its own segment at
+	// seq 7, an event, then the header under test at seq 9.
 	root := testRoot(0x11)
 	c0, c1 := ref(root, 0, 1), ref(r2, 1, 7)
 	other := ref(testRoot(0x44), 1, 7)
 	for name, tc := range map[string]struct {
 		data, want string
 	}{
-		"the chain the log is in":     {headerData(t, c1, c0), ""},
-		"another tag for its chain":   {headerData(t, other, c0), "names key chain 1 starting at seq 7, which is neither the chain of the segment header before it nor one a rekey entry since then started"},
-		"another start":               {headerData(t, ref(r2, 1, 6), c0), "neither the chain of the segment header before it nor one a rekey entry since then started"},
-		"a chain further on":          {headerData(t, ref(r2, 2, 7), c0, ref(r2, 1, 3)), "names key chain 2 starting at seq 7, which is neither"},
-		"another tag for chain 0":     {headerData(t, c1, ref(testRoot(0x44), 0, 1)), "lists chains before its own that do not continue the list of the segment header before it"},
-		"chain 0 with a chain before": {headerData(t, c0), ""},
-		"start after itself":          {headerData(t, ref(r2, 1, 9), c0), "names seq 9 as the start of its key chain, which is not at or before it"},
-		"no chain named":              {`{"prev_segment":"a"}`, "the segment header at seq 8 in 20261220-000000000004.jsonl does not name its key chain"},
-		"not a header's data":         {`"x"`, "the segment header at seq 8 in 20261220-000000000004.jsonl cannot be read"},
+		"the chain the log is in":   {headerData(t, c1, c0), ""},
+		"another tag for its chain": {headerData(t, other, c0), "names key chain 1 starting at seq 7, which is neither the chain of the segment header before it nor one a rekey entry since then started"},
+		"another start":             {headerData(t, ref(r2, 1, 6), c0), "neither the chain of the segment header before it nor one a rekey entry since then started"},
+		"a chain further on":        {headerData(t, ref(r2, 2, 7), c0, ref(r2, 1, 3)), "names key chain 2 starting at seq 7, which is neither"},
+		"another tag for chain 0":   {headerData(t, c1, ref(testRoot(0x44), 0, 1)), "lists other chains before its own than the segment header before it, for the same chain"},
+		// The chain a rekey starts begins with its own header, so a later
+		// header that names the chain before fits nothing.
+		"the chain before the rekey": {headerData(t, c0), "names key chain 0 starting at seq 1, which is neither the chain of the segment header before it nor one a rekey entry since then started"},
+		"start after itself":         {headerData(t, ref(r2, 1, 10), c0), "names seq 10 as the start of its key chain, which is not at or before it"},
+		"no chain named":             {`{"prev_segment":"a"}`, "the segment header at seq 9 in 20261220-000000000007.jsonl does not name its key chain"},
+		"not a header's data":        {`"x"`, "the segment header at seq 9 in 20261220-000000000007.jsonl cannot be read"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := newLog(t, 0)
@@ -318,7 +320,7 @@ func TestHeaderThatMisnamesItsChainIsABreak(t *testing.T) {
 			l.events(1)
 			l.rekey(r2)
 			l.events(1)
-			if b := l.header(tc.data); b.Seq != 8 {
+			if b := l.header(tc.data); b.Seq != 9 {
 				t.Fatalf("header at seq %d", b.Seq)
 			}
 			l.events(1)
@@ -333,7 +335,7 @@ func TestHeaderThatMisnamesItsChainIsABreak(t *testing.T) {
 				}
 				return
 			}
-			if r.OK() || r.BreakCount != 1 || r.ChainBreakSeq != 8 || !strings.Contains(r.ChainBreak, tc.want) {
+			if r.OK() || r.BreakCount != 1 || r.ChainBreakSeq != 9 || !strings.Contains(r.ChainBreak, tc.want) {
 				t.Fatalf("break %q at %d (%d breaks), want one that says %q", r.ChainBreak, r.ChainBreakSeq, r.BreakCount, tc.want)
 			}
 		})
@@ -351,7 +353,7 @@ func TestHeaderThatMisnamesItsChainIsABreak(t *testing.T) {
 		b := l.header(headerData(t, ref(r2, 1, 4), ref(testRoot(0x44), 0, 1)))
 		l.close()
 		r := l.verify()
-		if seq != 5 || b.Seq != 6 || r.OK() || r.ChainBreakSeq != b.Seq || !strings.Contains(r.ChainBreak, "lists other chains before its own than the segment header before it, for the same chain") {
+		if seq != 6 || b.Seq != 7 || r.OK() || r.ChainBreakSeq != b.Seq || !strings.Contains(r.ChainBreak, "lists other chains before its own than the segment header before it, for the same chain") {
 			t.Fatalf("break %q at %d", r.ChainBreak, r.ChainBreakSeq)
 		}
 	})
@@ -404,7 +406,7 @@ func TestRekeyEntryThatMisnamesItsChainIsABreak(t *testing.T) {
 		"a tag that is none": {`{"next_seq":4,"chain":{"ordinal":1,"start":4,"tag":"zz"}}`, "gives key chain 1 a tag that is not 64 hex digits"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := forgeLog(t, 1, root)
+			f := forgeLog(t, 1, seal.Start(root))
 			f.add(entry.KindSegmentHeader, asJSON(t, store.SegmentHeader{Chain: ptr(ref(root, 0, 1))}))
 			f.add(entry.KindHeartbeat, "")
 			f.add(entry.KindRekey, tc.data)
@@ -430,10 +432,10 @@ func TestChainsAreCheckedAgainstTheKeysThatSealThem(t *testing.T) {
 	// names chain as the one it starts, and two entries sealed by r2.
 	rekeyed := func(t *testing.T, first, chain store.ChainRef) *forged {
 		t.Helper()
-		f := forgeLog(t, 1, root)
+		f := forgeLog(t, 1, seal.Start(root))
 		f.add(entry.KindSegmentHeader, asJSON(t, store.SegmentHeader{Chain: &first}))
 		f.add(entry.KindHeartbeat, "")
-		f.add(entry.KindRekey, asJSON(t, store.RekeyData{NextSeq: 4, Chain: &chain}), r2)
+		f.add(entry.KindRekey, asJSON(t, store.RekeyData{NextSeq: 4, Chain: &chain}), seal.Start(r2))
 		f.add(entry.KindHeartbeat, "")
 		f.add(entry.KindHeartbeat, "")
 		return f
@@ -495,13 +497,16 @@ func TestChainsAreCheckedAgainstTheKeysThatSealThem(t *testing.T) {
 		if r := l.verify(l.root, r2); !r.OK() {
 			t.Fatalf("the header of the new chain is a break: %q", r.ChainBreak)
 		}
+		// A header that names the chain before the rekey fits neither the
+		// new chain's own header, which comes right after the rekey entry,
+		// nor the key that seals it.
 		l, seq := build(t, false, before)
-		if r := l.verify(); !r.OK() {
-			t.Fatalf("without keys: %q", r.ChainBreak)
+		if r := l.verify(); r.OK() || r.ChainBreakSeq != seq {
+			t.Fatalf("without keys: break %q at %d", r.ChainBreak, r.ChainBreakSeq)
 		}
 		r := l.verify(l.root, r2)
-		if r.OK() || r.ChainBreakSeq != seq || !strings.Contains(r.ChainBreak, "names key chain 0 starting at seq 1, but the key that seals it is that of chain 1 starting at seq 5") {
-			t.Fatalf("break %q at %d", r.ChainBreak, r.ChainBreakSeq)
+		if r.OK() || !strings.Contains(strings.Join(reasons(r), "\n"), "names key chain 0 starting at seq 1, but the key that seals it is that of chain 1 starting at seq 5") {
+			t.Fatalf("breaks %q", reasons(r))
 		}
 	})
 
@@ -553,4 +558,87 @@ func TestChainsAreCheckedAgainstTheKeysThatSealThem(t *testing.T) {
 			t.Fatalf("the rekey entries name the chains %v, want chain 1 twice", named)
 		}
 	})
+}
+
+// TestSealStartStateCannotRelabelOrHide: someone read a chain's seal start
+// state from the disk, where it lies between init and the daemon's first
+// start, or in the files of a rekey until the new chain's header is
+// written. It seals that chain from its start, as any key state seals what
+// comes after it. It computes no tag: the tag key is another derivation of
+// the root, which is in no file. So the chain cannot be given another name,
+// and with every key supplied a later chain cannot be hidden.
+func TestSealStartStateCannotRelabelOrHide(t *testing.T) {
+	k0, k1, k2 := testRoot(0x11), testRoot(0x22), testRoot(0x33)
+	// The real log: chain 1 started at seq 5 and chain 2 at seq 14.
+	c0, c1, c2 := ref(k0, 0, 1), ref(k1, 1, 5), ref(k2, 2, 14)
+	all := []seal.Key{k0, k1, k2}
+	s0, s1 := seal.Start(k0), seal.Start(k1)
+	if s1 == k1 || s0 == k0 {
+		t.Fatal("the seal start state is the root")
+	}
+	// What the holder of a start state can put where a tag belongs.
+	guess := func(state seal.Key, ordinal, start uint64) store.ChainRef {
+		return store.ChainRef{Ordinal: ordinal, Start: start, Tag: seal.ChainTag(state, ordinal, start)}
+	}
+	relabel := func(tag string) store.ChainRef { return store.ChainRef{Ordinal: 3, Start: 40, Tag: tag} }
+
+	for name, tc := range map[string]struct {
+		state seal.Key
+		seq   uint64
+		data  string
+		// want is in a chain break; empty when the forged log holds up as
+		// far as it goes and the leftover keys give it away.
+		want string
+		// passesFor are the keys of someone the forgery passes for: who
+		// holds no key of a later chain.
+		passesFor []seal.Key
+	}{
+		// The reviewer's r1 and r2: the present chain relabelled as chain
+		// 3, above every real start, with the real chains listed as pruned.
+		"r1, chain 1's state as chain 3, tag made with the state": {s1, 40, headerData(t, guess(s1, 3, 40), c0, c1, c2),
+			"key number 2 verifies the entries from seq 40 on, but it is not the key of chain 3 starting at seq 40", nil},
+		"r1, with chain 1's own tag":      {s1, 40, headerData(t, relabel(c1.Tag), c0, c1, c2), "but it is not the key of chain 3 starting at seq 40", nil},
+		"r1, with chain 2's tag":          {s1, 40, headerData(t, relabel(c2.Tag), c0, c1, c2), "but it is not the key of chain 3 starting at seq 40", nil},
+		"r1, tag made with a ratchet key": {s1, 40, headerData(t, guess(seal.Next(s1), 3, 40), c0, c1, c2), "but it is not the key of chain 3 starting at seq 40", nil},
+		"r2, chain 0's state as chain 3":  {s0, 40, headerData(t, guess(s0, 3, 40), c0, c1, c2), "key number 1 verifies the entries from seq 40 on, but it is not the key of chain 3 starting at seq 40", nil},
+		"r2, with chain 0's own tag":      {s0, 40, headerData(t, relabel(c0.Tag), c0, c1, c2), "but it is not the key of chain 3 starting at seq 40", nil},
+		// Another start for the chain's own ordinal.
+		"chain 1 moved to seq 40":      {s1, 40, headerData(t, store.ChainRef{Ordinal: 1, Start: 40, Tag: c1.Tag}, c0), "key number 2 verifies the entries from seq 40 on, but it is not the key of chain 1 starting at seq 40", nil},
+		"chain 1 under chain 2's name": {s1, 14, headerData(t, c2, c0, c1), "key number 2 verifies the entries from seq 14 on, but it is not the key of chain 2 starting at seq 14", nil},
+		// The chain rewritten from its start under its own, true name. The
+		// header holds: what gives the forgery away is the key of the chain
+		// it hides.
+		"chain 1 rewritten from its start": {s1, 5, headerData(t, c1, c0), "", []seal.Key{k0, k1}},
+		"chain 0 rewritten from seq 1":     {s0, 1, asJSON(t, store.SegmentHeader{Chain: &c0}), "", []seal.Key{k0}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := forgeLog(t, tc.seq, tc.state)
+			f.add(entry.KindSegmentHeader, tc.data)
+			f.add(entry.KindHeartbeat, "")
+			f.add(entry.KindHeartbeat, "")
+			r := f.verify(all...)
+			if r.BadMACCount != 0 || r.MACUncheckedFrom != 0 {
+				t.Fatalf("the start state does not seal the forgery: %+v", r)
+			}
+			// With every key supplied the run fails: by the tag, or by the
+			// keys of the chains that are not there.
+			if tc.want != "" {
+				if r.OK() || !strings.Contains(strings.Join(reasons(r), "\n"), tc.want) {
+					t.Fatalf("breaks %q, want one that says %q", reasons(r), tc.want)
+				}
+				return
+			}
+			if !r.OK() || len(r.UnusedRoots) == 0 || !slices.Contains(r.UnusedRoots, 2) {
+				t.Fatalf("every key: OK %v, unused %v, pruned %v; want the hidden chains' keys left over", r.OK(), r.UnusedRoots, r.PrunedRoots)
+			}
+			// This is the old limit of a cut tail and no more: it passes
+			// only for someone who was never given a key of a later chain.
+			if r := f.verify(tc.passesFor...); !r.OK() || len(r.UnusedRoots) != 0 {
+				t.Fatalf("with the keys up to the forged chain: %+v", r)
+			}
+			if r := f.verify(append(slices.Clone(tc.passesFor), k2)...); len(r.UnusedRoots) != 1 {
+				t.Fatalf("with one later key: unused %v", r.UnusedRoots)
+			}
+		})
+	}
 }

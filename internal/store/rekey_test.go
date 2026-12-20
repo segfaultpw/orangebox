@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/leaktest"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
 	"github.com/segfaultpw/orangebox/internal/verify"
@@ -38,7 +40,7 @@ type rekeyLog struct {
 func newRekeyLog(t *testing.T) *rekeyLog {
 	t.Helper()
 	l := &rekeyLog{t: t, dir: t.TempDir(), root: key(0x11), next: key(0x22), now: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)}
-	if err := seal.SaveState(l.path(store.KeyFileName), seal.State{Seq: 1, Key: l.root}); err != nil {
+	if err := store.Seed(l.dir, l.root); err != nil {
 		t.Fatal(err)
 	}
 	return l
@@ -129,7 +131,7 @@ func (l *rekeyLog) crashAt(step int) {
 		}
 		return nil
 	})
-	err := s.Rekey(l.next)
+	err := s.Rekey(store.OfferNext(s, l.next))
 	store.SetRekeyStep(nil)
 	if !errors.Is(err, errCrash) {
 		l.t.Fatalf("Rekey: %v", err)
@@ -260,7 +262,7 @@ func TestRekeyUnfinishedIsRetried(t *testing.T) {
 					})
 					t.Cleanup(func() { _ = os.Chmod(l.dir, 0o750) })
 				}
-				err := s.Rekey(l.next)
+				err := s.Rekey(store.OfferNext(s, l.next))
 				store.SetRekeyStep(nil)
 				if !errors.Is(err, store.ErrRekeyUnfinished) || errors.Is(err, store.ErrRekeyNotStarted) {
 					t.Fatalf("Rekey: %v", err)
@@ -271,7 +273,7 @@ func TestRekeyUnfinishedIsRetried(t *testing.T) {
 				if !present(l.path(store.NextKeyFileName)) {
 					t.Fatal("the side file is gone although its removal failed")
 				}
-				if err := s.Rekey(key(0x44)); !errors.Is(err, store.ErrRekeyNotStarted) {
+				if err := s.Rekey(store.OfferNext(s, key(0x44))); !errors.Is(err, store.ErrRekeyNotStarted) {
 					t.Fatalf("a second rekey with the first unfinished: %v", err)
 				}
 				l.events(s, 1)
@@ -300,10 +302,18 @@ func TestRekeyUnfinishedIsRetried(t *testing.T) {
 						t.Fatal("Close did not finish the rekey")
 					}
 				}
-				// One event came after the rekey, and the append case adds one.
-				after := uint64(1)
-				if how == "append" {
-					after = 2
+				// The new chain's header and one event came after the rekey,
+				// and the append case adds one.
+				after := uint64(2)
+				switch {
+				case how == "append":
+					after = 3
+				case step == "removal":
+					// The directory took no new segment while it was
+					// read-only, and nothing was appended after that: the
+					// chain's own segment is still owed, and only the
+					// event came after the rekey.
+					after = 1
 				}
 				if st := l.keyFile(); st.Seq != rekeySeq+1+after || st.Key != seal.At(l.next, 1+after) {
 					t.Fatalf("key file at seq %d after the retry, want the new chain at %d", st.Seq, rekeySeq+1+after)
@@ -481,7 +491,7 @@ func TestRekeySideFileRecovery(t *testing.T) {
 			}
 			l.events(s, 1)
 			if c.kept {
-				if err := s.Rekey(key(0x33)); !errors.Is(err, store.ErrRekeyNotStarted) {
+				if err := s.Rekey(store.OfferNext(s, key(0x33))); !errors.Is(err, store.ErrRekeyNotStarted) {
 					t.Fatalf("Rekey over a side file that was left in place: %v", err)
 				}
 			}
@@ -555,7 +565,7 @@ func TestRekeyEarlyFailuresAreNotStarted(t *testing.T) {
 		// refuses.
 		chmod(t, l.dir, 0o500)
 		l.now = l.now.Add(24 * time.Hour)
-		err := s.Rekey(l.next)
+		err := s.Rekey(store.OfferNext(s, l.next))
 		chmod(t, l.dir, 0o750)
 		if !errors.Is(err, store.ErrRekeyNotStarted) {
 			t.Fatalf("Rekey with a failed rotation: %v", err)
@@ -567,7 +577,7 @@ func TestRekeyEarlyFailuresAreNotStarted(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Rekey(l.next); !errors.Is(err, store.ErrRekeyNotStarted) {
+	if err := s.Rekey(store.OfferNext(s, l.next)); !errors.Is(err, store.ErrRekeyNotStarted) {
 		t.Fatalf("Rekey on a closed store: %v", err)
 	}
 }
@@ -629,5 +639,53 @@ func (l *rekeyLog) save(st seal.State) {
 	l.t.Helper()
 	if err := seal.SaveState(l.path(store.NextKeyFileName), st); err != nil {
 		l.t.Fatal(err)
+	}
+}
+
+// TestNoRootKeyOnDiskAtAnyStepOfARekey: whichever step of the switch a
+// crash stops, and after the start that repairs it, the files hold neither
+// the new chain's root key nor its tag key, nor those of the first chain.
+// The store is only ever given the seal start state and the tags.
+func TestNoRootKeyOnDiskAtAnyStepOfARekey(t *testing.T) {
+	for step := 1; step <= 4; step++ {
+		t.Run(fmt.Sprintf("step %d", step), func(t *testing.T) {
+			l := newRekeyLog(t)
+			secrets := append(leaktest.Of("first", l.root), leaktest.Of("new", l.next)...)
+			check := func(when string) {
+				t.Helper()
+				found, err := leaktest.InDir(l.dir, secrets...)
+				if err != nil || len(found) > 0 {
+					t.Fatalf("%s: %v\n%s", when, err, strings.Join(found, "\n"))
+				}
+			}
+			check("after init")
+			l.crashAt(step)
+			check("after the crash")
+			s, notes := l.open()
+			noKeyIn(t, notes, l.root, l.next, seal.TagKey(l.root), seal.TagKey(l.next))
+			check("after the start that followed")
+			l.events(s, 2)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			check("after the log went on")
+			// Once the log has gone on, no file holds a chain's seal start
+			// state either.
+			for _, state := range []seal.Key{seal.Start(l.root), seal.Start(l.next)} {
+				ents, err := os.ReadDir(l.dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, ent := range ents {
+					data, err := os.ReadFile(l.path(ent.Name()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Contains(data, state[:]) {
+						t.Fatalf("%s holds a seal start state after the log went on", ent.Name())
+					}
+				}
+			}
+		})
 	}
 }

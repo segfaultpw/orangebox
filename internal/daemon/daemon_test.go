@@ -91,7 +91,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: 1, Key: e.root}); err != nil {
+	if err := store.Seed(e.cfg.StateDir, e.root); err != nil {
 		t.Fatal(err)
 	}
 	e.cfgPath = filepath.Join(base, "config.toml")

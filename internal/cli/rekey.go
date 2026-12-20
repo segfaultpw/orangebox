@@ -82,14 +82,33 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 	if err != nil {
 		return failRead(stderr, dir, err)
 	}
+	// The new chain's tag covers its ordinal and the seq it starts at. The
+	// daemon decides the seq when it writes the rekey entry, so it is given
+	// the tag for each of the next seqs the chain can start at.
+	chains, lastSeq, err := store.Chains(d.readPath())
+	if err != nil {
+		return failRead(stderr, dir, err)
+	}
+	if len(chains) == 0 {
+		return fail(stderr, "the log in %s does not name its key chains, so it cannot verify and a new key would not change that; "+
+			"move the state directory aside and run orangebox init for a new log", dir)
+	}
+	// The new root key stays in this process: the daemon gets the seal
+	// start state and the tags, the owner is shown the root once.
 	next, err := seal.NewRoot()
 	if err != nil {
 		return fail(stderr, "cannot generate a key: %s", rootCause(err))
 	}
+	defer seal.Wipe(&next)
+	offer := store.OfferChain(next, chains[len(chains)-1].Ordinal+1, lastSeq+2, store.OfferWindow).Encode()
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigs)
-	created, err := writeKeyFile(sys, d, daemon.RekeyPendingName, seal.State{Seq: 1, Key: next}, uid, gid)
+	created, err := writeOwned(sys, d, daemon.RekeyPendingName, func(f *os.File) error {
+		_, err := f.WriteAt(offer, 0)
+		return err
+	}, int64(len(offer)), 0o600, uid, gid)
+	clear(offer)
 	if err != nil {
 		return fail(stderr, "cannot write %s: %s; the old key is still in force", pending, keyFileCause(err))
 	}
@@ -301,7 +320,9 @@ func (h *handover) observe(rec store.Record, next seal.Key) bool {
 		if b.Seq != h.nextSeq {
 			return true
 		}
-		h.sealed, h.ok = true, rec.Line.HashOK() && rec.Line.MACOK(next)
+		// The first entry of the new chain is sealed with the seal start
+		// state of its root.
+		h.sealed, h.ok = true, rec.Line.HashOK() && rec.Line.MACOK(seal.Start(next))
 		return false
 	case b.Kind == entry.KindRekey:
 		var data struct {

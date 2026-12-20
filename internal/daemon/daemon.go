@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -42,8 +43,9 @@ const (
 	// fork the chain.
 	LockFileName = "lock"
 	// RekeyPendingName is the file in the state directory where orangebox
-	// rekey leaves the next root key, in the key file format, for the
-	// daemon to take on SIGHUP.
+	// rekey leaves the next key chain for the daemon to take on SIGHUP: a
+	// store.ChainOffer, which holds the chain's seal start state and its
+	// tags. The chain's root key is not in it: the daemon never has one.
 	RekeyPendingName = "rekey.pending"
 	// RuleRekeyRejected is the critical finding recorded when the daemon
 	// does not use a pending key.
@@ -52,9 +54,6 @@ const (
 	// for the daemon to take a key. An older file was left by a rekey that
 	// died, so nobody was shown its key.
 	rekeyPendingMaxAge = 30 * time.Second
-	// pendingBytes is the size of the seal key file format of the pending
-	// key: a four byte magic, the seq and the key.
-	pendingBytes = 4 + 8 + int64(len(seal.Key{}))
 	// syncDelay matches the store's sync batching, so the newest entries
 	// reach the disk this soon after an append even when no more follow.
 	syncDelay = 100 * time.Millisecond
@@ -77,7 +76,7 @@ type Observer interface {
 // inject failures.
 type appender interface {
 	Append(store.Draft) (entry.Body, error)
-	Rekey(seal.Key) error
+	Rekey(store.ChainOffer) error
 	RecordPrune(store.PrunePlan) error
 	TakeNotes() []store.RecoveryNote
 	Sync() error
@@ -126,6 +125,7 @@ type Daemon struct {
 	// peerOf reads a connection's credentials; tests replace it. poke tells
 	// the pipeline that a connection was closed at the cap.
 	ingest   *connCap
+	inflight *byteBudget
 	maxConns atomic.Int64
 	peerOf   func(*net.UnixConn) (*entry.Peer, error)
 	poke     chan struct{}
@@ -184,6 +184,7 @@ func New(cfg config.Config, configPath string) *Daemon {
 		reqs:       make(chan *request),
 		reqsLarge:  make(chan *request),
 		ingest:     newConnCap(connsEvery),
+		inflight:   newByteBudget(inflightBytes),
 		peerOf:     peerCred,
 		poke:       make(chan struct{}, 1),
 		flood:      newFloodMeter(floodEvery),
@@ -589,9 +590,9 @@ func (d *Daemon) takePendingKey() {
 		return
 	}
 	var fi fs.FileInfo
-	var st seal.State
+	var offer store.ChainOffer
 	if err == nil && li.Mode().IsRegular() {
-		fi, st, err = readPending(path)
+		fi, offer, err = readPending(path)
 	}
 	if pendingHook != nil {
 		pendingHook()
@@ -613,13 +614,14 @@ func (d *Daemon) takePendingKey() {
 		err = errors.New("it is not a regular file")
 	}
 	if err == nil {
-		err = checkPending(fi, st)
+		err = checkPending(fi)
 	}
 	if err != nil {
 		d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
 		return
 	}
-	err = d.st.Rekey(st.Key)
+	err = d.st.Rekey(offer)
+	offer.Start = seal.Key{}
 	switch {
 	case errors.Is(err, store.ErrRekeyNotStarted):
 		d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
@@ -676,37 +678,40 @@ func (d *Daemon) storeNotes() {
 	}
 }
 
+// pendingMax is the size of the largest pending key file.
+var pendingMax = store.OfferSize(store.OfferWindow)
+
 // readPending reads the pending key through one descriptor, opened without
 // following a link and without blocking on a FIFO, so what is checked is
 // what is read.
-func readPending(path string) (fs.FileInfo, seal.State, error) {
+func readPending(path string) (fs.FileInfo, store.ChainOffer, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // the pending key in the configured state directory
 	if err != nil {
-		return nil, seal.State{}, fmt.Errorf("it could not be opened: %w", err)
+		return nil, store.ChainOffer{}, fmt.Errorf("it could not be opened: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, seal.State{}, err
+		return nil, store.ChainOffer{}, err
 	}
 	if !fi.Mode().IsRegular() {
-		return fi, seal.State{}, errors.New("it is not a regular file")
+		return fi, store.ChainOffer{}, errors.New("it is not a regular file")
 	}
-	if fi.Size() != pendingBytes {
-		return fi, seal.State{}, fmt.Errorf("it is %d bytes, not %d", fi.Size(), pendingBytes)
+	if fi.Size() > pendingMax {
+		return fi, store.ChainOffer{}, fmt.Errorf("it is %d bytes, more than a key file of orangebox rekey has", fi.Size())
 	}
-	// The descriptor's own link in /proc reopens the same file whatever
-	// happens to its name.
-	st, err := seal.LoadState("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))) //nolint:gosec // descriptors fit in an int
+	data, err := io.ReadAll(io.LimitReader(f, pendingMax+1))
 	if err != nil {
-		return fi, seal.State{}, errors.New("it is not a valid key file")
+		return fi, store.ChainOffer{}, errors.New("it could not be read")
 	}
-	return fi, st, nil
+	offer, err := store.DecodeOffer(data)
+	clear(data)
+	return fi, offer, err
 }
 
-// checkPending confirms that the pending key is what orangebox rekey
-// writes: mode 0600, owned by the daemon's uid, recent, at seq 1.
-func checkPending(fi fs.FileInfo, st seal.State) error {
+// checkPending confirms that the pending key is a file orangebox rekey
+// writes: mode 0600, owned by the daemon's uid, recent.
+func checkPending(fi fs.FileInfo) error {
 	sys, ok := fi.Sys().(*syscall.Stat_t)
 	switch {
 	case fi.Mode().Perm() != 0o600:
@@ -720,8 +725,6 @@ func checkPending(fi fs.FileInfo, st seal.State) error {
 	case time.Since(fi.ModTime()) > rekeyPendingMaxAge:
 		return fmt.Errorf("it was written %s ago, longer than orangebox rekey waits, so nobody was shown its key",
 			time.Since(fi.ModTime()).Round(time.Second))
-	case st.Seq != 1:
-		return fmt.Errorf("it does not hold a root key: it is at seq %d, not 1", st.Seq)
 	}
 	return nil
 }

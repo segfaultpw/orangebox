@@ -1040,11 +1040,15 @@ func newMACChecker(roots []seal.Key, budget uint64) *macChecker {
 	return newRatchet(roots[0], 1, false, &ratchetBudget{left: budget, total: budget})
 }
 
+// newRatchet is the ratchet of the chain whose root key is root and whose
+// first entry is base. It runs from the root's seal start state: the root
+// itself seals nothing.
 func newRatchet(root seal.Key, base uint64, bounded bool, budget *ratchetBudget) *macChecker {
+	start := seal.Start(root)
 	return &macChecker{
 		budget: budget, maxMarks: maxCheckpoints,
-		base: base, cur: root, curSeq: base, next: base, bounded: bounded,
-		every: checkpointEvery, marks: []seal.Key{root},
+		base: base, cur: start, curSeq: base, next: base, bounded: bounded,
+		every: checkpointEvery, marks: []seal.Key{start},
 	}
 }
 

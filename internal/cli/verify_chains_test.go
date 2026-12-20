@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,8 +22,8 @@ func TestVerifyTakesKeysInAnyOrder(t *testing.T) {
 		{seal.EncodeRoot(next), seal.EncodeRoot(next), seal.EncodeRoot(l.root)},
 	} {
 		code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, keys...)}, nil)
-		want := "Key chains:  seq 1 to 3: verified\n             seq 4 to 4: verified\n"
-		if code != 0 || errs != "" || !strings.Contains(out, "Signatures:  OK (4 entries) using ") || !strings.Contains(out, want) {
+		want := "Key chains:  seq 1 to 3: verified\n             seq 4 to 5: verified\n"
+		if code != 0 || errs != "" || !strings.Contains(out, "Signatures:  OK (5 entries) using ") || !strings.Contains(out, want) {
 			t.Fatalf("%d keys, newest first: %d %q\n%s", len(keys), code, errs, out)
 		}
 	}
@@ -40,7 +41,7 @@ func TestVerifyMissingKeyCostsOnlyItsChain(t *testing.T) {
 	for _, want := range []string{
 		"Signatures:  FAILED using key from ",
 		"             entries 1 to 3 do not verify with any key given: either their key is missing, or they were altered.\n",
-		"Key chains:  seq 1 to 3: not verified by any key given\n             seq 4 to 4: verified\n",
+		"Key chains:  seq 1 to 3: not verified by any key given\n             seq 4 to 5: verified\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output lacks %q:\n%s", want, out)
@@ -76,12 +77,20 @@ func lostKeyLog(t *testing.T, noted bool) *testLog {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.st.Rekey(lost); err != nil {
+	if err := l.st.Rekey(store.OfferNext(l.st, lost)); err != nil {
 		t.Fatal(err)
 	}
 	l.close()
-	// The key file is back on the first chain at the rekey entry, as a
-	// crash before the switch leaves it, and the temporary key file is gone.
+	// The new chain's segment is gone, the key file is back on the first
+	// chain at the rekey entry, as a crash before the switch leaves it, and
+	// the temporary key file is gone.
+	segs, err := store.ListSegments(l.dir)
+	if err != nil || len(segs) != 2 {
+		t.Fatalf("segments %v %v", segs, err)
+	}
+	if err := os.Remove(filepath.Join(l.dir, segs[1].Name)); err != nil {
+		t.Fatal(err)
+	}
 	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), seal.State{Seq: 3, Key: seal.At(l.root, 3)}); err != nil {
 		t.Fatal(err)
 	}
