@@ -36,6 +36,9 @@ commands:
                  if rekey is killed after writing <state_dir>/rekey.pending,
                  wait 30 seconds before reloading orangeboxd, which then
                  discards the file, or remove the file and run rekey again
+  notify         show findings as desktop notifications, as the user service
+                 orangebox-notify does; reconnects when the daemon restarts
+                 [--socket <path>] [--min-severity <level>] [--config <path>]
   hook --harness <name> [--socket <path>]
                  send one hook event from stdin to orangeboxd; always exits 0
                  and prints nothing
@@ -84,6 +87,8 @@ func MainWith(args []string, stdin io.Reader, stdout, stderr io.Writer, sys Syst
 		return runInit(rest, sys, stdout, stderr)
 	case "rekey":
 		return runRekey(rest, sys, stdout, stderr)
+	case "notify":
+		return runNotify(rest, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "orangebox %s\n", version.String())
 		return 0

@@ -173,6 +173,9 @@ func (i *Instance) Launch(cmd *exec.Cmd) {
 	before := len(i.rulesLoads())
 	i.stderr = &syncBuffer{}
 	cmd.Stdout, cmd.Stderr = i.stderr, i.stderr
+	// The daemon watches logind on a system bus that is not there, so no
+	// test depends on or listens to the machine's own bus.
+	cmd.Env = append(cmd.Environ(), "DBUS_SYSTEM_BUS_ADDRESS=unix:path="+filepath.Join(i.RunDir, "no-system-bus"))
 	if err := cmd.Start(); err != nil {
 		i.t.Fatal(err)
 	}

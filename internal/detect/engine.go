@@ -433,6 +433,7 @@ func BuiltinRules() []RuleInfo {
 		{"rekey-completed", Low, "At start a rekey interrupted after its entry was written was finished; the new key seals the entries after it."},
 		{"rekey-abandoned", Low, "At start a rekey interrupted before its entry was written was undone; the old key stays in force."},
 		{"rekey-incomplete", Critical, "A rekey's temporary key file could not be used or removed, or a rekey entry's key is missing; the message says what needs a person."},
+		{"alert-subscribers-full", High, "A subscriber to the alert stream was refused because its uid, or the stream, had no slot left; the desktop notifier may be shut out."},
 	}
 }
 

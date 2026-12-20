@@ -25,6 +25,9 @@ func (d *Daemon) process(r *request) {
 	dr, ev, wrapped := d.draft(r)
 	b, ok := d.append(dr)
 	close(r.done)
+	if ok {
+		d.remember(b.Seq, &ev)
+	}
 	if !ok || len(d.observers) == 0 {
 		return
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -170,6 +171,14 @@ func (c Config) validate() error {
 	} {
 		if !slices.Contains(Severities, p.val) {
 			return fmt.Errorf("%s must be one of %s, got %q", p.key, strings.Join(Severities, ", "), p.val)
+		}
+	}
+	if c.Webhook.URL != "" {
+		// The URL is left out of the message: config errors are recorded in
+		// the log, and webhook URLs often carry a token.
+		u, err := url.Parse(c.Webhook.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errors.New("webhook.url must be an http or https URL with a host")
 		}
 	}
 	return nil
