@@ -92,6 +92,17 @@ func (f *forged) add(kind entry.Kind, data string, next ...seal.Key) uint64 {
 	return body.Seq
 }
 
+// pruned appends the prune entry that accounts for a log whose first header
+// names gone.jsonl before it, as headerData makes them: retention leaves
+// one, and so does a forger who holds a key state.
+func (f *forged) pruned() uint64 {
+	f.t.Helper()
+	return f.add(entry.KindPrune, asJSON(f.t, store.PruneData{
+		Cutoff:   "2026-12-01T00:00:00.000000000Z",
+		Segments: []store.PrunedSegment{{Name: "gone.jsonl", FirstSeq: 1, LastSeq: 1}},
+	}))
+}
+
 func (f *forged) verify(roots ...seal.Key) Report {
 	f.t.Helper()
 	r, err := Run(Options{Dir: f.dir, Roots: keytest.Held(f.dir, roots...), Now: func() time.Time { return f.now }})
@@ -111,7 +122,7 @@ func TestFirstHeaderNamesTheChainTheLogStartsIn(t *testing.T) {
 	f := forgeLog(t, 50, seal.At(second, 11))
 	f.add(entry.KindSegmentHeader, headerData(t, c1, c0))
 	f.add(entry.KindHeartbeat, "")
-	f.add(entry.KindHeartbeat, "")
+	f.pruned()
 
 	r := f.verify(second)
 	if !r.OK() || r.FirstSeq != 50 || r.FirstChain != c1 || !slices.Equal(r.EarlierChains, []store.ChainRef{c0}) || len(r.UnusedRoots) != 0 || len(r.PrunedRoots) != 0 {
@@ -254,7 +265,7 @@ func TestStaleKeyStateCannotPassForThePresent(t *testing.T) {
 			f := forgeLog(t, 9, stolen)
 			f.add(entry.KindSegmentHeader, tc.data)
 			f.add(entry.KindHeartbeat, "")
-			f.add(entry.KindHeartbeat, "")
+			f.pruned()
 			r := f.verify(all...)
 			// Chain 2's key seals nothing here. It finds a place only as
 			// the pruned chain 2 it is, which takes a present chain of a
@@ -629,7 +640,11 @@ func TestSealStartStateCannotRelabelOrHide(t *testing.T) {
 			f := forgeLog(t, tc.seq, tc.state)
 			f.add(entry.KindSegmentHeader, tc.data)
 			f.add(entry.KindHeartbeat, "")
-			f.add(entry.KindHeartbeat, "")
+			if tc.seq > 1 {
+				f.pruned()
+			} else {
+				f.add(entry.KindHeartbeat, "")
+			}
 			r := f.verify(all...)
 			// A header that breaks the rule of seq 1 is not used at all, so
 			// nothing is checked under it.

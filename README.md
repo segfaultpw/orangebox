@@ -387,7 +387,11 @@ segments older than that, at start and every six hours, after writing a
 log shows where the history starts and the newest prune entry, and accepts
 the keys of chains that were pruned away, which it recognizes by the tag
 the log keeps for each chain ("key number N is the key of chain K, which
-was pruned"), so you can go on giving it every key you hold. If retention
+was pruned"), so you can go on giving it every key you hold. Deleting
+segment files by hand is not pruning: `verify` fails on a log that starts
+after its first entry unless a `prune` entry in it lists the segment that
+came before ("History: starts at seq N (earlier entries are missing)"). If
+retention
 meets a segment whose age it cannot tell, it stops there and raises
 `retention-stalled`; the log then grows past `retention_days` until that
 segment has been looked at.

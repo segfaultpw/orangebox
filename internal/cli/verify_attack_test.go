@@ -213,16 +213,21 @@ func TestVerifyPrunedAndCutLogs(t *testing.T) {
 
 // TestVerifySegmentsDeletedWithoutAPrune: whoever can delete files can
 // delete the oldest segments, which looks like retention without its prune
-// entry. That passes, and the report says where the history starts.
+// entry. That fails, with or without keys, and the report says where the
+// history starts.
 func TestVerifySegmentsDeletedWithoutAPrune(t *testing.T) {
 	w := days(t, 6, 2, 4)
 	w.close()
 	s := w.segs()
 	w.remove(s[0], s[1], s[2])
 	k := w.keys
-	expect(t, "every key", w.dir, k, 0, []string{"History:     starts at seq ", "(earlier entries were pruned or are missing)", keyOf(1, 0)}, []string{nothing})
-	expect(t, "the keys of what is left", w.dir, k[1:], 0, nil, []string{pruned})
-	expect(t, "no key", w.dir, nil, 0, []string{"Signatures:  not checked"}, nil)
+	// Removing files takes no key, and what is left starts with a sealed
+	// header like a pruned log does: only the prune entry retention writes
+	// tells the two apart.
+	unaccounted := []string{"Hash chain:  FAILED (1 break", "after " + s[2] + ", which no prune entry in the log lists", "History:     starts at seq ", "(earlier entries are missing)"}
+	expect(t, "every key", w.dir, k, 1, append([]string{keyOf(1, 0)}, unaccounted...), []string{nothing})
+	expect(t, "the keys of what is left", w.dir, k[1:], 1, unaccounted, []string{pruned})
+	expect(t, "no key", w.dir, nil, 1, append([]string{"Signatures:  not checked"}, unaccounted...), nil)
 
 	// Within a segment nothing can go: the first line left must be a header.
 	first := filepath.Join(w.dir, w.segs()[0])
@@ -389,6 +394,15 @@ type forged struct {
 
 func forgedHeader(prevSegment string, chain store.ChainRef, earlier ...store.ChainRef) forged {
 	return forged{entry.KindSegmentHeader, store.SegmentHeader{PrevSegment: prevSegment, Chain: &chain, Earlier: earlier}}
+}
+
+// forgedPrune is the prune entry that accounts for a log whose first
+// header names segment before it.
+func forgedPrune(segment string) forged {
+	return forged{entry.KindPrune, store.PruneData{
+		Cutoff:   "2026-11-20T00:00:00.000000000Z",
+		Segments: []store.PrunedSegment{{Name: segment, FirstSeq: 1, LastSeq: 1}},
+	}}
 }
 
 func forgedEvents(n int) []forged {
@@ -600,7 +614,7 @@ func TestVerifyHolderOfASealStartState(t *testing.T) {
 		},
 		"B5: S1 presents chain 1 at another start, as a pruned log": {
 			func(t *testing.T, dir string) {
-				forgeSegment(t, dir, moved, s1, "", append([]forged{forgedHeader("", store.ChainRef{Ordinal: 1, Start: moved, Tag: c1.Tag}, c0)}, forgedEvents(6)...))
+				forgeSegment(t, dir, moved, s1, "", append([]forged{forgedHeader("gone.jsonl", store.ChainRef{Ordinal: 1, Start: moved, Tag: c1.Tag}, c0), forgedPrune("gone.jsonl")}, forgedEvents(5)...))
 			},
 			[]result{
 				{"every key", all, 1, []string{sigFailed, leftOver(3)}},
@@ -661,7 +675,7 @@ func TestVerifyHolderOfASealStartState(t *testing.T) {
 		// state rewrites it like any state of the chain in force does.
 		"the limit: S2 rewrites the newest chain at another start": {
 			func(t *testing.T, dir string) {
-				forgeSegment(t, dir, c2.Start+3, s2, "", append([]forged{forgedHeader("", store.ChainRef{Ordinal: 2, Start: c2.Start + 3, Tag: c2.Tag}, c0, c1)}, forgedEvents(6)...))
+				forgeSegment(t, dir, c2.Start+3, s2, "", append([]forged{forgedHeader("gone.jsonl", store.ChainRef{Ordinal: 2, Start: c2.Start + 3, Tag: c2.Tag}, c0, c1), forgedPrune("gone.jsonl")}, forgedEvents(5)...))
 			},
 			[]result{{"every key", all, 0, []string{sigOK, keyOf(1, 0), keyOf(2, 1)}}},
 		},

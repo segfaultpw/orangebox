@@ -177,7 +177,7 @@ func TestPruneThenVerify(t *testing.T) {
 		t.Fatalf("verify with every key: exit %d\n%s%s", all.Code, all.Stdout, all.Stderr)
 	}
 	for _, want := range []string{
-		fmt.Sprintf("History:     starts at seq %d (earlier entries were pruned or are missing)\n", first.Body.Seq),
+		fmt.Sprintf("History:     starts at seq %d (earlier entries were pruned)\n", first.Body.Seq),
 		"Signatures:  OK (",
 		" using 2 keys from ",
 		"\n             key number 1 is the key of chain 0, which was pruned\n",

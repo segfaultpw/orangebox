@@ -178,7 +178,14 @@ func TestVerifyNoticeAndMaxRatchet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beat, err := entry.Seal(entry.Body{Seq: first + 1, TS: "2026-12-19T14:02:12.000000000Z", Prev: header.Hash, Kind: entry.KindHeartbeat}, root)
+	pruneData, err := json.Marshal(store.PruneData{
+		Cutoff:   "2026-12-19T00:00:00.000000000Z",
+		Segments: []store.PrunedSegment{{Name: "20261218-000000000001.jsonl", FirstSeq: 1, LastSeq: first - 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beat, err := entry.Seal(entry.Body{Seq: first + 1, TS: "2026-12-19T14:02:12.000000000Z", Prev: header.Hash, Kind: entry.KindPrune, Data: pruneData}, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +199,7 @@ func TestVerifyNoticeAndMaxRatchet(t *testing.T) {
 		t.Fatalf("notice: %d %q", code, errs)
 	}
 	if !strings.Contains(out, "Signatures:  FAILED using key from ") || !strings.Contains(out, "MaxRatchet budget of 5") ||
-		!strings.Contains(out, "History:     starts at seq 10,000,001 (earlier entries were pruned or are missing)") {
+		!strings.Contains(out, "History:     starts at seq 10,000,001 (earlier entries were pruned)") {
 		t.Fatalf("budget: \n%s", out)
 	}
 	code, _, errs = runMain([]string{"verify", "--dir", dir, "--no-key"}, nil)
@@ -407,7 +414,7 @@ func TestVerifyPrunedLog(t *testing.T) {
 		t.Fatalf("every key: %d %q\n%s", code, errs, out)
 	}
 	for _, want := range []string{
-		"History:     starts at seq 7 (earlier entries were pruned or are missing)\n" +
+		"History:     starts at seq 7 (earlier entries were pruned)\n" +
 			"             the newest prune entry, seq 12, removed entries 1 to 6, older than 2026-12-21T00:00:00.000000000Z\n",
 		"Signatures:  OK (6 entries) using 2 keys from ",
 		"\n             key number 1 is the key of chain 0, which was pruned\n",

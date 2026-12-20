@@ -279,8 +279,11 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 	}
 	if rep.FirstSeq > 0 {
 		h := "starts at seq " + thousands(rep.FirstSeq)
-		if rep.FirstSeq > 1 {
-			h += " (earlier entries were pruned or are missing)"
+		switch {
+		case rep.StartPruned:
+			h += " (earlier entries were pruned)"
+		case rep.FirstSeq > 1:
+			h += " (earlier entries are missing)"
 		}
 		line("History:", h)
 		if p := rep.LastPrune; p != nil {

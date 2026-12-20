@@ -2,6 +2,7 @@ package verify
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -54,14 +55,16 @@ func newLog(t *testing.T, segmentMaxBytes int64) *testLog {
 }
 
 // prunedAt is a log pruned up to first: its first entry is a segment
-// header at first, in the chain of root, and four more entries follow.
+// header at first, in the chain of root, and four more entries follow, the
+// last of them the prune entry.
 func prunedAt(t *testing.T, root seal.Key, first uint64) *forged {
 	t.Helper()
 	f := forgeLog(t, first, seal.At(root, first))
 	f.add(entry.KindSegmentHeader, headerData(t, ref(root, 0, 1)))
-	for range 4 {
+	for range 3 {
 		f.add(entry.KindHeartbeat, "")
 	}
+	f.pruned()
 	return f
 }
 
@@ -284,7 +287,11 @@ func TestBackwardsClockIsNotAGapOrBreak(t *testing.T) {
 	}
 }
 
-func TestPrunedPrefixVerifiesFromFirstPresentSeq(t *testing.T) {
+// TestSegmentsRemovedWithoutAPruneEntryFail: every segment starts with a
+// sealed header, so removing the oldest files, which takes no key, leaves a
+// log that starts like a pruned one. Retention records what it removes, and
+// a log that starts late with no such record does not pass.
+func TestSegmentsRemovedWithoutAPruneEntryFail(t *testing.T) {
 	l := newLog(t, 700)
 	l.events(25)
 	l.close()
@@ -299,19 +306,45 @@ func TestPrunedPrefixVerifiesFromFirstPresentSeq(t *testing.T) {
 		}
 	}
 	first := records(t, l.dir)[0].Body
-	if first.Seq < 3 {
-		t.Fatalf("first present seq = %d; test needs a pruned prefix", first.Seq)
+	want := fmt.Sprintf("the log starts at seq %d in %s, after %s, which no prune entry in the log lists", first.Seq, filepath.Base(segs[2]), filepath.Base(segs[1]))
+	for name, r := range map[string]Report{"with the key": l.verify(l.root), "without a key": l.verify()} {
+		if r.OK() || r.BreakCount != 1 || r.ChainBreakSeq != first.Seq || !strings.Contains(r.ChainBreak, want) {
+			t.Fatalf("%s: OK %v, breaks %q, want one that says %q", name, r.OK(), reasons(r), want)
+		}
+		if r.FirstSeq != first.Seq || !r.FirstTS.Equal(ts(t, first)) {
+			t.Fatalf("%s: history starts at seq %d %v, want %d %s", name, r.FirstSeq, r.FirstTS, first.Seq, first.TS)
+		}
 	}
+}
 
-	r := l.verify(l.root)
-	if !r.OK() {
-		t.Fatalf("pruned log does not verify: %+v", r)
+// TestPrunedPrefixVerifiesFromFirstPresentSeq: what retention removes is
+// accounted for, also once the segment that held its prune entry is itself
+// pruned.
+func TestPrunedPrefixVerifiesFromFirstPresentSeq(t *testing.T) {
+	l := newLog(t, 0)
+	prune := func() {
+		t.Helper()
+		l.events(5)
+		l.nextDay()
+		l.events(5)
+		if removed, err := l.s.Prune(l.clk.Now().Add(-time.Hour)); err != nil || len(removed) == 0 {
+			t.Fatalf("prune removed %v: %v", removed, err)
+		}
 	}
-	assertChainOK(t, r)
-	assertMACsOK(t, r)
-	if r.FirstSeq != first.Seq || !r.FirstTS.Equal(ts(t, first)) {
-		t.Fatalf("history starts at seq %d %v, want %d %s", r.FirstSeq, r.FirstTS, first.Seq, first.TS)
+	for round := range 3 {
+		prune()
+		first := records(t, l.dir)[0].Body
+		r := l.verify(l.root)
+		if !r.OK() || r.LastPrune == nil {
+			t.Fatalf("round %d: pruned log does not verify: breaks %q, last prune %v", round, reasons(r), r.LastPrune)
+		}
+		assertChainOK(t, r)
+		assertMACsOK(t, r)
+		if first.Seq < 3 || r.FirstSeq != first.Seq || !r.FirstTS.Equal(ts(t, first)) {
+			t.Fatalf("round %d: history starts at seq %d %v, want %d %s, past seq 2", round, r.FirstSeq, r.FirstTS, first.Seq, first.TS)
+		}
 	}
+	l.close()
 }
 
 func TestRekeyedLogNeedsBothRoots(t *testing.T) {

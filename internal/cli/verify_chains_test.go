@@ -218,12 +218,12 @@ func TestWriteVerifyKeyChains(t *testing.T) {
 	// Keys of chains that were pruned are named, and fail nothing.
 	buf.Reset()
 	pruned := verify.Report{
-		Entries: 9, FirstSeq: 40, ChainOK: true, MACChecked: true, MACOK: true, KeyChainCount: 1, LastTS: t0,
+		Entries: 9, FirstSeq: 40, StartPruned: true, ChainOK: true, MACChecked: true, MACOK: true, KeyChainCount: 1, LastTS: t0,
 		PrunedRoots: []verify.PrunedRoot{{Root: 0, Chain: 0}, {Root: 2, Chain: 1}},
 		LastPrune:   &verify.Prune{Seq: 44, FirstSeq: 1, LastSeq: 39, Cutoff: "2026-12-12T08:00:00.000000000Z"},
 	}
 	if code := writeVerify(&buf, pruned, "3 keys from k", time.UTC, nil); code != 0 ||
-		!strings.Contains(buf.String(), "History:     starts at seq 40 (earlier entries were pruned or are missing)\n"+
+		!strings.Contains(buf.String(), "History:     starts at seq 40 (earlier entries were pruned)\n"+
 			"             the newest prune entry, seq 44, removed entries 1 to 39, older than 2026-12-12T08:00:00.000000000Z\n"+
 			"Signatures:  OK (9 entries) using 3 keys from k\n"+
 			"             key number 1 is the key of chain 0, which was pruned\n"+

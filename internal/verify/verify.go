@@ -171,6 +171,11 @@ type Report struct {
 	// when that header is not usable, which is a chain break.
 	FirstChain    store.ChainRef
 	EarlierChains []store.ChainRef
+	// StartPruned says a prune entry in the log lists the segment that the
+	// log's first segment header names as the one before it: retention
+	// removed the entries before FirstSeq. A log that starts after seq 1,
+	// or after another segment, without one is a chain break.
+	StartPruned bool
 	// LastPrune is the newest prune entry, or nil.
 	LastPrune       *Prune
 	FirstTS, LastTS time.Time
@@ -269,6 +274,7 @@ func Run(o Options) (Report, error) {
 			v.entry(rec)
 		}
 	}
+	v.accountForStart()
 	if v.r.MACChecked {
 		if v.mac != nil {
 			v.mac.finish()
@@ -308,6 +314,12 @@ type verifier struct {
 	maxTS    time.Time
 	timeSeq  uint64
 	timeKind entry.Kind
+
+	// startSeg is the segment the history starts in and startPrev the
+	// segment its header names as the one before it, when that header is
+	// usable.
+	startSeg, startPrev string
+	startKnown          bool
 }
 
 func (v *verifier) entry(rec store.Record) {
@@ -385,6 +397,7 @@ func (v *verifier) start(rec store.Record) {
 			break
 		}
 		chain = h.Chain
+		v.startSeg, v.startPrev, v.startKnown = rec.Segment, h.PrevSegment, true
 		v.r.FirstChain, v.r.EarlierChains = *h.Chain, h.Earlier
 		v.hdr = headerCheck{known: true, chain: *h.Chain, earlier: h.Earlier}
 	}
@@ -403,8 +416,31 @@ func (v *verifier) prune(rec store.Record) {
 	p := &Prune{Seq: rec.Body.Seq, Cutoff: d.Cutoff, FirstSeq: d.Segments[0].FirstSeq}
 	for _, sg := range d.Segments {
 		p.FirstSeq, p.LastSeq = min(p.FirstSeq, sg.FirstSeq), max(p.LastSeq, sg.LastSeq)
+		if v.startKnown && v.startPrev != "" && sg.Name == v.startPrev {
+			v.r.StartPruned = true
+		}
 	}
 	v.r.LastPrune = p
+}
+
+// accountForStart checks that a history which does not start at the first
+// entry ever written was cut by retention. Retention writes and syncs a
+// prune entry that lists the segments it is about to remove, in a segment
+// it leaves, and each later run lists the segment that held the entry of
+// the one before; so the log always holds a prune entry that lists the
+// segment its first header names as the one before it. Every segment starts
+// with a sealed header, so without this check removing the oldest files,
+// which takes no key, would leave a log that passes.
+func (v *verifier) accountForStart() {
+	if !v.startKnown || v.r.StartPruned || (v.r.FirstSeq == 1 && v.startPrev == "") {
+		return
+	}
+	before := "which names no segment before its own"
+	if v.startPrev != "" {
+		before = fmt.Sprintf("after %s, which no prune entry in the log lists", v.startPrev)
+	}
+	v.chainBreak(v.r.FirstSeq, fmt.Sprintf("the log starts at seq %d in %s, %s: retention records the segments it removes before it removes them, so the entries before seq %d were removed some other way",
+		v.r.FirstSeq, v.startSeg, before, v.r.FirstSeq))
 }
 
 func validTag(tag string) bool {

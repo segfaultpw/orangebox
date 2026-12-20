@@ -248,7 +248,7 @@ It can:
   holding the current key state cannot be told apart from a legitimate
   one. In the extreme it deletes everything before the current entry and
   writes a first header that copies the real chain list (the tags are
-  public): `verify` passes, shows "History: starts at seq N" and names
+  public) and a prune entry for what it removed: `verify` passes, shows "History: starts at seq N" and names
   your older keys as the keys of pruned chains. Only comparing where the
   history starts with your retention setting catches it; `orangebox
   status` shows the setting and the date of the oldest segment, and
@@ -323,7 +323,13 @@ cannot read the log or subscribe to the alert stream.
   name their chains consistently (chain 0 and only chain 0 starts at seq
   1, a rekey names the next chain number and starts it at the next seq, a
   header names the chain of the header before it or one a rekey started
-  since); where history starts and the newest prune entry; the time of the
+  since); where history starts and the newest prune entry, and that a log
+  which does not start at seq 1 holds a prune entry listing the segment
+  its first header names as the one before it (deleting the oldest segment
+  files takes no key, and leaves a log that starts with a sealed header
+  like a pruned one; without the prune entry `verify` fails with "the log
+  starts at seq N in S, after P, which no prune entry in the log lists");
+  the time of the
   last entry; every gap longer than three heartbeats (three minutes by
   default), labelled clean when the daemon stopped or the machine
   suspended before it, and unclean otherwise (a crash, a power loss, a

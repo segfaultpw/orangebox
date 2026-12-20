@@ -36,7 +36,7 @@ func TestLeakedRootCannotSealALaterChain(t *testing.T) {
 			f := forgeLog(t, 40, seal.Start(k0))
 			f.add(entry.KindSegmentHeader, headerData(t, ref(k0, 2, 40), chain0, realChain1))
 			f.add(entry.KindEvent, "")
-			f.add(entry.KindEvent, "")
+			f.pruned()
 			for order, roots := range map[string][]seal.Root{
 				"oldest first": {{Key: k0}, {Key: k1, Chain: 1}},
 				"newest first": {{Key: k1, Chain: 1}, {Key: k0}},
@@ -101,7 +101,7 @@ func TestRootHeldForAnotherChain(t *testing.T) {
 	k0, k1 := testRoot(0x11), testRoot(0x33)
 	f := forgeLog(t, 5, seal.Start(k1))
 	f.add(entry.KindSegmentHeader, headerData(t, ref(k1, 1, 5), ref(k0, 0, 1)))
-	f.add(entry.KindEvent, "")
+	f.pruned()
 	if r := f.run(seal.Root{Key: k1, Chain: 1}, seal.Root{Key: k0}); !r.OK() || len(r.UnusedRoots) != 0 || len(r.PrunedRoots) != 1 {
 		t.Fatalf("a pruned chain's key held for it: OK %v, breaks %v, unused %v, pruned %v", r.OK(), reasons(r), r.UnusedRoots, r.PrunedRoots)
 	}
@@ -109,7 +109,7 @@ func TestRootHeldForAnotherChain(t *testing.T) {
 	// is not held for, it is no pruned chain's key.
 	g := forgeLog(t, 9, seal.Start(k1))
 	g.add(entry.KindSegmentHeader, headerData(t, ref(k1, 2, 9), ref(k0, 0, 1), ref(k0, 1, 5)))
-	g.add(entry.KindEvent, "")
+	g.pruned()
 	third := testRoot(0x44)
 	if r := g.run(seal.Root{Key: k1, Chain: 2}, seal.Root{Key: k0}, seal.Root{Key: third, Chain: 1}); len(r.UnusedRoots) != 1 || r.UnusedRoots[0] != 2 || len(r.PrunedRoots) != 1 || r.PrunedRoots[0].Chain != 0 {
 		t.Fatalf("unused %v, pruned %v; want the key held for chain 1 left over", r.UnusedRoots, r.PrunedRoots)

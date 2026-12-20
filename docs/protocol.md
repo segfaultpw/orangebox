@@ -412,7 +412,11 @@ other than events carry their details in `data`:
 - `prune`: one entry per prune, written and synced before any segment is
   removed. `cutoff` is the time the segments were older than, and
   `segments` lists them oldest first, with the lowest and highest seq of
-  each.
+  each. The entry is in a segment the prune leaves, and a later prune that
+  removes that segment lists it in turn, so a pruned log always holds a
+  `prune` entry that lists the segment its first header names in
+  `prev_segment`. `verify` requires it of every log that does not start at
+  seq 1.
 - `refused`: `count` entries the store could not write between the times
   `from` and `to`, `events` of them events whose hooks were acknowledged.
 
