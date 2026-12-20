@@ -3,6 +3,7 @@ package detect
 import (
 	"path"
 	"strings"
+	"time"
 )
 
 // catState is what the category rules know while they read the pipelines
@@ -16,10 +17,19 @@ type catState struct {
 	vars map[string]string
 	// loops holds the word lists of the for loops seen so far.
 	loops map[string]loopWords
-	// eithers holds, for a variable that the last stage of a pipeline set,
-	// what else it may be: the shell that reads the command is not known,
-	// see either.
-	eithers map[string][]altValue
+	// bash and bashLoops hold the variables and loop variables that have
+	// two values, because the shell that reads the command is not known:
+	// bash runs the last stage of a pipeline in a subshell and zsh in the
+	// shell itself. vars and loops hold what they are in zsh, these what
+	// they are in bash; a variable that is the same in both is in neither.
+	// A pipeline that refers to one is read once as each shell reads it,
+	// see readings.
+	bash      map[string]altValue
+	bashLoops map[string]loopAlt
+	// feeds is the Script's, and fedLines counts the lines read took from
+	// each.
+	feeds    map[int]Cmd
+	fedLines map[int]int
 	// shells holds the subshells the pipeline being read stands in, the
 	// outermost first, each with what it has set over vars and loops:
 	// that is put back when it ends, see enter. owners and ends are the
@@ -176,28 +186,50 @@ type shellVars struct {
 	undo []varUndo
 }
 
-// maxEither bounds the other values a variable is read as having after
-// last pipeline stages set it; the most recent are kept.
-const maxEither = 3
-
-// altValue is a value a variable may have instead of the one in vars; set
-// is false for a variable that may have none.
+// altValue is the value of a variable in one reading; set is false for a
+// variable that has none, or one that is not known.
 type altValue struct {
 	val string
 	set bool
 }
 
-// varUndo is the value a variable, or with loop a loop variable, had
-// before a subshell set it; had is false when it had none.
+// loopAlt is the words of a loop variable in one reading; set is false for
+// a variable no loop has set.
+type loopAlt struct {
+	words loopWords
+	set   bool
+}
+
+func (a loopAlt) same(b loopAlt) bool {
+	if a.set != b.set || len(a.words.items) != len(b.words.items) {
+		return false
+	}
+	for i, it := range a.words.items {
+		if it != b.words.items[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// What a varUndo holds.
+const (
+	undoVar uint8 = iota
+	undoLoop
+	undoBash
+	undoBashLoop
+)
+
+// varUndo is what one of vars, loops, bash or bashLoops held for a name
+// before a subshell changed it; had is false when it held nothing.
 type varUndo struct {
+	kind  uint8
 	name  string
-	loop  bool
 	had   bool
 	val   string
 	words loopWords
-	// either marks the other values of the variable, alts, as they were.
-	either bool
-	alts   []altValue
+	alt   altValue
+	lalt  loopAlt
 }
 
 // late reports that the time of the event is up, see clock; the caller
@@ -212,7 +244,7 @@ func (cs *catState) late() bool {
 
 // place gives cs the scopes of s, which its pipelines are then read in.
 func (cs *catState) place(s Script) {
-	cs.parents, cs.seeds, cs.owners, cs.ends, cs.tails = s.parents, s.seeds, s.owners, s.ends, s.tails
+	cs.parents, cs.seeds, cs.owners, cs.ends, cs.tails, cs.feeds = s.parents, s.seeds, s.owners, s.ends, s.tails, s.feeds
 }
 
 // enter brings cs.shells in line with the scope of the pipeline about to
@@ -234,19 +266,23 @@ func (cs *catState) enter(scope int) {
 		ended := *top
 		cs.shells = cs.shells[:n-1]
 		if ended.tail {
-			cs.endTail(ended.undo)
+			cs.endTail(ended)
 			continue
 		}
 		for i := len(ended.undo) - 1; i >= 0; i-- {
 			u := &ended.undo[i]
 			switch {
-			case u.either && u.had:
-				cs.eithers[u.name] = u.alts
-			case u.either:
-				delete(cs.eithers, u.name)
-			case u.loop && u.had:
+			case u.kind == undoBash && u.had:
+				cs.bash[u.name] = u.alt
+			case u.kind == undoBash:
+				delete(cs.bash, u.name)
+			case u.kind == undoBashLoop && u.had:
+				cs.bashLoops[u.name] = u.lalt
+			case u.kind == undoBashLoop:
+				delete(cs.bashLoops, u.name)
+			case u.kind == undoLoop && u.had:
 				cs.loops[u.name] = u.words
-			case u.loop:
+			case u.kind == undoLoop:
 				delete(cs.loops, u.name)
 			case u.had:
 				cs.vars[u.name] = u.val
@@ -276,143 +312,327 @@ func (cs *catState) enter(scope int) {
 	}
 }
 
-// endTail ends a last pipeline stage that set variables, undo holding the
-// values they had before, in the order they were set. Zsh ran the stage
-// in the shell itself, so the values it set stay; bash ran it in a
-// subshell, so each variable may also still be what it was before.
-func (cs *catState) endTail(undo []varUndo) {
-	var seen map[string]bool
-	for i := range undo {
-		u := &undo[i]
-		if u.loop || u.either || seen[u.name] {
-			continue
+// endTail ends a compound command that was the last stage of a pipeline.
+// Zsh ran it in the shell itself, so what it set stays in vars and loops.
+// Bash ran it
+// in a subshell, so in bash every variable it set is what it was before:
+// the value bash had for it if it had two already, which no number of
+// last stages changes, and else the value it had.
+func (cs *catState) endTail(ended shellVars) {
+	// The first note of each kind for a name is what it held when the
+	// stage began.
+	type before struct {
+		value, bash, loop, bashLoop *varUndo
+	}
+	var first map[string]*before
+	var order []string
+	for i := range ended.undo {
+		u := &ended.undo[i]
+		if first == nil {
+			first = map[string]*before{}
 		}
-		if seen == nil {
-			seen = map[string]bool{}
+		b := first[u.name]
+		if b == nil {
+			b = &before{}
+			first[u.name] = b
+			order = append(order, u.name)
 		}
-		seen[u.name] = true
-		cs.either(u.name, u.val, u.had)
+		switch {
+		case u.kind == undoVar && b.value == nil:
+			b.value = u
+		case u.kind == undoBash && b.bash == nil:
+			b.bash = u
+		case u.kind == undoLoop && b.loop == nil:
+			b.loop = u
+		case u.kind == undoBashLoop && b.bashLoop == nil:
+			b.bashLoop = u
+		}
+	}
+	for _, name := range order {
+		b := first[name]
+		switch {
+		case b.bash != nil && b.bash.had:
+			cs.setBash(name, b.bash.alt)
+		case b.value != nil:
+			cs.setBash(name, altValue{b.value.val, b.value.had})
+		}
+		switch {
+		case b.bashLoop != nil && b.bashLoop.had:
+			cs.setBashLoop(len(cs.shells)-1, name, b.bashLoop.lalt)
+		case b.loop != nil:
+			cs.setBashLoop(len(cs.shells)-1, name, loopAlt{b.loop.words, b.loop.had})
+		}
 	}
 }
 
-// either records that the variable name, just set by the last stage of a
-// pipeline, may also still be what it was before: old if had says it had
-// a value, and none otherwise. A pipeline that refers to the variable is
-// then read once with each of its values, see pipeline, and the rules keep
-// the most severe of what they find.
-func (cs *catState) either(name, old string, had bool) {
-	if cur, set := cs.vars[name]; set == had && cur == old {
+// setBash records what the variable name is in bash, which vars does not
+// say: nothing, when that is what vars holds.
+func (cs *catState) setBash(name string, alt altValue) {
+	cur, set := cs.vars[name]
+	old, had := cs.bash[name]
+	same := alt == altValue{cur, set} || !alt.set && !set
+	if same && !had || !same && had && old == alt {
 		return
 	}
-	prev := cs.eithers[name]
-	alt := altValue{val: old, set: had}
-	for _, a := range prev {
-		if a == alt {
-			return
-		}
-	}
-	alts := append(append([]altValue(nil), prev...), alt)
-	if len(alts) > maxEither {
-		alts = alts[len(alts)-maxEither:]
-	}
-	cs.saveEither(name)
-	if cs.eithers == nil {
-		cs.eithers = map[string][]altValue{}
-	}
-	cs.eithers[name] = alts
-}
-
-// saveEither notes the other values of the variable name in the innermost
-// subshell being read, before they are changed there.
-func (cs *catState) saveEither(name string) {
 	if n := len(cs.shells); n > 0 {
-		alts, had := cs.eithers[name]
-		cs.shells[n-1].undo = append(cs.shells[n-1].undo, varUndo{name: name, either: true, had: had, alts: alts})
+		cs.shells[n-1].undo = append(cs.shells[n-1].undo, varUndo{kind: undoBash, name: name, had: had, alt: old})
 	}
+	if same {
+		delete(cs.bash, name)
+		return
+	}
+	if cs.bash == nil {
+		cs.bash = map[string]altValue{}
+	}
+	cs.bash[name] = alt
 }
 
-// refers reports that a word of the pipeline p refers to the variable
-// name.
-func refers(p []Cmd, name string) bool {
-	in := func(w string) bool {
-		for from := 0; ; {
-			i := strings.IndexByte(w[from:], '$')
-			if i < 0 {
-				return false
-			}
-			from += i
-			if ref, n := varRef(w[from:]); n > 0 && ref == name {
-				return true
-			}
-			from++
+// setBashLoop is setBash for the words of a loop variable; shell is the
+// index in cs.shells of the subshell the loop stands in, -1 for none.
+func (cs *catState) setBashLoop(shell int, name string, alt loopAlt) {
+	words, set := cs.loops[name]
+	old, had := cs.bashLoops[name]
+	same := alt.same(loopAlt{words, set})
+	if same && !had {
+		return
+	}
+	if shell >= 0 && shell < len(cs.shells) {
+		cs.shells[shell].undo = append(cs.shells[shell].undo, varUndo{kind: undoBashLoop, name: name, had: had, lalt: old})
+	}
+	if same {
+		delete(cs.bashLoops, name)
+		return
+	}
+	if cs.bashLoops == nil {
+		cs.bashLoops = map[string]loopAlt{}
+	}
+	cs.bashLoops[name] = alt
+}
+
+// maxTwoValued bounds the two-valued variables one pipeline or value is
+// read with; past it the rest are read as zsh has them.
+const maxTwoValued = 64
+
+// twoValued adds to names the variables the word w refers to that have
+// two values.
+func (cs *catState) twoValued(names []string, w string) []string {
+	for from := 0; len(names) < maxTwoValued; {
+		i := strings.IndexByte(w[from:], '$')
+		if i < 0 {
+			break
 		}
+		from += i
+		name, n := varRef(w[from:])
+		from++
+		if n == 0 {
+			continue
+		}
+		_, two := cs.bash[name]
+		if _, loop := cs.bashLoops[name]; !two && !loop {
+			continue
+		}
+		known := false
+		for _, k := range names {
+			known = known || k == name
+		}
+		if !known {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// readings is the number of times the pipeline p is read, and the
+// variables that differ between the readings: once, or when it refers to
+// variables with two values twice, as zsh and as bash read it. The rules
+// keep the most severe of what the readings find.
+func (cs *catState) readings(p []Cmd) (n int, names []string) {
+	if len(cs.bash)+len(cs.bashLoops) == 0 {
+		return 1, nil
 	}
 	for i := range p {
 		c := &p[i]
-		if in(c.Name) {
-			return true
-		}
+		names = cs.twoValued(names, c.Name)
 		for _, a := range c.Args {
-			if in(a) {
-				return true
-			}
+			names = cs.twoValued(names, a)
 		}
 		for _, r := range c.Redirects {
-			if in(r.Target) {
-				return true
-			}
+			names = cs.twoValued(names, r.Target)
 		}
 		for _, a := range c.Assigns {
-			if in(a) {
-				return true
-			}
+			names = cs.twoValued(names, a)
 		}
 	}
-	return false
-}
-
-// readings is the number of times the pipeline p is read: once, and once
-// more for each other value of the variables it refers to that the last
-// stage of a pipeline set, the most any of them has. names are those
-// variables.
-func (cs *catState) readings(p []Cmd) (n int, names []string) {
-	n = 1
-	for name, alts := range cs.eithers {
-		if refers(p, name) {
-			names = append(names, name)
-			n = max(n, 1+len(alts))
-		}
+	if len(names) == 0 {
+		return 1, nil
 	}
-	return n, names
+	return 2, names
 }
 
-// reading puts the variables names into the state of reading k of a
-// pipeline, 0 being the values they have, and returns what puts them back.
-// A variable with fewer other values than there are readings keeps its
-// last one.
+// reading puts the variables names into the state of reading k, 0 for
+// zsh, which is the state they are in, and 1 for bash, and returns what
+// puts them back.
 func (cs *catState) reading(k int, names []string) (restore func()) {
 	if k == 0 || len(names) == 0 {
 		return func() {}
 	}
-	saved := make([]altValue, len(names))
+	type saved struct {
+		val   altValue
+		words loopAlt
+	}
+	was := make([]saved, len(names))
 	for i, name := range names {
 		val, set := cs.vars[name]
-		saved[i] = altValue{val, set}
-		alts := cs.eithers[name]
-		if a := alts[min(k, len(alts))-1]; a.set {
-			cs.vars[name] = a.val
-		} else {
-			delete(cs.vars, name)
+		words, looped := cs.loops[name]
+		was[i] = saved{altValue{val, set}, loopAlt{words, looped}}
+		if a, ok := cs.bash[name]; ok {
+			cs.put(name, a)
+		}
+		if a, ok := cs.bashLoops[name]; ok {
+			cs.putLoop(name, a)
 		}
 	}
 	return func() {
 		for i, name := range names {
-			if saved[i].set {
-				cs.vars[name] = saved[i].val
-			} else {
-				delete(cs.vars, name)
-			}
+			cs.put(name, was[i].val)
+			cs.putLoop(name, was[i].words)
 		}
+	}
+}
+
+func (cs *catState) put(name string, a altValue) {
+	if a.set {
+		cs.vars[name] = a.val
+	} else {
+		delete(cs.vars, name)
+	}
+}
+
+func (cs *catState) putLoop(name string, a loopAlt) {
+	if a.set {
+		cs.loops[name] = a.words
+	} else {
+		delete(cs.loops, name)
+	}
+}
+
+// set gives the variable name a value: zsh in vars, and bash as what it
+// is in bash. With tail set the assignment is the last stage of a
+// pipeline, which bash runs in a subshell: in bash the variable stays
+// what it was.
+func (cs *catState) set(name string, zsh, bash altValue, tail bool) {
+	if tail {
+		old, had := cs.vars[name]
+		bash = altValue{old, had}
+		if b, ok := cs.bash[name]; ok {
+			bash = b
+		}
+	}
+	cs.saveVar(name)
+	cs.put(name, zsh)
+	cs.setBash(name, bash)
+}
+
+// value is the value an assignment of the text val gives, in zsh and in
+// bash: not known when a substitution makes it.
+func (cs *catState) value(val string) (zsh, bash altValue) {
+	if strings.Contains(val, "$(") || strings.IndexByte(val, '`') >= 0 || len(val) > maxPathLen {
+		return altValue{}, altValue{}
+	}
+	zsh = altValue{cs.expandWord(val), true}
+	bash = zsh
+	if len(cs.bash) > 0 {
+		if names := cs.twoValued(nil, val); len(names) > 0 {
+			restore := cs.reading(1, names)
+			bash = altValue{cs.expandWord(val), true}
+			restore()
+		}
+	}
+	return zsh, bash
+}
+
+// maxFedText bounds the words of an echo or printf that are read as the
+// text a read is given.
+const maxFedText = 4096
+
+// printed is the text the command c prints when that is written out in
+// it: the output of an echo or a printf with no expansion left in it.
+func (cs *catState) printed(c *Cmd) (text string, ok bool) {
+	v := cs.view(c)
+	n := 0
+	for _, a := range v.args {
+		if n += len(a); n > maxFedText || strings.ContainsAny(a, "$`") {
+			return "", false
+		}
+	}
+	r := newRun(Limits{MaxBytes: 4 * maxFedText, Budget: time.Hour})
+	switch v.base {
+	case "echo":
+		text, _ = echoOutput(words(v.args), r)
+		return text, true
+	case "printf":
+		text, _, ok = r.printf(words(v.args))
+		return text, ok
+	}
+	return "", false
+}
+
+// reads applies a read that is the last stage of a pipeline, or stands in
+// a compound command that is: zsh sets its variables from the text the
+// stage is given, a line of it split at blanks as read does, when that is
+// written out in the command: a here-string, or the echo or printf before
+// it in the pipeline. Text that is not seen leaves the variables not
+// known. In bash they stay what they were, as with any assignment there.
+// A read anywhere else is not read: where its text comes from is rarely
+// seen.
+func (cs *catState) reads(p []Cmd, i int, scope int) {
+	c := &p[i]
+	owner := 0
+	if scope >= 0 && scope < len(cs.owners) {
+		owner = cs.owners[scope]
+	}
+	inTail := owner > 0 && owner < len(cs.tails) && cs.tails[owner]
+	if c.sub || !c.tail && !inTail {
+		return
+	}
+	var names []string
+	for _, o := range operands(argWords(c), "adinNptu") {
+		if isAssignment(o.val + "=") {
+			names = append(names, o.val)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	text, seen := "", false
+	switch feed, fed := cs.feeds[owner]; {
+	case c.Heredoc != "":
+		text, seen = c.Heredoc, !strings.ContainsAny(c.Heredoc, "$`")
+	case c.tail && i > 0:
+		text, seen = cs.printed(&p[i-1])
+	case inTail && fed:
+		text, seen = cs.printed(&feed)
+		// Each read of the stage takes the next line.
+		for n := cs.fedLines[owner]; n > 0 && seen; n-- {
+			_, text, _ = strings.Cut(text, "\n")
+		}
+		if cs.fedLines == nil {
+			cs.fedLines = map[int]int{}
+		}
+		cs.fedLines[owner]++
+	}
+	line, _, _ := strings.Cut(text, "\n")
+	fields := strings.Fields(line)
+	for k, name := range names {
+		val := altValue{set: seen}
+		switch {
+		case !seen || k >= len(fields):
+		case k == len(names)-1:
+			val.val = strings.Join(fields[k:], " ")
+		default:
+			val.val = fields[k]
+		}
+		cs.set(name, val, val, c.tail)
 	}
 }
 
@@ -427,21 +647,20 @@ func (cs *catState) saveVar(name string) {
 	cs.shells[n-1].undo = append(cs.shells[n-1].undo, varUndo{name: name, had: had, val: val})
 }
 
-// saveLoop notes the words of the loop variable name before a loop whose
-// body is the list scope sets it. It reports false for a loop in a
-// subshell that has ended, whose variable nothing read from here on sees.
-func (cs *catState) saveLoop(name string, scope int) bool {
+// loopShell is the index in cs.shells of the subshell that a loop whose
+// body is the list scope stands in, -1 when it stands in none. ok is false
+// for a loop in a subshell that has ended, whose variable nothing read
+// from here on sees.
+func (cs *catState) loopShell(scope int) (shell int, ok bool) {
 	if scope < 0 || scope >= len(cs.owners) || cs.owners[scope] == 0 {
-		return true
+		return -1, true
 	}
 	for i := len(cs.shells) - 1; i >= 0; i-- {
-		if sh := &cs.shells[i]; sh.scope == cs.owners[scope] {
-			words, had := cs.loops[name]
-			sh.undo = append(sh.undo, varUndo{name: name, loop: true, had: had, words: words})
-			return true
+		if cs.shells[i].scope == cs.owners[scope] {
+			return i, true
 		}
 	}
-	return false
+	return -1, false
 }
 
 // looped reports a variable that a for loop has set.
@@ -452,17 +671,40 @@ func (cs *catState) looped(name string) bool {
 
 // loop records the word list of a for loop.
 func (cs *catState) loop(l loopVar) {
-	if !cs.saveLoop(l.name, l.scope) {
+	shell, ok := cs.loopShell(l.scope)
+	if !ok {
 		return
 	}
-	items := make([]string, 0, len(l.items))
-	size := len(l.items)
-	for _, it := range l.items {
-		w := cs.expandWord(it)
-		items = append(items, w)
-		size += len(w)
+	expand := func() loopWords {
+		items := make([]string, 0, len(l.items))
+		size := len(l.items)
+		for _, it := range l.items {
+			w := cs.expandWord(it)
+			items = append(items, w)
+			size += len(w)
+		}
+		return loopWords{items: items, size: size}
 	}
-	cs.loops[l.name] = loopWords{items: items, size: size}
+	zsh := expand()
+	// A list that refers to a variable with two values has two readings.
+	bash := zsh
+	if len(cs.bash) > 0 {
+		var names []string
+		for _, it := range l.items {
+			names = cs.twoValued(names, it)
+		}
+		if len(names) > 0 {
+			restore := cs.reading(1, names)
+			bash = expand()
+			restore()
+		}
+	}
+	if shell >= 0 {
+		words, had := cs.loops[l.name]
+		cs.shells[shell].undo = append(cs.shells[shell].undo, varUndo{kind: undoLoop, name: l.name, had: had, words: words})
+	}
+	cs.loops[l.name] = zsh
+	cs.setBashLoop(shell, l.name, loopAlt{bash, true})
 }
 
 // loopWords are the words of a loop variable, expanded once, and what
@@ -585,9 +827,9 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 		}
 	}
 	dirs = boundDirs(dirs)
-	// The pipeline is read once for each value a variable it refers to may
-	// have, see either, in each directory: the candidates of one reading
-	// of it.
+	// The pipeline is read as each shell reads it where it refers to a
+	// variable with two values, see readings, in each directory: the
+	// candidates of one reading of it.
 	readings, names := cs.readings(p)
 	if cs.sess != nil {
 		cs.sess.begin(len(dirs) * readings)
@@ -627,9 +869,26 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 	cs.setBudgets(left)
 	for i := range views {
 		// What a command run in a subshell of its own assigns ends with
-		// it; what the last stage of a pipeline assigns is there or not.
+		// it; what the last stage of a pipeline assigns is there in zsh.
 		if c := views[i].c; !c.sub {
 			cs.assign(c, c.tail)
+			if views[i].base == "read" {
+				cs.reads(p, i, m.scope)
+			}
+		}
+	}
+	// A cd that is the last stage of a pipeline changes the directory in
+	// zsh, and in bash leaves it: both are where the shell may be.
+	if last := &views[len(views)-1]; placed && len(p) > 1 && last.c.tail && !last.c.sub && !m.async {
+		switch last.base {
+		case "cd":
+			next := cs.scopeDirs(m.scope)
+			for _, d := range cs.scopeDirs(m.scope) {
+				next = addDirs(next, []string{cs.chdir(last, d)})
+			}
+			cs.dirs[m.scope] = next
+		case "pushd", "popd":
+			cs.dirs[m.scope] = addDirs(cs.scopeDirs(m.scope), unknownDirs)
 		}
 	}
 	if placed && len(p) == 1 && !m.sub && !m.async {
@@ -803,11 +1062,10 @@ func (cs *catState) resolve(p string) string {
 
 // assign records the plain assignments of c: a statement that is only
 // assignments, or a declaration builtin. A prefix assignment such as
-// X=1 cmd reaches only that command's environment. With either set the
-// command is the last stage of a pipeline, and each variable is afterwards
-// read as the value it had as well, see either. Any other assignment makes
-// the variable that one value again.
-func (cs *catState) assign(c *Cmd, either bool) {
+// X=1 cmd reaches only that command's environment. With tail set the
+// command is the last stage of a pipeline, see set. A value made from a
+// variable with two values has two itself.
+func (cs *catState) assign(c *Cmd, tail bool) {
 	if c.Name != "" && !declarations[baseName(c.Name)] {
 		return
 	}
@@ -816,19 +1074,8 @@ func (cs *catState) assign(c *Cmd, either bool) {
 		if !ok || strings.HasSuffix(name, "+") {
 			continue
 		}
-		old, had := cs.vars[name]
-		cs.saveVar(name)
-		if strings.Contains(val, "$(") || strings.IndexByte(val, '`') >= 0 || len(val) > maxPathLen {
-			delete(cs.vars, name)
-		} else {
-			cs.vars[name] = cs.expandWord(val)
-		}
-		if either {
-			cs.either(name, old, had)
-		} else if _, ok := cs.eithers[name]; ok {
-			cs.saveEither(name)
-			delete(cs.eithers, name)
-		}
+		zsh, bash := cs.value(val)
+		cs.set(name, zsh, bash, tail)
 	}
 }
 

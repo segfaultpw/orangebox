@@ -576,11 +576,17 @@ func TestUserRuleMatchStopsAtTheClock(t *testing.T) {
 	if !strings.Contains(fs[0].Message, "the user rule no-curl") {
 		t.Errorf("message %q", fs[0].Message)
 	}
-	// An engine with user rules keeps their share back from the others.
-	if c := e.clock(); c.end.Sub(c.deadline) != userRuleShare {
+	// An engine with user rules keeps their share back from the others,
+	// for the events the user rules run on.
+	if c := e.clock(shEv("id")); c.end.Sub(c.deadline) != userRuleShare {
 		t.Errorf("share %v", c.end.Sub(c.deadline))
 	}
-	if c := New(RuleSet{}).clock(); !c.end.Equal(c.deadline) {
+	for _, ev := range []event.Event{{Event: event.Prompt, Content: "x"}, {Event: event.Other}, {Event: event.ConfigChange}, {Event: event.ToolPost}} {
+		if c := e.clock(ev); !c.end.Equal(c.deadline) {
+			t.Errorf("%s: %v kept back for user rules that do not run", ev.Event, c.end.Sub(c.deadline))
+		}
+	}
+	if c := New(RuleSet{}).clock(shEv("id")); !c.end.Equal(c.deadline) {
 		t.Errorf("an engine without user rules keeps %v back", c.end.Sub(c.deadline))
 	}
 }

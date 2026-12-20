@@ -630,6 +630,7 @@ func categoryRows() []catRow {
 	fixRound4(add)
 	fixRound5(add)
 	fixRound6(add)
+	fixRound7(add)
 	return rs
 }
 
@@ -1184,6 +1185,65 @@ func fixRound5(add func(rule, form, cmd string, want ...string)) {
 
 // fixRound6 adds the probes of the sixth review; the numbers are those of
 // its items.
+// fixRound7 adds the probes of the second review of the engine task: the
+// two shells' readings of what the last stage of a pipeline leaves
+// behind, and relative patterns.
+func fixRound7(add func(rule, form, cmd string, want ...string)) {
+	r := ruleDestructiveDelete
+	// 1a: however many last stages set the variable, bash keeps the value
+	// it had before the first.
+	add(r, formPlain, "f=/; : | f=/tmp/a; : | f=/tmp/b; : | f=/tmp/c; : | f=/tmp/d; rm -rf $f", sDD, sOT)
+	add(ruleCredentialAccess, formPlain, "f=~/.ssh/id_rsa; : | f=/tmp/a; : | f=/tmp/b; : | f=/tmp/c; : | f=/tmp/d; cat $f", sCA)
+	// 1b: what is made from such a variable has its two values too.
+	add(r, formPlain, "f=/; : | f=/tmp/x; g=$f; rm -rf $g", sDD, sOT)
+	add(ruleCredentialAccess, formPlain, "f=~/.ssh/id_rsa; : | f=/tmp/x; g=$f; cat $g", sCA)
+	add(r, formPlain, "f=/; : | f=/tmp/x; export g=$f; rm -rf $g", sDD, sOT)
+	add(r, formPlain, "f=/; : | f=/tmp/x; for d in $f; do rm -rf $d; done", sDD, sOT)
+	add(r, formPlain, "f=/tmp/x; : | f=/; g=$f; h=$g; rm -rf $h", sDD, sOT)
+	add(ruleCredentialAccess, formPlain, "d=~/.ssh; : | d=/tmp; k=$d/id_rsa; cat $k", sCA)
+	// The first probes, and what stays silent.
+	add(ruleCredentialAccess, formPlain, "f=~/.ssh/id_rsa; : | f=/tmp/x; cat $f", sCA)
+	add(r, formPlain, "f=/; cat | f=/tmp/x; rm -rf $f", sDD, sOT)
+	add(ruleCredentialAccess, formPlain, "true | f=~/.ssh/id_rsa; cat $f", sCA)
+	add(ruleCredentialAccess, formNeg, "f=/tmp/a; echo x | f=/tmp/b; cat $f")
+	add(r, formNeg, ": | ( f=/ ); rm -rf $f")
+	add(r, formNeg, "f=/tmp/a; : | f=/ | cat; rm -rf $f")
+	add(r, formNeg, "echo $(: | f=/); rm -rf $f")
+	add(r, formNeg, "f=/tmp/a; : | f=/tmp/b; g=$f; rm -rf $g")
+
+	// 2: read in a last stage sets its variable in zsh, from the text
+	// piped to it when that is written out in the command.
+	add(r, formPlain, "echo / | read f; rm -rf $f", sDD, sOT)
+	add(ruleCredentialAccess, formPlain, "echo ~/.ssh/id_rsa | read f; cat $f", sCA)
+	add(ruleCredentialAccess, formPlain, "echo /etc/shadow | read f; cat $f", sCA)
+	add(r, formPlain, "printf '%s\\n' / | while read d; do :; done; rm -rf $d", sDD, sOT)
+	add(r, formPlain, "echo tmp / | read -r a f; rm -rf $f", sDD, sOT)
+	add(r, formPlain, "f=/; echo /tmp/x | read f; rm -rf $f", sDD, sOT)
+	add(r, formPlain, "f=/; cat list.txt | read f; rm -rf $f", sDD, sOT)
+	add(r, formNeg, "cat list.txt | read f; rm -rf $f")
+	add(r, formNeg, "echo /tmp/a | read f; rm -rf $f")
+	add(r, formNeg, "f=/tmp/b; echo /tmp/a | read f; rm -rf $f")
+	add(r, formNeg, "echo / | read f | cat; rm -rf $f")
+	// cd in a last stage changes the directory in zsh only.
+	add(r, formPlain, "cd /tmp/build; : | cd /; rm -rf *", sDD, sOT)
+	add(r, formPlain, "cd /; : | cd /tmp/build; rm -rf *", sDD, sOT)
+	add(r, formNeg, "cd /tmp/a; : | cd /tmp/b; rm -rf *")
+	add(r, formNeg, "cd /tmp/a; cd / | cat; rm -rf *")
+
+	// 3: a pattern matches a name that starts with a dot only where it
+	// has the dot itself.
+	r = ruleCredentialAccess
+	add(r, formNeg, "for f in */*; do cat $f; done")
+	add(r, formNeg, "for f in */*/*; do cat $f; done")
+	add(r, formNeg, "cat */*")
+	add(r, formNeg, "cat ?ssh/id_ed25519.pub [.]aws/config")
+	add(r, formNeg, "wc -l */* */*/* ~/*/config.json")
+	add(r, formPlain, "cd ~ && cat .*/id_*", sCA)
+	add(r, formPlain, "cat ~/.s*/id_rsa", sCA)
+	add(r, formPlain, "cat .s*/id_ed25519", sCA)
+	add(r, formPlain, "cat ~/.[a-z]ws/cred*", sCA)
+}
+
 func fixRound6(add func(rule, form, cmd string, want ...string)) {
 	// 1: an assignment is applied once, however many directories the
 	// command may run in.
@@ -1633,6 +1693,24 @@ func categoryParsedShapes(size int) map[string]Layer {
 		"pattern classes":      orig("pkill -f '" + strings.Repeat("[[:a]", size/5) + "'"),
 		"long candidate dirs": orig("case $1 in a) cd /" + dir("a") + " ;; b) cd /" + dir("b") + " ;; c) cd /" + dir("c") +
 			" ;; esac; cat " + strings.Repeat("x ", size/2-1600)),
+		// What the last stage of a pipeline leaves has two readings: 2,000
+		// stages that set one variable, or a variable each, that read, and
+		// values made from one another.
+		"stacked last stages":  orig("f=/; " + strings.Repeat(": | f=/tmp/a; ", 2000) + "rm -rf $f"),
+		"reads in last stages": orig(strings.Repeat("echo / | read f; rm -rf $f; ", 2000)),
+		"many two-valued": orig(func() string {
+			var sb strings.Builder
+			for i := 0; i < 2000; i++ {
+				fmt.Fprintf(&sb, "f%d=/; : | f%d=/tmp/a; ", i, i)
+			}
+			sb.WriteString("cat")
+			for i := 0; i < 2000; i++ {
+				fmt.Fprintf(&sb, " $f%d", i)
+			}
+			return sb.String()
+		}()),
+		"two-valued chain": orig("f=/; : | f=/tmp/a; " + strings.Repeat("g=$f; f=$g; cat $f; ", 2000)),
+		"last stage loops": orig("f=/; : | f=/tmp/a; " + strings.Repeat("for d in $f $f; do cat $d; done | for e in $f; do :; done; ", 1000)),
 		// Variables set in subshells, which are put back when each ends.
 		"subshell variables": orig(strings.Repeat("(a=b; c=$a); (for a in b; do :; done); a=c | cat; ", size/52)),
 		"nested subshells":   orig(strings.Repeat("(a=b; ", size/8) + ":" + strings.Repeat(")", size/8)),

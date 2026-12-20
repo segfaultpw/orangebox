@@ -47,8 +47,11 @@ type Script struct {
 	// tails marks the scopes among those owners that are the last stage of
 	// a pipeline of several: a subshell in bash, the shell itself in zsh.
 	// What is set there is afterwards either there or not, see
-	// catState.either.
+	// catState.endTail.
 	tails []bool
+	// feeds gives, for such a scope, the command of the stage before it,
+	// whose output is what a read in the scope is given.
+	feeds map[int]Cmd
 }
 
 // scopeJoin says that from pipeline at on, scope into may also be in any
@@ -209,7 +212,7 @@ func parseTree(src string, r *run) (Script, bool) {
 	b.ends[0] = b.scopes
 	return Script{
 		Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta, parents: b.parents, seeds: b.seeds, joins: b.joins,
-		owners: b.owners, ends: b.ends, tails: b.tails,
+		owners: b.owners, ends: b.ends, tails: b.tails, feeds: b.feeds,
 	}, true
 }
 
@@ -232,6 +235,10 @@ type builder struct {
 	owners  []int
 	ends    []int
 	tails   []bool
+	feeds   map[int]Cmd
+	// feed, when set, is the stage before the one being read, for the
+	// scope that stage opens if it is a compound command.
+	feed *Cmd
 	// scope is the list being read, scopes the number handed out so far;
 	// orRight, sub and async describe the pipeline being read, see
 	// pipeMeta.
@@ -281,6 +288,13 @@ func (b *builder) enter(kind scopeKind, f func()) {
 	b.owners = append(b.owners, owner)
 	b.ends = append(b.ends, n)
 	b.tails = append(b.tails, kind == scopeTail)
+	if kind == scopeTail && b.feed != nil {
+		if b.feeds == nil {
+			b.feeds = map[int]Cmd{}
+		}
+		b.feeds[n] = *b.feed
+	}
+	b.feed = nil
 	f()
 	b.ends[n] = b.scopes
 	b.scope = saved
@@ -388,7 +402,12 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped, last bool) []Cmd {
 			p = b.stage(c.X, p, true, false)
 			markSub(p[min(n, len(p)):])
 			n = len(p)
+			if last && n > 0 {
+				before := p[n-1]
+				b.feed = &before
+			}
 			p = b.stage(c.Y, p, true, last)
+			b.feed = nil
 			if last {
 				for i := min(n, len(p)); i < len(p); i++ {
 					p[i].tail = true

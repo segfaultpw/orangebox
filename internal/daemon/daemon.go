@@ -89,12 +89,11 @@ type Daemon struct {
 
 	reqs  chan *request
 	conns sync.WaitGroup
-	// obsQ holds the stored events waiting for the observers, obsOut
-	// carries their drafts back to the pipeline, and obsQuit is closed when
-	// a shutdown stops waiting for them. drainLimit is how long it waits.
+	// obsQ holds the stored events waiting for the observers and obsOut
+	// carries their drafts back to the pipeline. drainLimit is how long a
+	// shutdown waits for them.
 	obsQ       *obsQueue
 	obsOut     chan []store.Draft
-	obsQuit    chan struct{}
 	drainLimit time.Duration
 	// skips counts, by session, the events stored and not analysed that no
 	// finding has told of yet, see skipped.
@@ -126,7 +125,6 @@ func New(cfg config.Config, configPath string) *Daemon {
 		reqs:       make(chan *request),
 		obsQ:       newObsQueue(observeQueue, observeQueueBytes),
 		obsOut:     make(chan []store.Draft),
-		obsQuit:    make(chan struct{}),
 		drainLimit: shutdownDrain,
 	}
 	d.msgMax.Store(int64(cfg.MessageMaxBytes))
@@ -196,7 +194,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 	ls.close()
 	d.drain()
 	d.finishObservers(d.drainLimit)
-	d.tellSkips(time.Now(), true)
 	d.appendData(entry.KindDaemonStop, struct {
 		Reason string `json:"reason"`
 	}{reason})

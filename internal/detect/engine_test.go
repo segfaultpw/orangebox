@@ -952,3 +952,20 @@ func TestLateUnwrapWithNothingSkippedIsQuiet(t *testing.T) {
 		t.Errorf("a late clock: %v", p.limits)
 	}
 }
+
+// TestRelativePatternsInAProject: a pattern over the files of a project
+// directory names nothing in the home directory.
+func TestRelativePatternsInAProject(t *testing.T) {
+	t.Parallel()
+	e := New(RuleSet{})
+	for _, cmd := range []string{"for f in */*; do cat $f; done", "for f in */*/*; do cat $f; done", "cat */*", "wc -l */* */*/*", "grep -r TODO */*/*"} {
+		if fs := e.Analyze(1, shEv(cmd)); len(fs) != 0 {
+			t.Errorf("%q: %v", cmd, keys(pairs(fs)))
+		}
+	}
+	for _, cmd := range []string{"cd ~ && cat .*/id_*", "cat ~/.s*/id_rsa", "cat /etc/shad*"} {
+		if got := pairs(e.Analyze(1, shEv(cmd))); !got[sCA] {
+			t.Errorf("%q: %v", cmd, keys(got))
+		}
+	}
+}

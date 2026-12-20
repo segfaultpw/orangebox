@@ -45,11 +45,28 @@ func TestObserverQueueBounds(t *testing.T) {
 		t.Fatal("no room after a pop")
 	}
 	// What is given up: the event being read and those queued.
-	if n, first, last := q.abandon(); n != 4 || first != 1 || last != 5 || q.bytes != 0 || q.items != nil {
-		t.Fatalf("abandon: %d events, %d to %d", n, first, last)
+	if n, first, last, handing := q.abandon(); n != 4 || first != 1 || last != 5 || handing || q.bytes != 0 || q.items != nil {
+		t.Fatalf("abandon: %d events, %d to %d, handing %v", n, first, last, handing)
 	}
 	if _, ok := q.pop(); ok {
 		t.Fatal("pop after abandon")
+	}
+	// Its drafts are then not to be sent: the event was counted.
+	if q.hand() {
+		t.Fatal("drafts of an event that was given up are still handed over")
+	}
+
+	// An event whose drafts are on their way is not given up: it was
+	// analysed, and the pipeline takes the drafts.
+	q = newObsQueue(3, 100)
+	q.push(queued(1, 10))
+	q.push(queued(2, 10))
+	q.pop()
+	if !q.hand() {
+		t.Fatal("no hand-over from a queue that is in use")
+	}
+	if n, first, last, handing := q.abandon(); n != 1 || first != 2 || last != 2 || !handing {
+		t.Fatalf("abandon during a hand-over: %d events, %d to %d, handing %v", n, first, last, handing)
 	}
 
 	// A closed queue gives what it holds and then ends; done clears the
@@ -67,7 +84,7 @@ func TestObserverQueueBounds(t *testing.T) {
 	if _, ok := q.pop(); ok {
 		t.Fatal("pop on a closed and empty queue")
 	}
-	if n, _, _ := q.abandon(); n != 0 {
+	if n, _, _, handing := q.abandon(); n != 0 || handing {
 		t.Fatalf("abandon of an empty queue: %d", n)
 	}
 	// pop waits for a push.
@@ -353,5 +370,77 @@ func TestQueuedEventHoldsOneCopyOfItsText(t *testing.T) {
 	}
 	if held > uint64(queuedBytes)*3/2 {
 		t.Fatalf("%d bytes of heap for %d queued", held, queuedBytes)
+	}
+}
+
+// TestShutdownTellsSkipsBeforeTheStopCount: the events the queue had no
+// room for are told before the count of those it still held, which with
+// daemon_stop is the end of the log.
+func TestShutdownTellsSkipsBeforeTheStopCount(t *testing.T) {
+	e := newEnv(t)
+	e.queueBytes = 300
+	e.drainLimit = 50 * time.Millisecond
+	g := &gate{open: make(chan struct{})}
+	r := e.start(g)
+	defer close(g.open)
+	// One with the observer, one queued, three that do not fit.
+	first := r.sendEvent(bigHook(t, "a", 100))
+	r.waitFor("the observer to take the first event", func() bool {
+		r.d.obsQ.mu.Lock()
+		defer r.d.obsQ.mu.Unlock()
+		return r.d.obsQ.busy == first
+	})
+	second := r.sendEvent(bigHook(t, "a", 100))
+	for range 3 {
+		r.send("claude-code", bigHook(t, "a", 100))
+	}
+	r.waitFor("the finding of the first skipped event", func() bool { return len(findings(t, e.records())) >= 1 })
+	r.stop()
+	var msgs []string
+	for _, f := range findings(t, e.records()) {
+		msgs = append(msgs, f.Message)
+	}
+	want := fmt.Sprintf("not analysed: the daemon stopped with 2 stored events still waiting for detection, the entries %d to %d", first, second)
+	if len(msgs) != 3 || msgs[0] != queueFull || !strings.Contains(msgs[1], "2 events of the session were not analysed") || msgs[2] != want {
+		t.Fatalf("findings %q, want the last to be %q", msgs, want)
+	}
+	recs := e.records()
+	if n := len(recs); recs[n-1].Body.Kind != entry.KindDaemonStop || recs[n-2].Body.Kind != entry.KindFinding {
+		t.Fatalf("kinds = %v", kinds(recs))
+	}
+}
+
+// slowThenStuck is an observer that takes a while over the first event
+// and never returns from the second.
+type slowThenStuck struct {
+	open chan struct{}
+	n    int
+}
+
+func (o *slowThenStuck) OnEntry(b entry.Body, _ *event.Event) []store.Draft {
+	if o.n++; o.n > 1 {
+		<-o.open
+		return nil
+	}
+	time.Sleep(20 * time.Millisecond)
+	return []store.Draft{findingDraft(detect.Finding{Rule: "seen", Severity: detect.Info, Message: "seen", Ref: b.Seq})}
+}
+
+// TestShutdownCountsOnlyWhatWasNotAnalysed: an event whose findings were
+// written is not among those a shutdown reports as not analysed.
+func TestShutdownCountsOnlyWhatWasNotAnalysed(t *testing.T) {
+	e := newEnv(t)
+	e.drainLimit = 300 * time.Millisecond
+	o := &slowThenStuck{open: make(chan struct{})}
+	r := e.start(o)
+	defer close(o.open)
+	first := r.sendEvent(bigHook(t, "a", 100))
+	second := r.sendEvent(bigHook(t, "a", 100))
+	third := r.sendEvent(bigHook(t, "a", 100))
+	r.stop()
+	fs := findings(t, e.records())
+	want := fmt.Sprintf("not analysed: the daemon stopped with 2 stored events still waiting for detection, the entries %d to %d", second, third)
+	if len(fs) != 2 || fs[0].Rule != "seen" || fs[0].Ref != first || fs[1].Message != want {
+		t.Fatalf("findings %+v, want one for entry %d and %q", fs, first, want)
 	}
 }

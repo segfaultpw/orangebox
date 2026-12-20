@@ -49,6 +49,10 @@ func scopeRows(add func(name string, want []string, evs ...event.Event)) {
 	// shell itself in zsh: a variable it sets is read as either value.
 	add("a variable the last pipeline stage changed, as bash keeps it", fires(sEF), gen, shEv("f=./gen.sh; : | f=./other.sh; bash $f"))
 	add("a variable the last pipeline stage set, as zsh sets it", fires(sEF), gen, shEv("f=./other.sh; : | f=./gen.sh; bash $f"))
+	add("a variable four last pipeline stages changed, as bash keeps it", fires(sEF), gen, shEv("f=./gen.sh; : | f=./a.sh; : | f=./b.sh; : | f=./c.sh; : | f=./d.sh; bash $f"))
+	add("a variable made from one the last pipeline stage changed", fires(sEF), gen, shEv("f=./gen.sh; : | f=./a.sh; g=$f; bash $g"))
+	add("a variable read in the last pipeline stage, as zsh sets it", fires(sEF), gen, shEv("echo ./gen.sh | read f; bash $f"))
+	add("a directory the last pipeline stage changed to, as zsh does", fires(sEF), wrEv(P+"/sub/gen.sh", "#!/bin/bash\n"+flagR+"\n"), shEv("true | cd sub; bash gen.sh"))
 	add("a variable the last pipeline stage changed between two other files", silent, gen, shEv("f=./a.sh; : | f=./b.sh; bash $f"))
 
 	add("cron: a variable of the job before may be empty in a recursive delete", fires(sEFM),

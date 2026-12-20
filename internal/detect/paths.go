@@ -95,11 +95,35 @@ func classifyOne(p string, budget *globBudget) (sensitive, bool) {
 		if strings.Count(known, "/") != slashes {
 			continue
 		}
-		if ok, err := path.Match(c, known); err == nil && ok {
+		if ok, err := path.Match(c, known); err == nil && ok && dotsMatch(c, known) {
 			return classifyCanonical(known)
 		}
 	}
 	return sensitive{}, false
+}
+
+// dotsMatch reports that the pattern has a dot of its own at the start of
+// every name of the path known that starts with one, the two having the
+// same number of names: the shell does not match a leading dot with *, ?
+// or a bracket expression, so */* names nothing under .ssh.
+//
+// Nor does a pattern match the root or the home directory with a wildcard:
+// */*/* is a relative path, and /etc/shadow and ~/.ssh/id_rsa are not.
+func dotsMatch(pattern, known string) bool {
+	if k, _, _ := strings.Cut(known, "/"); k == "" || k == "~" {
+		if p, _, _ := strings.Cut(pattern, "/"); p != k {
+			return false
+		}
+	}
+	for pattern != "" || known != "" {
+		p, restP, _ := strings.Cut(pattern, "/")
+		k, restK, _ := strings.Cut(known, "/")
+		if strings.HasPrefix(k, ".") && !strings.HasPrefix(p, ".") && !strings.HasPrefix(p, `\.`) {
+			return false
+		}
+		pattern, known = restP, restK
+	}
+	return true
 }
 
 // maxBraceAlternatives bounds the alternatives of a brace pattern read.

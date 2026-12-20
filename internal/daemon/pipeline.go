@@ -52,11 +52,12 @@ func (d *Daemon) runObservers() {
 			drafts = append(drafts, d.runObserver(obs, o.b, &ev)...)
 		}
 		if len(drafts) > 0 {
-			select {
-			case d.obsOut <- drafts:
-			case <-d.obsQuit:
+			// A queue that was given up has counted this event as not
+			// analysed; no one takes its drafts.
+			if !d.obsQ.hand() {
 				return
 			}
+			d.obsOut <- drafts
 		}
 		d.obsQ.done()
 	}

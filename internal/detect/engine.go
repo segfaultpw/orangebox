@@ -153,6 +153,16 @@ var engineHook func(stage string)
 //
 // An Engine owns the state of the sessions it has seen, and is used from
 // one goroutine only, the daemon's observer goroutine. It has no lock.
+//
+// What user rules cost, for the documentation: a pattern that starts with
+// a literal, or whose alternatives all do, is tried only where the literal
+// stands, and takes well under a millisecond on a megabyte of ordinary
+// text. A pattern without one, such as one that starts with a class,
+// reads the whole text at about 16 ns a byte as measured, unless the text
+// lacks a literal every match must hold: 67 ms for each such rule on a
+// write of 4 MiB,
+// so that roughly seven of them use up the time of the event and raise
+// analysis-limit at high, naming the rule that was stopped.
 type Engine struct {
 	ind   *indicators
 	rules []userRule
@@ -196,7 +206,7 @@ func (e *Engine) SetRules(rs RuleSet) {
 // analysis-error finding, and the steps after it still run; a panic
 // outside the steps is recovered too, and keeps what was found.
 func (e *Engine) Analyze(seq uint64, ev event.Event) (out []Finding) {
-	a := &analysis{e: e, seq: seq, clk: e.clock()}
+	a := &analysis{e: e, seq: seq, clk: e.clock(ev)}
 	defer func() {
 		if p := recover(); p != nil {
 			a.errs = append(a.errs, analysisError("analysis", p, origLayer(ev.Command)))
@@ -208,10 +218,12 @@ func (e *Engine) Analyze(seq uint64, ev event.Event) (out []Finding) {
 	return a.sealed()
 }
 
-// clock is the clock of an event that starts now.
-func (e *Engine) clock() *clock {
+// clock is the clock of the event ev, whose analysis starts now. The share
+// of the user rules is kept back only where they run: on a tool_pre event,
+// when there are any.
+func (e *Engine) clock(ev event.Event) *clock {
 	c := newClock(eventBudget)
-	if len(e.rules) > 0 {
+	if len(e.rules) > 0 && ev.Event == event.ToolPre {
 		c.deadline = c.end.Add(-userRuleShare)
 	}
 	return c

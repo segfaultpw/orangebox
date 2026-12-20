@@ -57,8 +57,10 @@ type obsQueue struct {
 	ready *sync.Cond
 	items []observed
 	bytes int
-	// busy is the entry the observers are reading, 0 for none.
-	busy uint64
+	// busy is the entry the observers are reading, 0 for none, and handing
+	// says its drafts are on their way to the pipeline, see hand.
+	busy    uint64
+	handing bool
 	// closed says nothing more is pushed; gone that what was queued has
 	// been given up.
 	closed, gone bool
@@ -107,11 +109,26 @@ func (q *obsQueue) pop() (observed, bool) {
 	return o, true
 }
 
+// hand says the observers have drafts for the event pop gave them and are
+// about to send them to the pipeline. It reports false when the queue was
+// given up meanwhile: the event was counted as not analysed, and its
+// drafts are to be dropped. After true the drafts must be sent, and the
+// pipeline takes them even if it gives the queue up then, see abandon.
+func (q *obsQueue) hand() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.gone {
+		return false
+	}
+	q.handing = true
+	return true
+}
+
 // done says the observers have finished with the event pop gave them and
-// its drafts are with the pipeline.
+// its drafts, if any, are with the pipeline.
 func (q *obsQueue) done() {
 	q.mu.Lock()
-	q.busy = 0
+	q.busy, q.handing = 0, false
 	q.mu.Unlock()
 }
 
@@ -125,10 +142,13 @@ func (q *obsQueue) close() {
 
 // abandon gives up what is queued and returns how many events that is,
 // the one being read included, and the first and last of their entries.
-func (q *obsQueue) abandon() (n int, first, last uint64) {
+// An event whose drafts are on their way was analysed and is not among
+// them: handing says so, and the caller then takes those drafts.
+func (q *obsQueue) abandon() (n int, first, last uint64, handing bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.busy != 0 {
+	handing = q.handing
+	if q.busy != 0 && !handing {
 		n, first, last = 1, q.busy, q.busy
 	}
 	for i := range q.items {
@@ -140,7 +160,7 @@ func (q *obsQueue) abandon() (n int, first, last uint64) {
 	}
 	q.items, q.bytes, q.gone = nil, 0, true
 	q.ready.Broadcast()
-	return n, first, last
+	return n, first, last, handing
 }
 
 // eventOf is the event of a stored entry, as draft made it when the entry
@@ -221,30 +241,41 @@ func (d *Daemon) tellSkips(now time.Time, all bool) (waiting bool) {
 }
 
 // finishObservers lets the observers work on what is queued for at most
-// limit, appending their drafts, and then gives up the rest: one finding
-// says how many stored events were not analysed.
+// limit, appending their drafts, and then gives up the rest. It writes
+// what is still to be told of events that were never queued, and after it
+// one finding that says how many queued events were not analysed, so that
+// this is the last entry before daemon_stop.
 func (d *Daemon) finishObservers(limit time.Duration) {
 	d.obsQ.close()
 	timer := time.NewTimer(limit)
 	defer timer.Stop()
+	n, first, last := 0, uint64(0), uint64(0)
+wait:
 	for {
 		select {
 		case drafts, ok := <-d.obsOut:
 			if !ok {
-				return
+				break wait
 			}
 			d.appendAll(drafts)
 		case <-timer.C:
-			n, first, last := d.obsQ.abandon()
-			close(d.obsQuit)
-			if n > 0 {
-				d.append(findingDraft(detect.Finding{
-					Rule: detect.RuleAnalysisLimit, Severity: detect.High, Ref: first,
-					Message: "not analysed: the daemon stopped with " + strconv.Itoa(n) + " stored events still waiting for detection, the entries " +
-						strconv.FormatUint(first, 10) + " to " + strconv.FormatUint(last, 10),
-				}))
+			var handing bool
+			if n, first, last, handing = d.obsQ.abandon(); handing {
+				// The observers are sending the drafts of an event they
+				// finished, and wait for nothing else.
+				if drafts, ok := <-d.obsOut; ok {
+					d.appendAll(drafts)
+				}
 			}
-			return
+			break wait
 		}
+	}
+	d.tellSkips(time.Now(), true)
+	if n > 0 {
+		d.append(findingDraft(detect.Finding{
+			Rule: detect.RuleAnalysisLimit, Severity: detect.High, Ref: first,
+			Message: "not analysed: the daemon stopped with " + strconv.Itoa(n) + " stored events still waiting for detection, the entries " +
+				strconv.FormatUint(first, 10) + " to " + strconv.FormatUint(last, 10),
+		}))
 	}
 }
