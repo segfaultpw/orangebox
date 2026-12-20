@@ -52,6 +52,20 @@ type Script struct {
 	// feeds gives, for such a scope, the command of the stage before it,
 	// whose output is what a read in the scope is given.
 	feeds map[int]Cmd
+	// clears are the points where a while or until loop ends whose
+	// condition has a read, in order: the read that ended the loop left its
+	// variables empty.
+	clears []loopEnd
+}
+
+// loopEnd says that from pipeline at on, the variables names, which a read
+// in the condition of a loop set, have no value; scope is the list the
+// loop stands in.
+type loopEnd struct {
+	at, scope int
+	names     []string
+	// tail says the loop was itself the last stage of a pipeline.
+	tail bool
 }
 
 // scopeJoin says that from pipeline at on, scope into may also be in any
@@ -212,7 +226,7 @@ func parseTree(src string, r *run) (Script, bool) {
 	b.ends[0] = b.scopes
 	return Script{
 		Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta, parents: b.parents, seeds: b.seeds, joins: b.joins,
-		owners: b.owners, ends: b.ends, tails: b.tails, feeds: b.feeds,
+		owners: b.owners, ends: b.ends, tails: b.tails, feeds: b.feeds, clears: b.clears,
 	}, true
 }
 
@@ -236,6 +250,7 @@ type builder struct {
 	ends    []int
 	tails   []bool
 	feeds   map[int]Cmd
+	clears  []loopEnd
 	// feed, when set, is the stage before the one being read, for the
 	// scope that stage opens if it is a compound command.
 	feed *Cmd
@@ -461,9 +476,46 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped, last bool) []Cmd {
 			}
 			b.nested(c)
 		})
+		if w, ok := c.(*syntax.WhileClause); ok {
+			if names := readNames(w.Cond); len(names) > 0 {
+				b.clears = append(b.clears, loopEnd{at: len(b.out), scope: b.scope, names: names, tail: piped && last})
+			}
+		}
 		p = b.opaque(s, p, piped)
 	}
 	return p
+}
+
+// maxReadNames bounds the variables of the reads of one loop condition
+// that are noted.
+const maxReadNames = 16
+
+// readNames is the variables that the read commands of the statements ss,
+// the condition of a loop, read into.
+func readNames(ss []*syntax.Stmt) []string {
+	var names []string
+	for _, s := range ss {
+		syntax.Walk(s, func(n syntax.Node) bool {
+			call, ok := n.(*syntax.CallExpr)
+			if !ok {
+				return true
+			}
+			ws := make([]word, 0, len(call.Args))
+			for i, a := range call.Args {
+				ws = append(ws, word{val: a.Lit(), pos: i})
+			}
+			if len(ws) < 2 || ws[0].val != "read" {
+				return true
+			}
+			for _, o := range operands(ws[1:], "adinNptu") {
+				if len(names) < maxReadNames && isAssignment(o.val+"=") {
+					names = append(names, o.val)
+				}
+			}
+			return true
+		})
+	}
+	return names
 }
 
 // caseClause reads a case statement. Each item is a list of its own, and

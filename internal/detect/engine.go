@@ -160,9 +160,9 @@ var engineHook func(stage string)
 // text. A pattern without one, such as one that starts with a class,
 // reads the whole text at about 16 ns a byte as measured, unless the text
 // lacks a literal every match must hold: 67 ms for each such rule on a
-// write of 4 MiB,
-// so that roughly seven of them use up the time of the event and raise
-// analysis-limit at high, naming the rule that was stopped.
+// write of 4 MiB, so that roughly seven of them use up the time of the
+// event and raise analysis-limit at high, naming the rule that was
+// stopped.
 type Engine struct {
 	ind   *indicators
 	rules []userRule

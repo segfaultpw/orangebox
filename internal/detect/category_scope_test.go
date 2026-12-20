@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -222,5 +223,47 @@ func TestLastPipelineStageIsEitherShell(t *testing.T) {
 	}
 	if one := tokenScript("a=1", newRun(testLimits)); one.Pipelines[0][0].tail {
 		t.Error("a command that is no pipeline stage is marked as a last stage")
+	}
+}
+
+// TestManyTwoValuedVariables: however many variables of a command have
+// two values, each reading has all of them as its shell has them, never
+// some as one shell and some as the other.
+func TestManyTwoValuedVariables(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{1, 63, 64, 65, 200, 2000} {
+		var decoys, refs, joined strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&decoys, "d%d=/tmp/a%d; : | d%d=/tmp/b%d; ", i, i, i, i)
+			fmt.Fprintf(&refs, "$d%d ", i)
+			fmt.Fprintf(&joined, "$d%d", i)
+		}
+		D, R := decoys.String(), refs.String()
+		for _, c := range []struct {
+			cmd, want string
+		}{
+			{D + "x=/; : | x=/tmp/x; rm -rf " + R + "$x", "destructive-delete/critical"},
+			{D + "x=~/.ssh/id_rsa; : | x=/tmp/x; cat " + R + "$x", "credential-access/high"},
+			{D + "x=/tmp/x; : | x=~/.ssh/id_rsa; cat " + R + "$x", "credential-access/high"},
+			{D + "x=/; : | x=/tmp/x; g=$x; rm -rf " + R + "$g", "destructive-delete/critical"},
+			{D + "x=/; : | x=/tmp/x; for z in " + R + "$x; do rm -rf $z; done", "destructive-delete/critical"},
+			{D + "x=~/.ssh; : | x=/tmp/x; g=$x/id_rsa; h=" + R + "; cat $g $h", "credential-access/high"},
+		} {
+			if got := pairs(fullAnalysis(c.cmd)); !got[c.want] {
+				t.Errorf("%d decoys, %q: got %v, want %s", n, c.cmd[len(D):min(len(c.cmd), len(D)+60)], keys(got), c.want)
+			}
+		}
+		// A value joined from all of them is one word of each reading's
+		// values; past the length of a path it is not known in either.
+		if n <= 64 {
+			cmd := D + "x=~/.ssh; : | x=/tmp; k=" + joined.String() + "; cat $x/id_rsa $k"
+			if got := pairs(fullAnalysis(cmd)); !got["credential-access/high"] {
+				t.Errorf("%d decoys, joined: got %v", n, keys(got))
+			}
+		}
+		// And nothing fires where neither reading has anything to find.
+		if got := pairs(fullAnalysis(D + "x=/tmp/y; : | x=/tmp/x; rm -rf " + R + "$x")); len(got) != 0 {
+			t.Errorf("%d decoys, harmless: got %v", n, keys(got))
+		}
 	}
 }

@@ -313,12 +313,18 @@ func (cs *catState) enter(scope int) {
 }
 
 // endTail ends a compound command that was the last stage of a pipeline.
-// Zsh ran it in the shell itself, so what it set stays in vars and loops.
-// Bash ran it
-// in a subshell, so in bash every variable it set is what it was before:
-// the value bash had for it if it had two already, which no number of
-// last stages changes, and else the value it had.
+// Zsh ran it in the shell itself, so what it set stays in vars and loops,
+// and a directory it changed to is one the shell may be in. Bash ran it in
+// a subshell, so in bash every variable it set is what it was before: the
+// value bash had for it if it had two already, which no number of last
+// stages changes, and else the value it had.
 func (cs *catState) endTail(ended shellVars) {
+	if o := ended.scope; o > 0 && o < len(cs.parents) && cs.parents[o] >= 0 {
+		if d, ok := cs.dirs[o]; ok {
+			up := cs.parents[o]
+			cs.dirs[up] = addDirs(cs.scopeDirs(up), d)
+		}
+	}
 	// The first note of each kind for a name is what it held when the
 	// stage began.
 	type before struct {
@@ -362,6 +368,38 @@ func (cs *catState) endTail(ended shellVars) {
 		case b.loop != nil:
 			cs.setBashLoop(len(cs.shells)-1, name, loopAlt{b.loop.words, b.loop.had})
 		}
+	}
+}
+
+// endLoop takes the value away from the variables a read in the condition
+// of a loop that has ended read into: the read that ended it left them
+// empty, in whichever shell ran the loop. A loop that was itself the last
+// stage of a pipeline ran in a subshell in bash, so there the variables
+// are what they were before it, as endTail has noted. A loop that stood
+// in a subshell which has ended changes nothing here.
+func (cs *catState) endLoop(l loopEnd) {
+	if l.scope < 0 || l.scope >= len(cs.owners) {
+		return
+	}
+	if o := cs.owners[l.scope]; o != 0 {
+		alive := false
+		for i := range cs.shells {
+			alive = alive || cs.shells[i].scope == o
+		}
+		if !alive {
+			return
+		}
+	}
+	for _, name := range l.names {
+		var bash altValue
+		if l.tail {
+			val, set := cs.vars[name]
+			bash = altValue{val, set}
+			if b, ok := cs.bash[name]; ok {
+				bash = b
+			}
+		}
+		cs.set(name, altValue{}, bash, false)
 	}
 }
 
@@ -409,14 +447,12 @@ func (cs *catState) setBashLoop(shell int, name string, alt loopAlt) {
 	cs.bashLoops[name] = alt
 }
 
-// maxTwoValued bounds the two-valued variables one pipeline or value is
-// read with; past it the rest are read as zsh has them.
-const maxTwoValued = 64
-
 // twoValued adds to names the variables the word w refers to that have
-// two values.
+// two values, once for each reference: every one of them, however many,
+// since a reading that had some variables as one shell has them and some
+// as the other would be the reading of neither.
 func (cs *catState) twoValued(names []string, w string) []string {
-	for from := 0; len(names) < maxTwoValued; {
+	for from := 0; ; {
 		i := strings.IndexByte(w[from:], '$')
 		if i < 0 {
 			break
@@ -428,14 +464,7 @@ func (cs *catState) twoValued(names []string, w string) []string {
 			continue
 		}
 		_, two := cs.bash[name]
-		if _, loop := cs.bashLoops[name]; !two && !loop {
-			continue
-		}
-		known := false
-		for _, k := range names {
-			known = known || k == name
-		}
-		if !known {
+		if _, loop := cs.bashLoops[name]; two || loop {
 			names = append(names, name)
 		}
 	}
@@ -492,10 +521,12 @@ func (cs *catState) reading(k int, names []string) (restore func()) {
 			cs.putLoop(name, a)
 		}
 	}
+	// A name that is there twice was noted the second time as the first
+	// had left it: put back last first, it ends as it began.
 	return func() {
-		for i, name := range names {
-			cs.put(name, was[i].val)
-			cs.putLoop(name, was[i].words)
+		for i := len(names) - 1; i >= 0; i-- {
+			cs.put(names[i], was[i].val)
+			cs.putLoop(names[i], was[i].words)
 		}
 	}
 }
@@ -549,6 +580,97 @@ func (cs *catState) value(val string) (zsh, bash altValue) {
 		}
 	}
 	return zsh, bash
+}
+
+// globOptions notes a shopt or setopt that turns on or off the matching
+// of names that start with a dot by patterns: dotglob in bash, globdots
+// or dotglob in zsh, in any case and with or without underscores.
+func (cs *catState) globOptions(v *view) {
+	on := v.base != "unsetopt"
+	for _, a := range v.args {
+		switch o := strings.ToLower(strings.ReplaceAll(a, "_", "")); {
+		case v.base == "shopt" && a == "-s":
+			on = true
+		case v.base == "shopt" && a == "-u":
+			on = false
+		case o == "dotglob" || o == "globdots":
+			cs.globs.dots = on
+		case o == "nodotglob" || o == "noglobdots":
+			cs.globs.dots = !on
+		}
+	}
+}
+
+// homeItself reports a path that is a home directory, the whole of it.
+func homeItself(p string) bool {
+	if p == "" || len(p) > maxPathLen {
+		return false
+	}
+	c := canonical(strings.TrimRight(p, "/"))
+	return c == "~" || c == "/root"
+}
+
+// wholeHome raises credential-access for a command that reads a home
+// directory and everything below it: an archive, a recursive copy, rsync
+// or scp -r with the directory itself as a source. The keys and the
+// credential files are in what it takes. Listing the directory, or
+// searching it by name, reads no file.
+func (cs *catState) wholeHome(v *view, refs []fileRef) {
+	var srcs []string
+	flag := func(letters string, long ...string) bool {
+		for _, a := range v.args {
+			switch {
+			case len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.ContainsAny(a[1:], letters):
+				return true
+			case len(a) > 2 && a[:2] == "--":
+				for _, l := range long {
+					if a == l {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	switch v.base {
+	case "tar", "bsdtar":
+	case "zip":
+		if !flag("r", "--recurse-paths") {
+			return
+		}
+	case "cp":
+		if !flag("rRa", "--recursive", "--archive") {
+			return
+		}
+	case "rsync", "scp":
+		if v.base == "rsync" && !flag("ar", "--recursive", "--archive") || v.base == "scp" && !flag("r") {
+			return
+		}
+		spec := scpSpec
+		if v.base == "rsync" {
+			spec = rsyncSpec
+		}
+		if _, ops := scanArgs(v.args, spec); len(ops) > 1 {
+			for _, s := range ops[:len(ops)-1] {
+				if _, remote := remoteHost(s); !remote {
+					srcs = append(srcs, s)
+				}
+			}
+		}
+	default:
+		return
+	}
+	for _, ref := range refs {
+		if ref.role&roleRead != 0 && ref.role&(roleWrite|roleDelete) == 0 {
+			srcs = append(srcs, ref.path)
+		}
+	}
+	for _, s := range srcs {
+		if homeItself(cs.resolve(s)) {
+			cs.rs.add(ruleCredentialAccess, High, v.base+" reads the whole home directory, the key and credential directories included", v.evidence())
+			return
+		}
+	}
 }
 
 // maxFedText bounds the words of an echo or printf that are read as the
@@ -872,8 +994,11 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 		// it; what the last stage of a pipeline assigns is there in zsh.
 		if c := views[i].c; !c.sub {
 			cs.assign(c, c.tail)
-			if views[i].base == "read" {
+			switch views[i].base {
+			case "read":
 				cs.reads(p, i, m.scope)
+			case "shopt", "setopt", "unsetopt":
+				cs.globOptions(&views[i])
 			}
 		}
 	}
@@ -887,7 +1012,20 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 				next = addDirs(next, []string{cs.chdir(last, d)})
 			}
 			cs.dirs[m.scope] = next
-		case "pushd", "popd":
+		case "pushd":
+			// pushd with a directory is a cd to it; any other form goes
+			// where the stack says.
+			next := cs.scopeDirs(m.scope)
+			_, ops := scanArgs(last.c.Args, optSpec{})
+			for _, d := range cs.scopeDirs(m.scope) {
+				to := ""
+				if len(ops) > 0 && ops[0] != "" && ops[0][0] != '+' && ops[0][0] != '-' {
+					to = cs.chdir(last, d)
+				}
+				next = addDirs(next, []string{to})
+			}
+			cs.dirs[m.scope] = next
+		case "popd":
 			cs.dirs[m.scope] = addDirs(cs.scopeDirs(m.scope), unknownDirs)
 		}
 	}
@@ -951,6 +1089,7 @@ func (cs *catState) files(v *view) {
 		}
 		cs.touch(v, ref, v.evidence())
 	}
+	cs.wholeHome(v, refs)
 	switch v.base {
 	case "mkdir":
 		for _, o := range operands0(v.args) {
@@ -1076,6 +1215,10 @@ func (cs *catState) assign(c *Cmd, tail bool) {
 		}
 		zsh, bash := cs.value(val)
 		cs.set(name, zsh, bash, tail)
+		// A GLOBIGNORE that is set turns dotglob on in bash.
+		if name == "GLOBIGNORE" && val != "" {
+			cs.globs.dots = true
+		}
 	}
 }
 

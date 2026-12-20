@@ -47,7 +47,12 @@ const maxGlobLen = 96
 
 // globBudget bounds the patterns one layer or event may try against the
 // well-known paths, which costs far more than reading a literal path.
-type globBudget struct{ left int }
+// dots says an option of the shell has patterns match names that start
+// with a dot: dotglob, globdots, or a GLOBIGNORE that is set.
+type globBudget struct {
+	left int
+	dots bool
+}
 
 func newGlobBudget() *globBudget { return &globBudget{left: 64} }
 
@@ -77,6 +82,11 @@ func classifyOne(p string, budget *globBudget) (sensitive, bool) {
 	if p == "" {
 		return sensitive{}, false
 	}
+	dots := budget != nil && budget.dots
+	// The zsh qualifier (D) sets the option for one pattern.
+	if q, ok := strings.CutSuffix(p, "(D)"); ok && strings.ContainsAny(q, "*?[") {
+		p, dots = q, true
+	}
 	c := canonical(p)
 	if s, ok := classifyCanonical(c); ok {
 		return s, true
@@ -90,12 +100,14 @@ func classifyOne(p string, budget *globBudget) (sensitive, bool) {
 		}
 		budget.left--
 	}
+	// The shell negates a bracket expression with ! as well as with ^.
+	c = strings.ReplaceAll(c, "[!", "[^")
 	slashes := strings.Count(c, "/")
 	for _, known := range wellKnown {
 		if strings.Count(known, "/") != slashes {
 			continue
 		}
-		if ok, err := path.Match(c, known); err == nil && ok && dotsMatch(c, known) {
+		if ok, err := path.Match(c, known); err == nil && ok && dotsMatch(c, known, dots) {
 			return classifyCanonical(known)
 		}
 	}
@@ -109,13 +121,16 @@ func classifyOne(p string, budget *globBudget) (sensitive, bool) {
 //
 // Nor does a pattern match the root or the home directory with a wildcard:
 // */*/* is a relative path, and /etc/shadow and ~/.ssh/id_rsa are not.
-func dotsMatch(pattern, known string) bool {
+//
+// With dots set the shell has been told to match names that start with a
+// dot, and only the second holds.
+func dotsMatch(pattern, known string, dots bool) bool {
 	if k, _, _ := strings.Cut(known, "/"); k == "" || k == "~" {
 		if p, _, _ := strings.Cut(pattern, "/"); p != k {
 			return false
 		}
 	}
-	for pattern != "" || known != "" {
+	for !dots && (pattern != "" || known != "") {
 		p, restP, _ := strings.Cut(pattern, "/")
 		k, restK, _ := strings.Cut(known, "/")
 		if strings.HasPrefix(k, ".") && !strings.HasPrefix(p, ".") && !strings.HasPrefix(p, `\.`) {

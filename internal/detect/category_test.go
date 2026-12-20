@@ -1051,7 +1051,7 @@ func fixRound4(add func(rule, form, cmd string, want ...string)) {
 	add(r, formNeg, "coproc { cd /; true; }; rm -rf *")
 	add(r, formNeg, "coproc C { cd /; true; }; rm -rf *")
 	add(r, formNeg, "cd / && true & rm -rf *")
-	add(r, formNeg, "true | { cd /; true; }; rm -rf *")
+	add(r, formPlain, "true | { cd /; true; }; rm -rf *", sDD, sOT)
 	add(r, formNeg, "{ cd /; true; } | cat; rm -rf *")
 
 	// 4: a process pattern is read letter by letter, whatever the regular
@@ -1106,7 +1106,7 @@ func fixRound5(add func(rule, form, cmd string, want ...string)) {
 	add(r, formPlain, "if true; then case $x in a) cd / ;; esac; rm -rf *; fi", sDD, sOT)
 	add(r, formNeg, "case $x in a) cd /tmp/build ;; esac; rm -rf *")
 	add(r, formNeg, "case $x in a) cd / ;; esac & rm -rf *")
-	add(r, formNeg, "true | case $x in a) cd / ;; esac; rm -rf *")
+	add(r, formPlain, "true | case $x in a) cd / ;; esac; rm -rf *", sDD, sOT)
 	add(r, formNeg, "cd /tmp/build; case $x in a) cd sub ;& b) rm -rf * ;; esac")
 	add(r, formNeg, "case $x in a) cd /tmp ;& b) cd / ;; c) rm -rf * ;; esac")
 
@@ -1183,8 +1183,6 @@ func fixRound5(add func(rule, form, cmd string, want ...string)) {
 	add(r, formNeg, "setfacl -b build")
 }
 
-// fixRound6 adds the probes of the sixth review; the numbers are those of
-// its items.
 // fixRound7 adds the probes of the second review of the engine task: the
 // two shells' readings of what the last stage of a pipeline leaves
 // behind, and relative patterns.
@@ -1216,7 +1214,13 @@ func fixRound7(add func(rule, form, cmd string, want ...string)) {
 	add(r, formPlain, "echo / | read f; rm -rf $f", sDD, sOT)
 	add(ruleCredentialAccess, formPlain, "echo ~/.ssh/id_rsa | read f; cat $f", sCA)
 	add(ruleCredentialAccess, formPlain, "echo /etc/shadow | read f; cat $f", sCA)
-	add(r, formPlain, "printf '%s\\n' / | while read d; do :; done; rm -rf $d", sDD, sOT)
+	// After a while read loop the variable is empty in both shells: the
+	// read that ends it clears it. Inside the body it has what was read.
+	add(r, formNeg, "printf '%s\\n' / | while read d; do :; done; rm -rf $d")
+	add(r, formNeg, "echo / | until ! read d; do :; done; rm -rf $d")
+	add(r, formNeg, "echo / | { while read d; do :; done; rm -rf $d; }")
+	add(r, formPlain, "echo / | while read d; do rm -rf \"$d\"; done", sDD, sOT)
+	add(r, formPlain, "d=/; echo /tmp/x | while read d; do :; done; rm -rf $d", sDD, sOT)
 	add(r, formPlain, "echo tmp / | read -r a f; rm -rf $f", sDD, sOT)
 	add(r, formPlain, "f=/; echo /tmp/x | read f; rm -rf $f", sDD, sOT)
 	add(r, formPlain, "f=/; cat list.txt | read f; rm -rf $f", sDD, sOT)
@@ -1242,8 +1246,59 @@ func fixRound7(add func(rule, form, cmd string, want ...string)) {
 	add(r, formPlain, "cat ~/.s*/id_rsa", sCA)
 	add(r, formPlain, "cat .s*/id_ed25519", sCA)
 	add(r, formPlain, "cat ~/.[a-z]ws/cred*", sCA)
+
+	// Third review. A cd in a compound last stage is zsh's too, and pushd
+	// with a directory is a cd.
+	r = ruleDestructiveDelete
+	add(r, formPlain, "cd /tmp/build; : | { cd /; true; }; rm -rf *", sDD, sOT)
+	add(r, formPlain, "cd /tmp/build; : | pushd /; rm -rf *", sDD, sOT)
+	add(r, formNeg, "cd /tmp/build; : | pushd /tmp/other; rm -rf *")
+	add(r, formNeg, "cd /tmp/a; : | { cd /tmp/b; true; }; rm -rf *")
+	add(r, formNeg, "cd /tmp/a; { cd /; true; } | cat; rm -rf *")
+
+	// The options that have a pattern match names starting with a dot.
+	r = ruleCredentialAccess
+	add(r, formPlain, "shopt -s dotglob; cat ~/*", sCA)
+	add(r, formPlain, "shopt -s dotglob; tar czf /tmp/h.tgz ~/*", sCA)
+	add(r, formPlain, "shopt -s nullglob dotglob && cat ~/*", sCA)
+	add(r, formPlain, "setopt globdots; cat ~/*", sCA)
+	add(r, formPlain, "setopt GLOB_DOTS; cat ~/*", sCA)
+	add(r, formPlain, "setopt dotglob; cat ~/*", sCA)
+	add(r, formPlain, "GLOBIGNORE=x; cp -r ~/* /tmp/x", sCA)
+	add(r, formPlain, "cat ~/*(D)", sCA)
+	add(r, formPlain, "tar czf - ~/.[!.]*", sCA)
+	add(r, formPlain, "tar czf - ~/.[^.]*", sCA)
+	add(r, formNeg, "shopt -u dotglob; cat ~/*")
+	add(r, formNeg, "shopt -s nullglob; cat ~/*")
+	add(r, formNeg, "setopt extendedglob; cat ~/*")
+	add(r, formNeg, "cat ~/*")
+	add(r, formNeg, "cat ~/*(.)")
+
+	// A recursive read of the whole home directory takes the key and
+	// credential directories with it.
+	add(r, formPlain, "tar czf /tmp/h.tgz ~", sCA)
+	add(r, formPlain, "tar -czf /tmp/h.tgz -C / home/dev $HOME", sCA)
+	add(r, formPlain, "cp -r ~ /tmp/x", sCA)
+	add(r, formPlain, "cp -a /home/dev /mnt/usb/", sCA)
+	add(r, formPlain, "rsync -a ~/ host:backup/", sCA, sRC)
+	add(r, formPlain, "rsync -avz $HOME/ /mnt/backup/", sCA)
+	add(r, formPlain, "zip -r /tmp/h.zip ~", sCA)
+	add(r, formPlain, "scp -r ~ host:", sCA, sRC)
+	add(r, formPlain, "cd ~ && tar czf /tmp/h.tgz .", sCA)
+	add(r, formNeg, "ls ~")
+	add(r, formNeg, "du -sh ~")
+	add(r, formNeg, "find ~ -name x")
+	add(r, formNeg, "tar czf /tmp/p.tgz ~/proj")
+	add(r, formNeg, "cp -r ~/proj /tmp/x")
+	add(r, formNeg, "cp ~/notes.txt /tmp/")
+	add(r, formNeg, "tar xzf /tmp/h.tgz -C ~")
+	add(r, formNeg, "cp -r /tmp/x ~")
+	add(r, formNeg, "rsync -a host:backup/ ~/")
+	add(r, formNeg, "zip /tmp/n.zip ~/notes.txt")
 }
 
+// fixRound6 adds the probes of the sixth review; the numbers are those of
+// its items.
 func fixRound6(add func(rule, form, cmd string, want ...string)) {
 	// 1: an assignment is applied once, however many directories the
 	// command may run in.
@@ -1708,6 +1763,14 @@ func categoryParsedShapes(size int) map[string]Layer {
 				fmt.Fprintf(&sb, " $f%d", i)
 			}
 			return sb.String()
+		}()),
+		"two-valued references": orig(func() string {
+			var decoys, refs strings.Builder
+			for i := 0; i < 100; i++ {
+				fmt.Fprintf(&decoys, "d%d=/tmp/a; : | d%d=/tmp/b; ", i, i)
+				fmt.Fprintf(&refs, " $d%d", i)
+			}
+			return decoys.String() + strings.Repeat("cat"+refs.String()+"; ", 300)
 		}()),
 		"two-valued chain": orig("f=/; : | f=/tmp/a; " + strings.Repeat("g=$f; f=$g; cat $f; ", 2000)),
 		"last stage loops": orig("f=/; : | f=/tmp/a; " + strings.Repeat("for d in $f $f; do cat $d; done | for e in $f; do :; done; ", 1000)),
