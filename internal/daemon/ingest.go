@@ -54,25 +54,6 @@ func (d *Daemon) serveIngest(l *net.UnixListener) {
 	}
 }
 
-// serveAlerts accepts and closes subscriber connections; findings are not
-// streamed yet, and an unaccepted connection would leave a subscriber
-// waiting forever.
-func (d *Daemon) serveAlerts(l *net.UnixListener) {
-	defer d.conns.Done()
-	for {
-		c, err := l.AcceptUnix()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			d.log.Printf("accept on alerts socket: %v", err)
-			time.Sleep(acceptBackoff)
-			continue
-		}
-		_ = c.Close()
-	}
-}
-
 func (d *Daemon) handle(c *net.UnixConn) {
 	defer func() { _ = c.Close() }()
 	peer, err := peerCred(c)

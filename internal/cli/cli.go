@@ -25,6 +25,9 @@ commands:
                  [--key-file <path> | --no-key] [--max-ratchet <steps>]
                  exit status 0: passed, 1: failed, 2: passed with unclean gaps
   status         check the daemon, the log, the hooks and the notifier
+  notify         show findings as desktop notifications, as the user service
+                 orangebox-notify does; reconnects when the daemon restarts
+                 [--socket <path>] [--min-severity <level>] [--config <path>]
   hook --harness <name> [--socket <path>]
                  send one hook event from stdin to orangeboxd; always exits 0
                  and prints nothing
@@ -63,6 +66,8 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runVerify(rest, stdin, stdout, stderr)
 	case "status":
 		return runStatus(rest, stdout, stderr)
+	case "notify":
+		return runNotify(rest, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "orangebox %s\n", version.String())
 		return 0

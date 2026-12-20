@@ -99,6 +99,8 @@ type Daemon struct {
 	// skips counts, by session, the events stored and not analysed that no
 	// finding has told of yet, see skipped.
 	skips map[string]*skips
+
+	alerting
 }
 
 // throttle lets a repeated message through once per logEvery and counts
@@ -151,6 +153,7 @@ func Run(ctx context.Context, cfg config.Config, configPath string) error {
 	}
 	d := New(cfg, configPath)
 	d.EnableDetection()
+	d.sleepSrc = logindSource{}
 	return d.Run(ctx)
 }
 
@@ -184,6 +187,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.wrap != nil {
 		d.st = d.wrap(st)
 	}
+	stopAlerts := d.startAlerts()
 	go d.runObservers()
 	d.startEntries(notes)
 
@@ -197,6 +201,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.drain()
 	d.finishObservers(d.drainLimit)
 	d.tellSkips(time.Now(), true)
+	stopAlerts()
 	d.appendData(entry.KindDaemonStop, struct {
 		Reason string `json:"reason"`
 	}{reason})
@@ -249,6 +254,8 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 			d.process(r)
 		case drafts := <-d.obsOut:
 			d.appendAll(drafts)
+		case dr := <-d.side:
+			d.append(dr)
 		case <-skipT.C:
 			telling = false
 		case <-hb.C:
@@ -312,6 +319,8 @@ func (d *Daemon) drain() {
 			d.process(r)
 		case drafts := <-d.obsOut:
 			d.appendAll(drafts)
+		case dr := <-d.side:
+			d.append(dr)
 		case <-done:
 			return
 		}
@@ -399,6 +408,9 @@ func (d *Daemon) append(dr store.Draft) (entry.Body, bool) {
 	}
 	d.lastAppend = time.Now()
 	d.unsynced = true
+	if dr.Kind == entry.KindFinding {
+		d.alert(b, dr.Data)
+	}
 	if err != nil {
 		if ok, held := d.refusals.allow(time.Now()); ok {
 			d.log.Printf("entry %d stored, then: %v%s", b.Seq, err, heldNote(held))

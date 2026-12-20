@@ -171,6 +171,29 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 	}
 }
 
+func TestWebhookURLMustBeHTTP(t *testing.T) {
+	for _, u := range []string{"http://127.0.0.1:9/x", "https://hooks.example/a?token=1", "HTTPS://hooks.example", ""} {
+		if _, _, err := Load(writeConfig(t, "[webhook]\nurl = \""+u+"\"\n")); err != nil {
+			t.Errorf("%q: %v", u, err)
+		}
+	}
+	for _, u := range []string{
+		"ftp://user:secret@hooks.example/x", "file:///etc/passwd", "unix:///run/x.sock", "hooks.example/x",
+		"https://", "https:///path", "http://user:secret@[::1", "javascript:alert(1)",
+	} {
+		_, _, err := Load(writeConfig(t, "[webhook]\nurl = \""+u+"\"\n"))
+		if err == nil {
+			t.Errorf("%q: Load succeeded", u)
+			continue
+		}
+		// The error is recorded in the log, and webhook URLs often carry
+		// a token.
+		if !strings.Contains(err.Error(), "webhook.url must be an http or https URL") || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), u) {
+			t.Errorf("%q: err = %v", u, err)
+		}
+	}
+}
+
 func TestLoadUnreadableFileIsAnError(t *testing.T) {
 	if _, _, err := Load(t.TempDir()); err == nil {
 		t.Fatal("Load of a directory succeeded")

@@ -64,6 +64,8 @@ type env struct {
 	// queued for the observers and the time a shutdown waits for them.
 	queueBytes int
 	drainLimit time.Duration
+	// setup, when set, adjusts the daemon before it runs.
+	setup func(*Daemon)
 }
 
 // newEnv prepares a state directory with a fresh key, a run directory that
@@ -130,6 +132,9 @@ func (e *env) start(observers ...Observer) *running {
 	}
 	for _, o := range observers {
 		r.d.AddObserver(o)
+	}
+	if e.setup != nil {
+		e.setup(r.d)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
