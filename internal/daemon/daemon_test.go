@@ -246,7 +246,7 @@ func compact(t *testing.T, b []byte) string {
 
 func (r *running) send(harness string, raw []byte) {
 	r.t.Helper()
-	if err := client.Send(r.cfg.IngestSocket(), harness, raw, 2*time.Second); err != nil {
+	if err := client.Send(r.cfg.IngestSocket(), harness, raw, waitLimit); err != nil {
 		r.t.Fatalf("Send: %v; log: %s", err, r.logs.String())
 	}
 }
@@ -633,6 +633,8 @@ func TestSIGHUPWritesConfigLoad(t *testing.T) {
 	if got := dataMap(t, r.records()[3]); !reflect.DeepEqual(got, map[string]any{"file": e.cfgPath, "sha256": hex.EncodeToString(sum[:])}) {
 		t.Fatalf("config_load data = %v", got)
 	}
+	// The entry is written before the settings it names are in force.
+	r.waitFor("the reloaded message_max_bytes", func() bool { return r.d.msgMax.Load() == 2048 })
 	r.sendRaw(client.Envelope("claude-code", []byte(`{"x":"`+strings.Repeat("c", 3000)+`"}`)))
 	if _, truncated := unparsedOf(t, r.records()[len(r.records())-1]); !truncated {
 		t.Fatal("reloaded message_max_bytes was not applied")
