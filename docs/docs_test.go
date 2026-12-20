@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -218,5 +219,30 @@ func TestReadmeCommandsExist(t *testing.T) {
 	}
 	if used < 10 {
 		t.Errorf("found only %d orangebox commands in the shell blocks of %s", used, readme)
+	}
+}
+
+// TestDocsStateTheHookBudget: the time the documents say the hook waits is
+// the hook's own budget.
+func TestDocsStateTheHookBudget(t *testing.T) {
+	want := strconv.FormatInt(cli.HookBudget.Milliseconds(), 10)
+	for _, c := range []struct {
+		path string
+		re   *regexp.Regexp
+	}{
+		{readme, regexp.MustCompile(`hook waits at most (\d+) ms`)},
+		{"threat-model.md", regexp.MustCompile(`hook waits at most (\d+) ms`)},
+		{protocolDoc, regexp.MustCompile("(\\d+) ms together \\(`cli\\.HookBudget`\\)")},
+	} {
+		doc := strings.Join(strings.Fields(read(t, c.path)), " ")
+		found := c.re.FindAllStringSubmatch(doc, -1)
+		if len(found) == 0 {
+			t.Errorf("%s does not state the hook's budget in the form %q", c.path, c.re)
+		}
+		for _, m := range found {
+			if m[1] != want {
+				t.Errorf("%s says %q, but cli.HookBudget is %s ms", c.path, m[0], want)
+			}
+		}
 	}
 }

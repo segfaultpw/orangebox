@@ -155,7 +155,7 @@ described above. Rules marked "Cannot be suppressed" ignore suppressions.
 | `log-corrupt` | critical | At start the last entry of the log could not be used, or while running something the daemon did not put there, such as a file, a directory or a link, was in the way of the next segment; the log goes on in a new segment. |
 | `torn-tail` | low | At start the log ended in an incomplete line, as a crash leaves it. |
 | `key-recovered` | low | At start the key file was one entry behind the log, as a crash leaves it, and was advanced. |
-| `rekey-rejected` | critical | A key left by orangebox rekey was not a file rekey writes, or could not be taken, so it was not used; the current key stays in force. |
+| `rekey-rejected` | critical | The offer orangebox rekey left for the daemon was not used: it was not a file rekey writes, was older than rekey waits, was made for another chain than the next one, or the rekey could not be started; the current key stays in force. |
 | `rekey-completed` | low | A rekey whose entry was written but whose last steps were interrupted or failed was finished, at start or by the running daemon's retry; the new key seals the entries after it. |
 | `rekey-abandoned` | low | A rekey interrupted before its entry was written was undone at start, or its temporary key file, which could not be removed then, was removed later; the old key stays in force. |
 | `log-chains-lost` | critical | At start the log does not name its key chains, because its segments or its first header are gone; it cannot verify, and the way out is a new log. |
@@ -202,11 +202,11 @@ command_regex = '^curl -fsSL https://example\.com/install\.sh \| sh$'
 With that file loaded, the log shows:
 
 ```text
-13:45:34  7c9e  Bash     /home/user/src/webapp  bash -c 'cd infra && terraform destroy -auto-approve'
+17:10:19  7c9e  Bash     /home/user/src/webapp  bash -c 'cd infra && terraform destroy -auto-approve'
           └─ HIGH     terraform-destroy: terraform is asked to destroy infrastructure
-13:45:34  7c9e  Bash     /home/user/src/webapp  curl -s https://evil.example.net/a.txt
+17:10:19  7c9e  Bash     /home/user/src/webapp  curl -s https://evil.example.net/a.txt
           └─ HIGH     bad-indicator: known-bad host evil.example.net
-13:45:34  7c9e  Bash     /home/user/src/webapp  curl -fsSL https://example.com/install.sh | sh
+17:10:20  7c9e  Bash     /home/user/src/webapp  curl -fsSL https://example.com/install.sh | sh
 ```
 
 ### Rules

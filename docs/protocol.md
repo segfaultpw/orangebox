@@ -46,34 +46,73 @@ a crash of the daemon loses nothing it acknowledged, while a power loss can
 lose up to the last 100 ms.
 
 If the daemon cannot write the entry at all (for example the disk is
-full), it acknowledges anyway: a harness hook must never be held up or
-fail because of the recorder. The daemon counts the events it could not
-store and records the count as soon as it can write again.
+full), it acknowledges anyway, so that a hook is not held up longer than
+its own time limit or made to fail by the recorder. It counts what it
+could not write, and with the next entry it does write it records a
+`refused` entry with the count, how many of them were events, and the
+times of the first and the last.
 
 The daemon gives a client 2 seconds from accepting the connection to send
-its message. Whatever arrived by then is stored and acknowledged as usual.
-A connection that sends nothing at all is acknowledged and not stored, so
-it can serve as a check that the daemon is up (`orangebox status` uses it
-that way).
+its message. If the client has not finished by then, what arrived is stored
+once, as a message that is not an envelope, and acknowledged, unless the
+connection is closed first to make room at the connection cap (below). A
+connection that sends nothing at all is acknowledged and not stored, so it
+can serve as a check that the daemon is up (`orangebox status` uses it that
+way).
+
+### Limits on one uid
+
+The hooks and the agent run as the same user, so the daemon cannot tell
+them apart and drops nothing for its rate. It bounds what one uid can hold
+open instead, and says so in the log:
+
+- **Connections.** One uid may have `flood.max_conns_per_uid` connections
+  open at once (default 1,024, lowered at start to what the daemon's limit
+  of open files allows). When a new one arrives at the cap, the uid's
+  oldest connection that has not yet sent a whole message is closed,
+  without an ack, and what it had sent is dropped. Only when every one of
+  the uid's connections has sent a whole message and waits to be written is
+  the new connection closed unread. Both are counted in an
+  `intake-conns-full` finding, at most one per uid every 60 seconds.
+- **Bytes of large messages.** The first 64 KiB of every message are read
+  without asking. Beyond that a uid has a budget of 64 MiB for the messages
+  it has in memory. A reader that would go past it waits for room until
+  its read deadline, and is then closed without an ack; such closes are
+  counted in an `intake-bytes-full` finding on the same 60-second limit.
+  Most hook events are far below 64 KiB and never wait for this budget; an
+  event that carries a large file write or tool output is a large message
+  like any other.
+- **Rate.** A rate above `flood.events_per_second` (default 200) from one
+  uid that lasts `flood.sustain_seconds` (default 5) raises the critical
+  finding `intake-flood`, at most once per uid every 60 seconds; while the
+  flood goes on it is told again each minute, and once more when it ends.
+  Every event is still recorded.
 
 ### Time budget on the client side
 
 Set a time limit on the whole exchange and never let a failure reach the
 agent. The Claude Code hook client, `orangebox hook`, gives reading the
 event from the harness, the connect, the write and the wait for the byte
-400 ms together, so that the process finishes within the 500 ms it promises
-the harness, and on any failure it exits 0 without printing anything.
-Writing the entry usually takes a few milliseconds. The daemon reads
-connections concurrently, so a slow sender does not delay anyone else, but
-a single writer appends the entries one at a time, so a backlog of entries
-to write, from a burst of messages by any local process, can delay the byte
-past 400 ms. The hook then gives up and the
-tool runs: an event already sent is still written, after the tool may have
-started; one only partly sent is stored as a message that is not an
-envelope; one that could not be sent at all is lost. A client that sends
-its message and closes without waiting for the byte is in the same
-position: the event is normally recorded, but not necessarily before the
-tool runs.
+400 ms together (`cli.HookBudget`), so that the process is designed to
+finish within the 500 ms it promises the harness, and on any failure it
+exits 0 without printing anything. When the daemon closes the connection
+without an ack (an eviction at the connection cap, for example), the hook
+sends the event once more in what is left of the 400 ms.
+
+The daemon reads connections concurrently, so a slow sender does not delay
+anyone else, but a single writer appends the entries one at a time. Messages
+of at most 64 KiB, which most hook events are, have a queue of their own
+that the writer serves first: a larger message is written only when no small
+one waits, or after 8 small ones went by while it waited. A flood of large
+messages therefore delays a small event's entry by at most the one large
+write in progress, while a flood of small messages delays it by the backlog
+of small entries ahead of it. When the byte does not come within the 400 ms,
+the hook gives up and the tool runs: an event already sent is still written,
+after the tool may have started; one only partly sent is stored as a message
+that is not an envelope; one that could not be sent at all, or whose
+connection was closed twice without an ack, is lost. A client that sends its
+message and closes without waiting for the byte is in the same position: the
+event is normally recorded, but not necessarily before the tool runs.
 
 ## The envelope
 
@@ -119,7 +158,7 @@ if [ "$ack" = 06 ]; then echo "on record"; else echo "no ack" >&2; exit 1; fi
 It prints `on record`, and `orangebox log` then shows:
 
 ```text
-13:43:46  -     other                  my-harness PreToolUse
+17:10:19  -     other                  my-harness PreToolUse
 ```
 
 A harness that can run a command for each event does not need to speak the
@@ -202,37 +241,106 @@ daemon package imports it. `internal/adapter/claudecode` is the reference.
 ## Log entries
 
 Each line of a segment file in `/var/lib/orangebox/` is one entry. This is
-the third entry of a new log, the record of loading an empty rules
+the fourth entry of a new log, the record of loading an empty rules
 directory:
 
 ```json
-{"hash":"d6c523d83041682a3982f8b5d8443c8d9fe164abd6bb658b083d549efd72915a","mac":"2cb6c2fdff465354f190a949ffb41798f5ca5ac74349bc6abfb77c3ef270ee6d","body":{"seq":3,"ts":"2026-12-20T16:45:01.141803756Z","prev":"89817e2392ea5dd774a94812c18b5006ee253a76379423b555e126c0eda35f34","kind":"config_load","data":{"file":"rules.d","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","rules":0,"suppressions":0,"indicators":0}}}
+{"hash":"bea37033ddbd07637cdcc8944b75271ac4dbb39e1f8b4fbaf4b374c759aa9df5","mac":"32c74162e825f0d25da8818a0b2579d8640ce1fecd9da780cc90ddce942fe6f1","body":{"seq":4,"ts":"2026-12-20T20:06:04.110047911Z","prev":"df0fd22bbbd01d755e9f7e6ef57ce434b02823257ce103eb5bafbd1584778f14","kind":"config_load","data":{"file":"rules.d","sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","rules":0,"suppressions":0,"indicators":0}}}
 ```
 
 The body of an event entry also has `peer`, `harness`, `norm` (the
-normalized event) and `raw` (the harness's event as received).
+normalized event) and `raw` (the harness's event as received). Optional
+body fields come in the order `peer`, `harness`, `norm`, `raw`, `data`.
 
 `hash` is the SHA-256 of the bytes of `body` exactly as written, so
-checking it never re-serializes anything. `mac` is HMAC-SHA256, keyed with
-the key for that entry's `seq`, of the 32 raw bytes of the hash. The key
-for the first entry of a chain is the root key printed by
-`orangebox init` or `orangebox rekey`; each next key is
-HMAC-SHA256(previous key, `orangebox-ratchet`). `prev` is the `hash` of the
-entry before, and is empty for the first entry and after a recovered
-corrupt segment.
+checking it never re-serializes anything. `prev` is the `hash` of the entry
+before, and is empty for the first entry of a log and for the first entry
+after a recovered corrupt segment.
+
+### Keys
+
+These are the derivations in `internal/seal`, with HMAC-SHA256(key, message):
+
+| Name | Value | Where it is |
+|---|---|---|
+| R, the root key | 32 random bytes | Printed once by `orangebox init` or `orangebox rekey` as the recovery code. In no file; the daemon never has it. |
+| S, the seal start state | HMAC-SHA256(R, `orangebox seal`) | The key of the chain's first entry (`seal.Start`). |
+| T, the tag key | HMAC-SHA256(R, `orangebox tag`) | Only in the memory of `init`, `rekey` and `verify` (`seal.TagKey`). |
+| K_n, the key of the chain's n-th entry | K_1 = S, K_(n+1) = HMAC-SHA256(K_n, `orangebox-ratchet`) | The daemon holds the key for the next entry, in memory and in `seal.key` (`seal.Next`). |
+| tag of chain number o | hex HMAC-SHA256(T, `orangebox chain` followed by o as 8 bytes big endian) | Public: in the log (`seal.ChainTag`). |
+
+`mac` is the hex HMAC-SHA256, keyed with K of the entry's position in its
+chain, of the 32 raw bytes of the hash: the entry with seq q in a chain
+that starts at seq s is sealed with K_(q-s+1).
+
+The recovery code is `obx1` followed, in groups of four separated by
+dashes, by the unpadded base32 (standard alphabet) of R and the first 3
+bytes of SHA-256(R). Case, spaces and dashes are ignored when it is read.
+
+### Chains
+
+A chain is the run of entries sealed from one root key. The chain `init`
+starts is chain 0; each rekey that takes effect starts the next. A chain is
+named by a chain reference, `{"ordinal":O,"start":S,"tag":"<64 hex>"}`:
+its number, the seq of its first entry, and its tag. Only whoever holds the
+chain's root can compute the tag, but anyone can read it; it ties a root
+key to its chain number, while the start is fixed by the sealed entries.
+
+The first entry of every segment is a `segment_header`:
+
+```json
+{"prev_segment":"","chain":{"ordinal":0,"start":1,"tag":"1bef86714ea9520a2dfa86558920e614f3aa35ae1ebb50b629844d676c00c1f8"}}
+```
+
+`prev_segment` names the segment written before, empty in the first
+segment of a log; `chain` is the chain in force; `earlier` lists every
+chain before it, in order, and is left out for chain 0. A header without
+`chain` is written only by a store that has lost its chains, and fails
+verify.
+
+A rekey is recorded by a `rekey` entry, the last entry the old chain
+seals:
+
+```text
+{"next_seq":12,"chain":{"ordinal":1,"start":12,"tag":"<64 hex>"}}
+```
+
+The entry after it, at `next_seq`, is the `segment_header` of a new
+segment, sealed with S of the new chain and naming the same chain.
+
+### Other kinds
 
 `kind` is one of `event`, `finding`, `heartbeat`, `notifier_connect`,
 `notifier_disconnect`, `prune`, `daemon_start`, `daemon_stop`, `suspend`,
 `resume`, `config_load`, `rekey`, `segment_header` and `refused`. Entries
-other than events carry their details in `data`; a finding's `data` holds
-`rule`, `severity`, `message`, `layer`, `evidence`, `ref` (the seq of the
-entry it is about) and, when it links several entries, `related`.
+other than events carry their details in `data`:
 
-Segments are named `<UTC date>-<first seq>.jsonl`, rotate daily and at
-256 MiB. Every segment but the first starts with a `segment_header` entry
-naming the segment before it.
-`orangebox log --json` prints each entry with its findings as one JSON
-object per line.
+- A finding: `rule`, `severity`, `message`, `layer`, `evidence`, `ref`
+  (the seq of the entry it is about) and, when it links several entries,
+  `related`.
+- `prune`: one entry per prune, written and synced before any segment is
+  removed. `cutoff` is the time the segments were older than, and
+  `segments` lists them oldest first, with the lowest and highest seq of
+  each.
+- `refused`: `count` entries the store could not write between the times
+  `from` and `to`, `events` of them events whose hooks were acknowledged.
+
+```text
+prune:   {"cutoff":"<time>","segments":[{"name":"<segment>","first_seq":N,"last_seq":M}]}
+refused: {"count":N,"events":M,"from":"<time>","to":"<time>"}
+```
+
+While free space is below the storage floor, an event entry keeps its
+`norm` but its `raw` is replaced by
+`{"degraded":true,"size":N,"sha256":"<64 hex>"}`, the size and SHA-256 of
+the event as received. For a message that was not an envelope the marker
+also has `"unparsed":true` (and `"truncated":true` when it was cut at
+`message_max_bytes`), and the size and hash are those of the whole
+message.
+
+Segments are named `<UTC date>-<first seq, 12 digits>.jsonl` and rotate
+daily, at 256 MiB, and at every rekey. `orangebox log --json` prints each
+entry with its findings as one JSON object per line.
 
 ## The alert stream
 
