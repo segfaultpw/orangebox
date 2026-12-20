@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -77,6 +78,7 @@ type Observer interface {
 type appender interface {
 	Append(store.Draft) (entry.Body, error)
 	Rekey(seal.Key) error
+	RecordPrune(store.PrunePlan) error
 	TakeNotes() []store.RecoveryNote
 	Sync() error
 	Close() error
@@ -109,6 +111,17 @@ type Daemon struct {
 
 	reqs  chan *request
 	conns sync.WaitGroup
+	// ingest bounds the connections of each uid, whose cap is maxConns, and
+	// peerOf reads a connection's credentials; tests replace it. poke tells
+	// the pipeline that a connection was refused.
+	ingest   *connCap
+	maxConns atomic.Int64
+	peerOf   func(*net.UnixConn) (*entry.Peer, error)
+	poke     chan struct{}
+	// flood measures the event rate of each uid, and limitsDue says its
+	// findings or the connection cap's are to be looked at.
+	flood     *floodMeter
+	limitsDue bool
 	// obsQ holds the stored events waiting for the observers and obsOut
 	// carries their drafts back to the pipeline. drainLimit is how long a
 	// shutdown waits for them.
@@ -120,6 +133,7 @@ type Daemon struct {
 	skips map[string]*skips
 
 	alerting
+	upkeep
 }
 
 // throttle lets a repeated message through once per logEvery and counts
@@ -145,11 +159,16 @@ func New(cfg config.Config, configPath string) *Daemon {
 		configPath: configPath,
 		log:        log.New(os.Stderr, "orangeboxd: ", 0),
 		reqs:       make(chan *request),
+		ingest:     newConnCap(connsEvery),
+		peerOf:     peerCred,
+		poke:       make(chan struct{}, 1),
+		flood:      newFloodMeter(floodEvery),
 		obsQ:       newObsQueue(observeQueue, observeQueueBytes),
 		obsOut:     make(chan []store.Draft),
 		drainLimit: shutdownDrain,
 	}
 	d.msgMax.Store(int64(cfg.MessageMaxBytes))
+	d.maxConns.Store(int64(cfg.Flood.MaxConnsPerUID))
 	return d
 }
 
@@ -208,6 +227,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	stopAlerts := d.startAlerts()
 	go d.runObservers()
 	d.startEntries(notes)
+	stopUpkeep := d.startUpkeep()
 
 	d.conns.Add(2)
 	go d.serveIngest(ls.ingest)
@@ -216,8 +236,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	reason := d.loop(ctx, sigs)
 
 	ls.close()
+	stopUpkeep()
 	d.drain()
 	d.finishObservers(d.drainLimit)
+	d.limits(time.Now(), true)
 	stopAlerts()
 	d.appendData(entry.KindDaemonStop, struct {
 		Reason string `json:"reason"`
@@ -265,6 +287,11 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 	skipT.Stop()
 	defer skipT.Stop()
 	telling := false
+	// limT is armed while a finding of the flood meter or the connection
+	// cap is held back for its minute.
+	limT := time.NewTimer(time.Hour)
+	limT.Stop()
+	defer limT.Stop()
 	for {
 		select {
 		case r := <-d.reqs:
@@ -273,6 +300,14 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 			d.appendAll(drafts)
 		case sd := <-d.side:
 			d.appendSide(sd)
+		case r := <-d.readings:
+			d.applySpace(r, 0)
+		case p := <-d.prunes:
+			d.recordPrune(p)
+		case <-d.poke:
+			d.limitsDue = true
+		case <-limT.C:
+			d.limitsDue = true
 		case <-skipT.C:
 			telling = false
 		case <-hb.C:
@@ -316,6 +351,12 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 			skipT.Reset(skipEvery / 4)
 			telling = true
 		}
+		if d.limitsDue {
+			d.limitsDue = false
+			if next := d.limits(time.Now(), false); !next.IsZero() {
+				limT.Reset(time.Until(next))
+			}
+		}
 	}
 }
 
@@ -345,6 +386,7 @@ func (d *Daemon) drain() {
 			d.appendAll(drafts)
 		case sd := <-d.side:
 			d.appendSide(sd)
+		case <-d.poke:
 		case <-done:
 			return
 		}
@@ -582,6 +624,13 @@ func (d *Daemon) reloadConfig() {
 	next.StateDir, next.RunDir, next.RulesDir, next.SegmentMaxBytes = d.cfg.StateDir, d.cfg.RunDir, d.cfg.RulesDir, d.cfg.SegmentMaxBytes
 	d.cfg = next
 	d.msgMax.Store(int64(next.MessageMaxBytes))
+	d.maxConns.Store(int64(next.Flood.MaxConnsPerUID))
+	if d.retention.Swap(int64(next.RetentionDays)) != int64(next.RetentionDays) {
+		select {
+		case d.pruneNow <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // append stores dr. Failures are logged and never stop the daemon.
@@ -602,6 +651,7 @@ func (d *Daemon) append(dr store.Draft) (entry.Body, bool) {
 		}
 	}
 	d.storeNotes()
+	d.tellLost()
 	return b, true
 }
 
@@ -620,9 +670,15 @@ func (d *Daemon) appendData(k entry.Kind, v any) (entry.Body, bool) {
 	return d.append(store.Draft{Kind: k, Data: data})
 }
 
-// refused handles a draft the store could not write.
+// refused handles a draft the store could not write: it is counted, and
+// the count is recorded with the next entry the store takes, see tellLost.
+// The refused entry that tells the count is not counted itself.
 func (d *Daemon) refused(dr store.Draft, err error) {
-	if ok, held := d.refusals.allow(time.Now()); ok {
+	now := time.Now()
+	if dr.Kind != entry.KindRefused {
+		d.lost.add(dr.Kind, now)
+	}
+	if ok, held := d.refusals.allow(now); ok {
 		d.log.Printf("%s entry not stored: %v%s", dr.Kind, err, heldNote(held))
 	}
 }

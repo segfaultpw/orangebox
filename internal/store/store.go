@@ -106,6 +106,17 @@ type Store struct {
 	// headerFor is the previous segment's name while the active segment
 	// still lacks its header entry.
 	headerFor string
+	// rotate makes the next entry start a new segment whatever the date and
+	// the size, and holdKey keeps appends from writing the key file; advance
+	// uses both.
+	rotate, holdKey bool
+	// chainStart is the first seq the current chain's root key sealed and
+	// chainOrd the number of rekeys that took effect before it; every
+	// segment header carries both.
+	chainStart, chainOrd uint64
+	// accountRekey is set by recover when a rekey entry is on record whose
+	// key was lost, until a segment header after it is on disk, see advance.
+	accountRekey bool
 
 	lastSeq  uint64
 	lastHash string
@@ -248,6 +259,7 @@ func (s *Store) Rekey(next seal.Key) error {
 	// is synced: Open then finishes the switch from NextKeyFileName, and
 	// without the entry it undoes it.
 	s.state = pending
+	s.chainStart, s.chainOrd = pending.Seq, s.chainOrd+1
 	s.dirty = true
 	s.finishing = true
 	s.finishStep = finishSync
@@ -449,7 +461,7 @@ func (s *Store) usable() error {
 // header, so the caller's entry gets the seq that follows.
 func (s *Store) prepare(now time.Time) error {
 	date := utcDate(now)
-	if s.seg == nil || date != s.segDate || s.segSize >= s.maxBytes {
+	if s.seg == nil || s.rotate || date != s.segDate || s.segSize >= s.maxBytes {
 		f, name, err := s.newSegment(date)
 		if err != nil {
 			return err
@@ -467,13 +479,12 @@ func (s *Store) prepare(now time.Time) error {
 		}
 		s.seg, s.segName, s.segDate, s.segSize = f, name, date, 0
 		s.headerFor = prev
+		s.rotate = false
 	}
 	if s.headerFor == "" {
 		return nil
 	}
-	data, err := json.Marshal(struct {
-		PrevSegment string `json:"prev_segment"`
-	}{s.headerFor})
+	data, err := json.Marshal(SegmentHeader{PrevSegment: s.headerFor, ChainStart: s.chainStart, Chain: s.chainOrd})
 	if err != nil {
 		return fmt.Errorf("encode segment header: %w", err)
 	}
@@ -524,7 +535,7 @@ func (s *Store) writeEntry(now time.Time, d Draft, advanceKey bool) (entry.Body,
 	s.dirty = true
 	// While a rekey entry is not on disk yet the key file stays on the old
 	// chain, as the rekey entry's own append leaves it.
-	if !advanceKey || (s.finishing && s.finishStep == finishSync) {
+	if !advanceKey || s.holdKey || (s.finishing && s.finishStep == finishSync) {
 		return body, nil
 	}
 	if err := seal.WriteState(s.keyFile, s.state); err != nil {

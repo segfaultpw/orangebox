@@ -34,6 +34,11 @@ type request struct {
 
 // serveIngest accepts connections until l is closed. It is counted in
 // d.conns, so every handler it starts is counted before drain can see zero.
+//
+// A connection of a uid that has its cap of connections open is closed
+// here, before anything is read from it and before it gets a goroutine or
+// a buffer, so that connections past the cap cost the daemon an accept and
+// a close each.
 func (d *Daemon) serveIngest(l *net.UnixListener) {
 	defer d.conns.Done()
 	for {
@@ -46,20 +51,33 @@ func (d *Daemon) serveIngest(l *net.UnixListener) {
 			time.Sleep(acceptBackoff)
 			continue
 		}
+		// The uid is the kernel's word for who connected, never the
+		// message's.
+		peer, perr := d.peerOf(c)
+		key, limit := peerKey(peer), int(d.maxConns.Load())
+		if !d.ingest.acquire(key, limit) {
+			_ = c.Close()
+			d.ingest.refuse(peer, limit)
+			select {
+			case d.poke <- struct{}{}:
+			default:
+			}
+			continue
+		}
 		d.conns.Add(1)
 		go func() {
 			defer d.conns.Done()
-			d.handle(c)
+			defer d.ingest.release(key)
+			if perr != nil {
+				d.log.Printf("peer credentials: %v", perr)
+			}
+			d.handle(c, peer)
 		}()
 	}
 }
 
-func (d *Daemon) handle(c *net.UnixConn) {
+func (d *Daemon) handle(c *net.UnixConn, peer *entry.Peer) {
 	defer func() { _ = c.Close() }()
-	peer, err := peerCred(c)
-	if err != nil {
-		d.log.Printf("peer credentials: %v", err)
-	}
 	if err := c.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
 		d.log.Printf("set read deadline: %v", err)
 	}

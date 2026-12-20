@@ -298,3 +298,40 @@ func TestLogindSourceWithoutABus(t *testing.T) {
 		t.Fatalf("inhibit = %v, %v; want an error", lock, err)
 	}
 }
+
+// TestSuspendHandoffIsBounded: the machine is let go two seconds after the
+// suspend signal at the latest, also when the pipeline does not take the
+// suspend entry at all.
+func TestSuspendHandoffIsBounded(t *testing.T) {
+	logs := &syncBuffer{}
+	// Nothing takes the entry.
+	w := &sleepWatch{out: make(chan sideDraft), log: log.New(logs, "", 0), limit: 100 * time.Millisecond}
+	start := time.Now()
+	w.record(context.Background(), entry.KindSuspend, true)
+	if took := time.Since(start); took < 100*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("record returned after %v, want after its limit of 100ms", took)
+	}
+	if !strings.Contains(logs.String(), "the suspend entry was not recorded within 100ms; letting the machine sleep") {
+		t.Fatalf("log = %q", logs.String())
+	}
+
+	// The limit covers the handover and the wait for the sync together.
+	logs = &syncBuffer{}
+	out := make(chan sideDraft)
+	w = &sleepWatch{out: out, log: log.New(logs, "", 0), limit: 300 * time.Millisecond}
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		<-out
+	}()
+	start = time.Now()
+	w.record(context.Background(), entry.KindSuspend, true)
+	if took := time.Since(start); took < 250*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("record returned after %v, want at its limit of 300ms", took)
+	}
+	if !strings.Contains(logs.String(), "the suspend entry was not on disk within 300ms; letting the machine sleep") {
+		t.Fatalf("log = %q", logs.String())
+	}
+	if suspendSyncLimit != 2*time.Second {
+		t.Fatalf("the whole hold is %v, want 2s", suspendSyncLimit)
+	}
+}

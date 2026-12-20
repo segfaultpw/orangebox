@@ -92,10 +92,9 @@ func lostKeyLog(t *testing.T, noted bool) *testLog {
 	return l
 }
 
-// TestVerifyPromptsAgainWhenNoChainMatches: the prompt says what does not
-// verify without calling a key missing. Every key entered counts: one that
+// TestVerifyPromptCountsEveryKey: every key entered counts: one that
 // matches nothing fails the run even when a later one is right.
-func TestVerifyPromptsAgainWhenNoChainMatches(t *testing.T) {
+func TestVerifyPromptCountsEveryKey(t *testing.T) {
 	l := newTestLog(t)
 	l.event(event.Event{SessionID: "s1", Event: event.Prompt}, "")
 	l.close()
@@ -103,16 +102,15 @@ func TestVerifyPromptsAgainWhenNoChainMatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	asked := fakeTerminal(t, seal.EncodeRoot(wrong), seal.EncodeRoot(wrong), seal.EncodeRoot(l.root))
+	asked := fakeTerminal(t, seal.EncodeRoot(wrong), seal.EncodeRoot(wrong), seal.EncodeRoot(l.root), "")
 	code, out, errs := runMain([]string{"verify", "--dir", l.dir}, nil)
-	if code != 1 || *asked != 3 || !strings.Contains(out, "Signatures:  FAILED using 3 keys from prompt\n             key number 1 matches nothing in this log: ") ||
+	if code != 1 || *asked != 4 || !strings.Contains(out, "Signatures:  FAILED using 3 keys from prompt\n             key number 1 matches nothing in this log: ") ||
 		strings.Contains(out, "do not verify") {
 		t.Fatalf("right key on the third prompt: %d asked %d\n%s\n%s", code, *asked, out, errs)
 	}
-	const ask = "Entries 1 to 1 do not verify with any key given: either their key is missing, or they were altered.\nAnother recovery code (Enter to stop): \n"
-	want := "Recovery code: \n" +
-		"That key matches nothing in this log. " + ask +
-		"That key matches nothing in this log. " + ask
+	// Nothing is said about a key before all of them are in.
+	want := "Enter every key you hold for this log, one per line; press Enter on an empty line to finish.\n" +
+		"Recovery code 1: \nRecovery code 2: \nRecovery code 3: \nRecovery code 4: \n"
 	if errs != want {
 		t.Fatalf("prompts %q, want %q", errs, want)
 	}
@@ -182,10 +180,44 @@ func TestWriteVerifyKeyChains(t *testing.T) {
 		!strings.Contains(buf.String(), "Signatures:  OK (5 entries) using k\n             the rekey at seq 3 did not take effect; the previous key continued\n") {
 		t.Fatalf("a rekey that did not take effect: %d\n%s", code, buf.String())
 	}
+	// A key that matches nothing may then be the one printed for that
+	// rekey, and the message says so first.
 	continued.UnusedRoots = []int{4}
 	buf.Reset()
-	if code := writeVerify(&buf, continued, "k", time.UTC, nil); code != 1 || !strings.Contains(buf.String(), "             key number 5 matches nothing in this log: ") {
+	if code := writeVerify(&buf, continued, "k", time.UTC, nil); code != 1 || !strings.Contains(buf.String(),
+		"             key number 5 matches nothing in this log: it may be the key printed for the rekey at seq 3, which did not take effect and so seals nothing; "+
+			"or the log may have been cut back to before that key's rekey, or the key belongs to another log.\n") {
 		t.Fatalf("an unmatched key with a rekey that did not take effect: %d\n%s", code, buf.String())
+	}
+
+	// When the ratchet budget ran out, the keys that matched nothing were
+	// not tried on all of the log, and are not called cut back or foreign.
+	buf.Reset()
+	short := verify.Report{
+		Entries: 9, FirstSeq: 1, ChainOK: true, MACChecked: true, MACOK: true, KeyChainCount: 1, LastTS: t0,
+		MACBudgetExhaustedAt: 7, MACBudgetReason: "the log claims an implausible sequence jump to seq 7", UnusedRoots: []int{1, 2},
+	}
+	if code := writeVerify(&buf, short, "3 keys from k", time.UTC, nil); code != 1 || strings.Contains(buf.String(), "cut back") || strings.Contains(buf.String(), "key number") ||
+		!strings.Contains(buf.String(), "             2 of the keys given verified nothing up to seq 7, where checking stopped; they were not tried on the entries from there on.\n"+
+			"             the log claims an implausible sequence jump to seq 7\n") {
+		t.Fatalf("unmatched keys with the budget exhausted: %d\n%s", code, buf.String())
+	}
+
+	// Keys of chains that were pruned are told in a plain line and fail
+	// nothing.
+	buf.Reset()
+	pruned := verify.Report{
+		Entries: 9, FirstSeq: 40, ChainOK: true, MACChecked: true, MACOK: true, KeyChainCount: 1, LastTS: t0,
+		FirstChainStart: 30, FirstChainOrdinal: 2, PrunedRoots: []int{0, 2},
+	}
+	if code := writeVerify(&buf, pruned, "3 keys from k", time.UTC, nil); code != 0 ||
+		!strings.Contains(buf.String(), "Signatures:  OK (9 entries) using 3 keys from k\n             2 keys belong to chains that were pruned\n") {
+		t.Fatalf("keys of pruned chains: %d\n%s", code, buf.String())
+	}
+	pruned.PrunedRoots = []int{1}
+	buf.Reset()
+	if code := writeVerify(&buf, pruned, "2 keys from k", time.UTC, nil); code != 0 || !strings.Contains(buf.String(), "             1 key belongs to chains that were pruned\n") {
+		t.Fatalf("one key of a pruned chain: %d\n%s", code, buf.String())
 	}
 
 	// Unmatched keys are listed up to a limit.

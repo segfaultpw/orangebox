@@ -750,3 +750,21 @@ func TestAlertingDoesNotDelayAck(t *testing.T) {
 		t.Fatalf("log = %q", r.logs.String())
 	}
 }
+
+// TestHubSaysWhatItDropsAtTheStop: an entry the hub still has to hand the
+// pipeline when it is stopped is not recorded, and a line says so.
+func TestHubSaysWhatItDropsAtTheStop(t *testing.T) {
+	logs := &syncBuffer{}
+	// Nothing takes the hub's entries.
+	h := newHub(log.New(logs, "", 0), make(chan sideDraft), time.Hour)
+	go h.run()
+	hubEnd, sub := net.Pipe()
+	defer func() { _ = sub.Close() }()
+	h.add(hubEnd, &entry.Peer{UID: 1000, PID: 7})
+	// The hub is now waiting to hand over the connect entry.
+	time.Sleep(50 * time.Millisecond)
+	h.stop(alertsStopLimit)
+	if !strings.Contains(logs.String(), "the alert stream is stopping: 1 notifier_connect entry was not recorded") {
+		t.Fatalf("log = %q", logs.String())
+	}
+}

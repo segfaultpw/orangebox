@@ -499,7 +499,7 @@ func TestCorruptLastLineIsKeptAndNewSegmentStarted(t *testing.T) {
 	if first.Body.Seq != 4 || first.Body.Prev != "" || first.Body.Kind != entry.KindSegmentHeader {
 		t.Fatalf("first entry after the damage = %+v, want header seq 4 with empty prev", first.Body)
 	}
-	if string(first.Body.Data) != `{"prev_segment":"`+filepath.Base(path)+`"}` {
+	if string(first.Body.Data) != `{"prev_segment":"`+filepath.Base(path)+`","chain_start":1,"chain":0}` {
 		t.Fatalf("header data = %s", first.Body.Data)
 	}
 	if hdr.Seq != 5 || hdr.Prev != first.Line.Hash {

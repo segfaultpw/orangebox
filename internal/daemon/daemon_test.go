@@ -118,11 +118,17 @@ type running struct {
 
 func (e *env) start(observers ...Observer) *running {
 	e.t.Helper()
-	before := len(e.records())
+	// Entries are told by their seq: a prune at start removes old ones.
+	var last uint64
+	if recs := e.records(); len(recs) > 0 {
+		last = recs[len(recs)-1].Body.Seq
+	}
 	loads := len(rulesLoads(e.t, e.records()))
 	r := &running{env: e, d: New(e.cfg, e.cfgPath), logs: &syncBuffer{}, errc: make(chan error, 1)}
 	r.d.log = log.New(r.logs, "orangeboxd: ", 0)
 	r.d.wrap = e.wrap
+	// The machine's own free space must not decide a test.
+	r.d.space = func(string) (free, total uint64, err error) { return 1 << 50, 1 << 50, nil }
 	if e.detect {
 		r.d.EnableDetection()
 	}
@@ -156,7 +162,10 @@ func (e *env) start(observers ...Observer) *running {
 			// its findings after it.
 			return len(rulesLoads(e.t, recs)) > loads
 		}
-		return len(recs) > before && recs[len(recs)-1].Body.Kind == entry.KindConfigLoad
+		// A finding or a prune entry of the start may follow it.
+		return slices.ContainsFunc(recs, func(rec store.Record) bool {
+			return rec.Body.Seq > last && rec.Body.Kind == entry.KindConfigLoad
+		})
 	})
 	return r
 }
@@ -1106,8 +1115,11 @@ func TestExistingLockFileIsMadePrivate(t *testing.T) {
 // faultyStore wraps the real store and fails on request.
 type faultyStore struct {
 	*store.Store
-	mu       sync.Mutex
-	mode     string // "", "after-write" (body and error) or "refuse" (no body)
+	mu sync.Mutex
+	// mode is "", "after-write" (body and error), "refuse" (no body),
+	// "refuse-refused" (no body for a refused entry) or "refuse-prune" (no
+	// prune entry).
+	mode     string
 	appends  int
 	syncs    int
 	attempts []entry.Kind
@@ -1120,6 +1132,10 @@ func (f *faultyStore) Append(d store.Draft) (entry.Body, error) {
 	f.attempts = append(f.attempts, d.Kind)
 	f.mu.Unlock()
 	switch mode {
+	case "refuse-refused":
+		if d.Kind == entry.KindRefused {
+			return entry.Body{}, errors.New("injected: disk full")
+		}
 	case "refuse":
 		return entry.Body{}, errors.New("injected: disk full")
 	case "after-write":
@@ -1130,6 +1146,16 @@ func (f *faultyStore) Append(d store.Draft) (entry.Body, error) {
 		return b, errors.New("injected: key file not advanced")
 	}
 	return f.Store.Append(d)
+}
+
+func (f *faultyStore) RecordPrune(p store.PrunePlan) error {
+	f.mu.Lock()
+	mode := f.mode
+	f.mu.Unlock()
+	if mode == "refuse-prune" {
+		return errors.New("injected: prune refused")
+	}
+	return f.Store.RecordPrune(p)
 }
 
 func (f *faultyStore) Sync() error {
@@ -1215,15 +1241,21 @@ func TestRefusedAppendStillAcksAndDoesNotSpin(t *testing.T) {
 	f.set("")
 	r.send("claude-code", fixture(t, "sessionend"))
 	// A heartbeat may be stored at any moment once the store recovers, so
-	// only the other entries are counted.
+	// only the other entries are counted: the event, and the refused entry
+	// that follows the first entry the store took, whichever that was.
 	var stored []entry.Kind
 	for _, k := range kinds(e.records()[before:]) {
 		if k != entry.KindHeartbeat {
 			stored = append(stored, k)
 		}
 	}
-	if !reflect.DeepEqual(stored, []entry.Kind{entry.KindEvent}) {
-		t.Fatalf("after the store recovered: kinds %v, want one event besides heartbeats", stored)
+	slices.Sort(stored)
+	if !reflect.DeepEqual(stored, []entry.Kind{entry.KindEvent, entry.KindRefused}) {
+		t.Fatalf("after the store recovered: kinds %v, want one event and one refused entry besides heartbeats", stored)
+	}
+	var lost refusedData
+	if err := json.Unmarshal(lastOfKind(t, e.records(), entry.KindRefused).Body.Data, &lost); err != nil || lost.Events != 3 || lost.Count < 3 {
+		t.Fatalf("refused data %+v (%v), want the three events and the heartbeats tried meanwhile", lost, err)
 	}
 	r.stop()
 	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})

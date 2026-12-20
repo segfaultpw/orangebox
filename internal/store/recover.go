@@ -89,11 +89,15 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 		segs = segs[:len(segs)-1]
 	}
 
-	st, rekeyNotes, err := s.recoverRekey(segs, st)
+	st, lost, rekeyNotes, err := s.recoverRekey(segs, st)
 	if err != nil {
 		return nil, err
 	}
 	notes = append(notes, rekeyNotes...)
+	if s.chainStart, s.chainOrd, err = chainOf(s.dir, segs, lost); err != nil {
+		return nil, err
+	}
+	s.accountRekey = lost != 0
 
 	s.state = st
 	if len(segs) == 0 {
@@ -138,7 +142,7 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 			return nil, err
 		}
 		if problem != "" {
-			if err := s.setState(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
+			if err := s.advance(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
 				return nil, err
 			}
 			notes = append(notes, RecoveryNote{
@@ -148,7 +152,7 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 			})
 			break
 		}
-		if err := s.setState(seal.State{Seq: next, Key: key}); err != nil {
+		if err := s.advance(seal.State{Seq: next, Key: key}); err != nil {
 			return nil, err
 		}
 		notes = append(notes, RecoveryNote{
@@ -179,7 +183,7 @@ func (s *Store) recoverCorrupt(segs []segment, st seal.State, problem string, no
 		return notes, nil
 	}
 	next := known + 1
-	if err := s.setState(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
+	if err := s.advance(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
 		return nil, err
 	}
 	return append(notes, RecoveryNote{
@@ -233,9 +237,8 @@ func highestKnownSeq(dir string, segs []segment) (uint64, error) {
 // recording goes on with the current key, and what needs a person is a
 // critical note. That holds for a side file that cannot be removed too: the
 // store then retries on later appends, as it does after a Rekey whose
-// removal failed.
-func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []RecoveryNote, error) {
-	var notes []RecoveryNote
+// removal failed. lost is the seq of a rekey entry whose key is gone, or 0.
+func (s *Store) recoverRekey(segs []segment, st seal.State) (_ seal.State, lost uint64, notes []RecoveryNote, _ error) {
 	incomplete := func(format string, args ...any) {
 		notes = append(notes, RecoveryNote{Rule: RuleRekeyIncomplete, Message: fmt.Sprintf(format, args...)})
 	}
@@ -258,7 +261,7 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []Recov
 	// chain the key file does not hold yet.
 	pending, havePending, err := newestRekeyFrom(s.dir, segs, st.Seq)
 	if err != nil {
-		return st, nil, err
+		return st, 0, nil, err
 	}
 	side := s.inspectNextKey()
 	switch side.kind {
@@ -278,7 +281,7 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []Recov
 		found := false
 		if side.st.Seq >= 2 {
 			if found, err = hasRekeyAt(s.dir, segs, side.st.Seq-1); err != nil {
-				return st, nil, err
+				return st, 0, nil, err
 			}
 		}
 		switch {
@@ -287,7 +290,7 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []Recov
 			// is: only the removal was missing.
 			if !onChain(s.dir, segs, st, side.st) {
 				if err := s.setState(side.st); err != nil {
-					return st, nil, err
+					return st, 0, nil, err
 				}
 				st = side.st
 			}
@@ -320,8 +323,9 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []Recov
 			Message: fmt.Sprintf("a rekey entry is on record at seq %d but its key file is missing: the rekey did not take effect and the previous key seals the entries after it; a key orangebox rekey printed for it verifies nothing, so run orangebox rekey again",
 				pending),
 		})
+		lost = pending
 	}
-	return st, notes, nil
+	return st, lost, notes, nil
 }
 
 // retryRemoval puts the store into the state Rekey leaves after a failed

@@ -50,11 +50,31 @@ func newLogAt(t *testing.T, segmentMaxBytes int64, firstSeq uint64) *testLog {
 		root: testRoot(0x11),
 		clk:  &clock{t: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)},
 	}
-	st := seal.State{Seq: firstSeq, Key: seal.At(l.root, firstSeq)}
+	// A log that starts past seq 1 is one that was pruned, and pruning
+	// leaves a segment header first: the log is started one entry earlier,
+	// on the day before, and that day's segment is then removed. The
+	// header is at firstSeq and one event follows it.
+	start := max(firstSeq, 2) - 1
+	st := seal.State{Seq: start, Key: seal.At(l.root, start)}
 	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), st); err != nil {
 		t.Fatal(err)
 	}
+	if firstSeq == 1 {
+		l.open(segmentMaxBytes)
+		return l
+	}
+	l.clk.Advance(-24 * time.Hour)
 	l.open(segmentMaxBytes)
+	l.add(entry.KindHeartbeat)
+	old, err := filepath.Glob(filepath.Join(l.dir, "*.jsonl"))
+	if err != nil || len(old) != 1 {
+		t.Fatalf("segments before the pruned start: %v %v", old, err)
+	}
+	l.clk.Advance(24 * time.Hour)
+	l.add(entry.KindEvent)
+	if err := os.Remove(old[0]); err != nil {
+		t.Fatal(err)
+	}
 	return l
 }
 
@@ -494,7 +514,7 @@ func gapsEqual(a, b []Gap) bool {
 func TestHonestLogStartingAtLargeSeqVerifiesWithinBudget(t *testing.T) {
 	const first = 50001
 	l := newLogAt(t, 0, first)
-	l.events(5)
+	l.events(3)
 	l.close()
 	for _, budget := range []uint64{first - 1, 0} {
 		r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: budget})

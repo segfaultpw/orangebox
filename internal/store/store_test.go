@@ -287,7 +287,7 @@ func TestRotationByDateAndSize(t *testing.T) {
 		if hdr.Segment != want[1] || hdr.Body.Kind != entry.KindSegmentHeader {
 			t.Fatalf("first entry of the new segment = %+v in %s", hdr.Body, hdr.Segment)
 		}
-		if string(hdr.Body.Data) != `{"prev_segment":"20261219-000000000001.jsonl"}` {
+		if string(hdr.Body.Data) != `{"prev_segment":"20261219-000000000001.jsonl","chain_start":1,"chain":0}` {
 			t.Fatalf("header data = %s", hdr.Body.Data)
 		}
 		if hdr.Body.Prev != recs[1].Line.Hash {
@@ -317,7 +317,7 @@ func TestRotationByDateAndSize(t *testing.T) {
 				t.Fatalf("seq %d kind = %s, want %s", r.Body.Seq, r.Body.Kind, kinds[i])
 			}
 		}
-		if string(recs[3].Body.Data) != `{"prev_segment":"20261219-000000000002.jsonl"}` {
+		if string(recs[3].Body.Data) != `{"prev_segment":"20261219-000000000002.jsonl","chain_start":1,"chain":0}` {
 			t.Fatalf("second header data = %s", recs[3].Body.Data)
 		}
 	})

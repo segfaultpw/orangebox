@@ -800,6 +800,9 @@ func TestStatusReportsEachCheck(t *testing.T) {
 		regexp.MustCompile(`^FAIL  notifier    no notifier has connected since the daemon started at .* \(seq 1\)$`),
 		regexp.MustCompile(`^ok    last entry  (just now|\d+ seconds? ago) \(seq \d+, .*\)$`),
 		regexp.MustCompile(`^ok    chain       the last \d+ entries link up$`),
+		regexp.MustCompile(`^ok    storage     raw event bodies are stored; no storage-low among the last \d+ entries$`),
+		regexp.MustCompile(`^ok    intake      no intake flood among the last \d+ entries$`),
+		regexp.MustCompile(`^ok    retention   the log is kept forever; the oldest segment is from \d{4}-\d\d-\d\d$`),
 	}
 	if r.Code != 1 || r.Stderr != "" || len(lines) != len(want) {
 		t.Fatalf("status: exit %d\n%s\nstderr %q", r.Code, r.Stdout, r.Stderr)

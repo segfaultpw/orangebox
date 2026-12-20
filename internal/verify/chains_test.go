@@ -276,7 +276,7 @@ func TestRekeyAsLastEntryOpensNoChain(t *testing.T) {
 func TestEveryRootTriedPaysForThePrunedStart(t *testing.T) {
 	const first = 50001
 	l := newLogAt(t, 0, first)
-	l.events(5)
+	l.events(3)
 	l.close()
 	roots := []seal.Key{testRoot(0x99), l.root}
 	r, err := Run(Options{Dir: l.dir, Roots: roots, MaxRatchet: 2 * (first - 1)})

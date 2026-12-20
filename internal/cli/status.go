@@ -25,6 +25,15 @@ const (
 	// of; orangebox verify checks all of them.
 	chainWindow  = 1000
 	probeTimeout = time.Second
+	// floodRecent is how old the newest intake-flood finding may be for the
+	// flood to count as going on: the daemon tells one that goes on once a
+	// minute.
+	floodRecent = 2 * time.Minute
+	// The daemon's rules for free space below the floor, its return, and a
+	// flood of events. The daemon package cannot be imported here.
+	ruleStorageLow       = "storage-low"
+	ruleStorageRecovered = "storage-recovered"
+	ruleIntakeFlood      = "intake-flood"
 )
 
 // check is one line of orangebox status.
@@ -50,7 +59,7 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, "%v", err)
 	}
 	heartbeat := time.Duration(cfg.HeartbeatSeconds) * time.Second
-	logChecks := checkLog(dir, heartbeat, time.Now())
+	logChecks := checkLog(dir, heartbeat, cfg.RetentionDays, time.Now())
 	checks := append([]check{checkDaemon(cfg.IngestSocket()), logChecks[0], checkHooks(cfg.ManagedSettingsPath)}, logChecks[1:]...)
 	out := bufio.NewWriter(stdout)
 	code := 0
@@ -171,6 +180,47 @@ type logScan struct {
 	window   []chainItem
 	last     *store.Record
 	notifier notifierScan
+	// entries is how many entries were read. start is the newest
+	// daemon_start among them, storage the newest storage-low or
+	// storage-recovered finding and flood the newest intake-flood finding;
+	// each is nil when there is none.
+	entries               uint64
+	start, storage, flood *store.Record
+}
+
+// take keeps r when it is newer than what the scan holds of its kind.
+// Segments are read newest first, and each from its start.
+func (sc *logScan) take(r *store.Record) {
+	newer := func(have *store.Record) bool { return have == nil || r.Body.Seq > have.Body.Seq }
+	switch r.Body.Kind {
+	case entry.KindDaemonStart:
+		if newer(sc.start) {
+			sc.start = r
+		}
+	case entry.KindFinding:
+		switch findingOf(r).Rule {
+		case ruleStorageLow, ruleStorageRecovered:
+			if newer(sc.storage) {
+				sc.storage = r
+			}
+		case ruleIntakeFlood:
+			if newer(sc.flood) {
+				sc.flood = r
+			}
+		}
+	}
+}
+
+// statusFinding is what status reads of a finding entry.
+type statusFinding struct {
+	Rule     string `json:"rule"`
+	Evidence string `json:"evidence"`
+}
+
+func findingOf(r *store.Record) statusFinding {
+	var f statusFinding
+	_ = json.Unmarshal(r.Body.Data, &f) // a finding that cannot be read has no rule
+	return f
 }
 
 // notifierScan is what the notifier check reads: the newest of
@@ -260,19 +310,104 @@ func (n *notifierScan) merge(sn segmentNotifiers) {
 	}
 }
 
-// checkLog returns the log, notifier, last entry and chain checks. It reads
-// segments newest first and stops once it has the chain window and the
-// newest entry that decides whether a notifier is attached.
-func checkLog(dir string, heartbeat time.Duration, now time.Time) []check {
+// checkLog returns the log, notifier, last entry, chain, storage, intake
+// and retention checks. It reads segments newest first and stops once it
+// has the chain window and the newest entry that decides whether a
+// notifier is attached; the storage and intake checks tell of the entries
+// read for that.
+func checkLog(dir string, heartbeat time.Duration, retentionDays int, now time.Time) []check {
 	logCh := check{name: "log"}
 	sc, err := scanLog(dir)
 	if err != nil {
 		logCh.text = strings.TrimPrefix(readError(dir, err), "orangebox: ")
 		skipped := "not checked, the log cannot be read"
-		return []check{logCh, {name: "notifier", text: skipped}, {name: "last entry", text: skipped}, {name: "chain", text: skipped}}
+		return []check{
+			logCh, {name: "notifier", text: skipped}, {name: "last entry", text: skipped}, {name: "chain", text: skipped},
+			{name: "storage", text: skipped}, {name: "intake", text: skipped}, retentionCheck(dir, retentionDays),
+		}
 	}
 	logCh.ok, logCh.text = true, dir+" is readable"
-	return []check{logCh, notifierCheck(sc.notifier), lastEntryCheck(sc.last, heartbeat, now), chainCheck(sc.window)}
+	return []check{
+		logCh, notifierCheck(sc.notifier), lastEntryCheck(sc.last, heartbeat, now), chainCheck(sc.window),
+		storageCheck(sc), intakeCheck(sc, now), retentionCheck(dir, retentionDays),
+	}
+}
+
+// storageCheck tells whether the daemon is in degraded mode, in which it
+// stores events without their raw: the newest of its storage-low and
+// storage-recovered findings is a storage-low. One from before the newest
+// daemon_start does not count, because the daemon reads the free space when
+// it starts and says so again when it is still below the floor.
+func storageCheck(sc logScan) check {
+	ch := check{name: "storage", ok: true}
+	rec := sc.storage
+	if rec != nil && sc.start != nil && sc.start.Body.Seq > rec.Body.Seq {
+		ch.text = "raw event bodies are stored; no storage-low since the daemon started at " + at(sc.start)
+		return ch
+	}
+	if rec == nil {
+		ch.text = "raw event bodies are stored; no storage-low among the last " + count(sc.entries, "entry", "entries")
+		return ch
+	}
+	f := findingOf(rec)
+	if f.Rule == ruleStorageRecovered {
+		ch.text = "raw event bodies are stored again since " + at(rec) + "; free space was below the floor before"
+		return ch
+	}
+	ch.ok = false
+	ch.text = "degraded since " + at(rec) + ": free space is below the floor, so event entries are stored without their raw event"
+	if f.Evidence != "" {
+		ch.text += " (" + clean(f.Evidence) + ")"
+	}
+	return ch
+}
+
+// intakeCheck tells of the newest intake-flood finding among the entries
+// read.
+func intakeCheck(sc logScan, now time.Time) check {
+	ch := check{name: "intake", ok: true}
+	rec := sc.flood
+	if rec == nil {
+		ch.text = "no intake flood among the last " + count(sc.entries, "entry", "entries")
+		return ch
+	}
+	ts, err := time.Parse(time.RFC3339Nano, rec.Body.TS)
+	if err == nil && now.Sub(ts) <= floodRecent {
+		ch.ok = false
+		ch.text = fmt.Sprintf("flood reported %s (seq %s): %s", ago(now.Sub(ts)), thousands(rec.Body.Seq), clean(findingOf(rec).Evidence))
+		return ch
+	}
+	ch.text = "no flood now; the last was reported at " + at(rec)
+	return ch
+}
+
+// retentionCheck tells the retention setting and how far back the log
+// goes, by the date in the name of its oldest segment.
+func retentionCheck(dir string, days int) check {
+	ch := check{name: "retention", ok: true, text: "the log is kept forever"}
+	if days > 0 {
+		ch.text = "segments older than " + count(uint64(days), "day", "days") + " are pruned" //nolint:gosec // positive
+	}
+	segs, err := store.ListSegments(dir)
+	switch {
+	case err != nil:
+		ch.ok = false
+		ch.text += "; the segments cannot be listed: " + rootCause(err)
+	case len(segs) == 0:
+		ch.text += "; the log has no segments"
+	default:
+		date := segs[0].Date
+		if t, err := time.Parse("20060102", date); err == nil {
+			date = t.Format(time.DateOnly)
+		}
+		ch.text += "; the oldest segment is from " + date
+	}
+	return ch
+}
+
+// at is the local time and the seq of rec.
+func at(rec *store.Record) string {
+	return fmt.Sprintf("%s (seq %s)", localTime(rec.Body.TS), thousands(rec.Body.Seq))
 }
 
 func scanLog(dir string) (logScan, error) {
@@ -301,6 +436,8 @@ func scanLog(dir string) (logScan, error) {
 				r.Line.Body, r.Body.Norm, r.Body.Raw = nil, nil, nil
 				last = &r
 				notifiers.add(&r)
+				sc.entries++
+				sc.take(&r)
 			}
 			keep(it)
 			return true

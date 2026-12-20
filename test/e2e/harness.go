@@ -133,6 +133,11 @@ func Prepare(t *testing.T, extra string) *Instance {
 		t.Fatal(err)
 	}
 	text := fmt.Sprintf("state_dir = %q\nrun_dir = %q\nrules_dir = %q\n", i.StateDir, i.RunDir, i.RulesDir) + extra
+	if !strings.Contains(extra, "[storage]") {
+		// The free space of the machine that runs the tests must not put
+		// the daemon into degraded mode.
+		text += "\n[storage]\nfloor_bytes = 0\nfloor_percent = 0\n"
+	}
 	if err := os.WriteFile(i.ConfigPath, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}

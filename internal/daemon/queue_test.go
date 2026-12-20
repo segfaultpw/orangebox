@@ -116,10 +116,19 @@ func TestEventOfIsTheEventOfTheDraft(t *testing.T) {
 		msgs[name] = &request{msg: client.Envelope("claude-code", fixture(t, name))}
 	}
 	for name, r := range msgs {
-		dr, want, wrapped := d.draft(r)
+		dr, want, wrapped, received := d.draft(r)
 		o := observed{b: entry.Body{Seq: 1, Harness: dr.Harness, Norm: dr.Norm, Raw: dr.Raw}, unparsed: wrapped}
 		if got := eventOf(&o); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, want)
+		}
+		// An entry stored without its raw gives the same event.
+		marker := degradedMarker(received, wrapped, r.cut)
+		low := observed{b: entry.Body{Seq: 1, Harness: dr.Harness, Raw: marker}, unparsed: wrapped, whole: dr.Raw}
+		if got := eventOf(&low); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s, degraded:\n got %+v\nwant %+v", name, got, want)
+		}
+		if low.size() != len(dr.Raw)+len(marker) {
+			t.Errorf("%s, degraded: size %d", name, low.size())
 		}
 		if o.size() != len(dr.Raw) {
 			t.Errorf("%s: size %d", name, o.size())

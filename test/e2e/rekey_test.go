@@ -204,13 +204,19 @@ func TestRekeyWhoseKeyIsLost(t *testing.T) {
 			second = r.Body.Seq
 		}
 	}
+	// The start that found the rekey without its key first wrote a segment
+	// header, which says the first chain is still the one in force; the
+	// daemon's start entry and its finding follow.
+	if hdr := i.Log()[lost]; hdr.Body.Kind != entry.KindSegmentHeader || !strings.Contains(string(hdr.Body.Data), `"chain_start":1,"chain":0`) {
+		t.Fatalf("entry %d after the lost rekey: %s %s", hdr.Body.Seq, hdr.Body.Kind, hdr.Body.Data)
+	}
 	for _, keys := range [][]seal.Key{{i.Root, next}, {next, i.Root}} {
 		r := i.CLI("verify", "--key-file", writeKeys(t, keys...))
 		want := fmt.Sprintf("             the rekey at seq %d did not take effect; the previous key continued\n"+
 			"             the daemon recorded this at seq %d\n"+
 			"Key chains:  seq 1 to %d: verified\n"+
 			"             seq %d to %d: verified with the previous key, the rekey at seq %d did not take effect\n",
-			lost, lost+2, lost, lost+1, second, lost)
+			lost, lost+3, lost, lost+1, second, lost)
 		if r.Code != 2 || !strings.Contains(r.Stdout, "Signatures:  OK (") || !strings.Contains(r.Stdout, want) ||
 			!strings.Contains(r.Stdout, fmt.Sprintf("             seq %d to ", second+1)) {
 			t.Fatalf("verify with the two keys held: exit %d\n%s%s", r.Code, r.Stdout, r.Stderr)

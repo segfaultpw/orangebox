@@ -40,7 +40,8 @@
 # as truncated.
 # message_max_bytes = 4194304
 
-# Segments older than this many days are pruned. 0 keeps the log forever.
+# Segments older than this many days are pruned, at start and every six
+# hours, and a prune entry records which. 0 keeps the log forever.
 # retention_days = 0
 
 # Notifications for the same rule in the same session within this many
@@ -49,14 +50,18 @@
 
 # A critical intake-flood finding is raised when one uid sends more than
 # events_per_second for sustain_seconds. Events are never dropped for rate.
-# max_conns_per_uid caps the connections one uid may hold open at once.
+# max_conns_per_uid caps the connections one uid may hold open at once; a
+# connection past the cap is closed unread and an intake-conns-full finding
+# counts them.
 # [flood]
 # events_per_second = 200
 # sustain_seconds = 5
 # max_conns_per_uid = 64
 
 # Below the larger of these two amounts of free space, the daemon raises a
-# critical storage-low finding and stops storing raw and tool_response bodies.
+# critical storage-low finding and stores events without their raw body: the
+# normalized fields stay, with the size and SHA-256 of the raw event. A
+# storage-recovered finding marks the return to normal.
 # [storage]
 # floor_bytes = 536870912
 # floor_percent = 5

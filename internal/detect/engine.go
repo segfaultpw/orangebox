@@ -434,6 +434,10 @@ func BuiltinRules() []RuleInfo {
 		{"rekey-abandoned", Low, "At start a rekey interrupted before its entry was written was undone; the old key stays in force."},
 		{"rekey-incomplete", Critical, "A rekey's temporary key file could not be used or removed, or a rekey entry's key is missing; the message says what needs a person."},
 		{"alert-subscribers-full", High, "A subscriber to the alert stream was refused because its uid, or the stream, had no slot left; the desktop notifier may be shut out."},
+		{"intake-flood", Critical, "One uid kept sending events faster than flood.events_per_second for flood.sustain_seconds; every event is still recorded."},
+		{"intake-conns-full", High, "A connection to the ingest socket was closed unread because its uid had flood.max_conns_per_uid open; an event sent on it was not recorded."},
+		{"storage-low", Critical, "Free space fell below the storage floor; until it is back, event entries are stored without their raw event."},
+		{"storage-recovered", Info, "Free space is back above the storage floor and event entries store their raw event again."},
 	}
 }
 

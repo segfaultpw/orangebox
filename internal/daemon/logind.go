@@ -27,8 +27,9 @@ const (
 	// once is not tried every second.
 	sleepStable    = 30 * time.Second
 	busCallTimeout = 5 * time.Second
-	// suspendSyncLimit bounds the wait for the suspend entry to be on disk
-	// before the delay lock is let go.
+	// suspendSyncLimit bounds the whole hold of the delay lock once the
+	// machine wants to sleep: handing the suspend entry to the pipeline and
+	// waiting for it to be on disk.
 	suspendSyncLimit = 2 * time.Second
 )
 
@@ -152,6 +153,8 @@ type sleepWatch struct {
 	out           chan<- sideDraft
 	log           *log.Logger
 	retry, stable time.Duration
+	// limit, when set, replaces suspendSyncLimit; tests set it.
+	limit time.Duration
 
 	lock       io.Closer
 	lockFailed bool
@@ -238,30 +241,38 @@ func (w *sleepWatch) release() {
 	}
 }
 
-// record hands the entry of kind k to the pipeline and, with synced set,
-// waits until it is appended and on disk, for at most suspendSyncLimit.
+// record hands the entry of kind k to the pipeline. With synced set it
+// then waits until the entry is appended and on disk, and the handover and
+// that wait together take at most suspendSyncLimit: the machine is held
+// awake meanwhile, and a pipeline that is behind must not hold it longer.
 func (w *sleepWatch) record(ctx context.Context, k entry.Kind, synced bool) {
 	sd := sideDraft{Draft: store.Draft{Kind: k}}
-	if synced {
-		sd.synced = make(chan error, 1)
+	if !synced {
+		select {
+		case w.out <- sd:
+		case <-ctx.Done():
+		}
+		return
 	}
+	sd.synced = make(chan error, 1)
+	limit := orDefault(w.limit, suspendSyncLimit)
+	t := time.NewTimer(limit)
+	defer t.Stop()
 	select {
 	case w.out <- sd:
+	case <-t.C:
+		w.log.Printf("the %s entry was not recorded within %v; letting the machine sleep", k, limit)
+		return
 	case <-ctx.Done():
 		return
 	}
-	if !synced {
-		return
-	}
-	t := time.NewTimer(suspendSyncLimit)
-	defer t.Stop()
 	select {
 	case err := <-sd.synced:
 		if err != nil {
 			w.log.Printf("the %s entry may not be on disk before the machine sleeps: %v", k, err)
 		}
 	case <-t.C:
-		w.log.Printf("the %s entry was not on disk within %v; letting the machine sleep", k, suspendSyncLimit)
+		w.log.Printf("the %s entry was not on disk within %v; letting the machine sleep", k, limit)
 	case <-ctx.Done():
 	}
 }

@@ -44,9 +44,12 @@ type observed struct {
 	// unparsed says the entry's raw is the wrapper of a message that was
 	// no envelope, see unparsed.
 	unparsed bool
+	// whole is the raw the entry would have above the free-space floor,
+	// when it was stored without it, see degradedRaw.
+	whole json.RawMessage
 }
 
-func (o *observed) size() int { return len(o.b.Raw) }
+func (o *observed) size() int { return len(o.b.Raw) + len(o.whole) }
 
 // obsQueue is the queue between the pipeline goroutine, which pushes, and
 // the observer goroutine, which pops.
@@ -166,20 +169,24 @@ func (q *obsQueue) abandon() (n int, first, last uint64, handing bool) {
 // eventOf is the event of a stored entry, as draft made it when the entry
 // was stored.
 func eventOf(o *observed) event.Event {
+	raw := o.b.Raw
+	if o.whole != nil {
+		raw = o.whole
+	}
 	if o.unparsed {
 		var w struct {
 			B64 string `json:"unparsed_b64"`
 		}
-		_ = json.Unmarshal(o.b.Raw, &w) // the daemon wrote it
+		_ = json.Unmarshal(raw, &w) // the daemon wrote it
 		msg, _ := base64.StdEncoding.DecodeString(w.B64)
 		return event.Fallback(unknownHarness, msg)
 	}
 	if a, ok := event.Lookup(o.b.Harness); ok {
-		if ev, err := a.Normalize(o.b.Raw); err == nil {
+		if ev, err := a.Normalize(raw); err == nil {
 			return ev
 		}
 	}
-	return event.Fallback(o.b.Harness, o.b.Raw)
+	return event.Fallback(o.b.Harness, raw)
 }
 
 // skips counts the events of one session that were stored and not

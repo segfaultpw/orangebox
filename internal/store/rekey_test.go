@@ -501,6 +501,11 @@ func TestRekeyEntryWithoutItsKey(t *testing.T) {
 	if !found {
 		t.Fatalf("recovery notes %+v lack %q", notes, want)
 	}
+	// The start left a segment header after the rekey entry, which says
+	// the first chain is still the one in force.
+	if seq, _, _ := s.Last(); seq != rekeySeq+1 {
+		t.Fatalf("the log ends at seq %d after the start, want the header at %d", seq, rekeySeq+1)
+	}
 	l.events(s, 2)
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -510,7 +515,7 @@ func TestRekeyEntryWithoutItsKey(t *testing.T) {
 	// never lets pass. The lost key verifies nothing.
 	for _, roots := range [][]seal.Key{{l.root, l.next}, {l.root}} {
 		rep := l.verify(roots...)
-		want := []verify.KeyChain{{Start: 1, End: rekeySeq, State: verify.ChainVerified}, {Start: rekeySeq + 1, End: rekeySeq + 2, State: verify.ChainContinued}}
+		want := []verify.KeyChain{{Start: 1, End: rekeySeq, State: verify.ChainVerified}, {Start: rekeySeq + 1, End: rekeySeq + 3, State: verify.ChainContinued}}
 		if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.RekeyNotInEffect != rekeySeq || len(rep.UnusedRoots) != len(roots)-1 ||
 			fmt.Sprint(rep.KeyChains) != fmt.Sprint(want) {
 			t.Fatalf("verify with %d keys: %+v", len(roots), rep)

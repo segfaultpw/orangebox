@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/client"
+	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
 	"github.com/segfaultpw/orangebox/internal/store"
@@ -325,7 +326,7 @@ func TestStatusCommand(t *testing.T) {
 	}
 	code, out, errs := runMain([]string{"status", "--config", cfg}, nil)
 	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-	if code != 1 || errs != "" || len(lines) != 6 {
+	if code != 1 || errs != "" || len(lines) != 9 {
 		t.Fatalf("status: %d %q\n%s", code, errs, out)
 	}
 	for k, prefix := range []string{
@@ -335,6 +336,9 @@ func TestStatusCommand(t *testing.T) {
 		"ok    notifier    attached since ",
 		"ok    last entry  ",
 		"ok    chain       the last 2 entries link up",
+		"ok    storage     raw event bodies are stored; no storage-low among the last 2 entries",
+		"ok    intake      no intake flood among the last 2 entries",
+		"ok    retention   the log is kept forever; the oldest segment is from 2026-12-19",
 	} {
 		if !strings.HasPrefix(lines[k], prefix) {
 			t.Errorf("line %d %q, want prefix %q", k, lines[k], prefix)
@@ -342,5 +346,122 @@ func TestStatusCommand(t *testing.T) {
 	}
 	if code, _, errs := runMain([]string{"status", "extra"}, nil); code != 2 || !strings.Contains(errs, "unexpected argument") {
 		t.Fatalf("extra argument: %d %q", code, errs)
+	}
+}
+
+func TestStatusStorage(t *testing.T) {
+	low := detect.Finding{Rule: "storage-low", Severity: detect.Critical, Message: "free space is low", Evidence: "free=1 floor=2 total=3"}
+	back := detect.Finding{Rule: "storage-recovered", Severity: detect.Info, Message: "free space is back"}
+	other := detect.Finding{Rule: "pipe-to-shell", Severity: detect.High, Message: "m"}
+	for _, tc := range []struct {
+		name  string
+		build func(l *testLog)
+		ok    bool
+		want  string
+	}{
+		{"never low", func(l *testLog) { l.finding(other) }, true, "raw event bodies are stored; no storage-low among the last 3 entries"},
+		{"low", func(l *testLog) { l.finding(low); l.finding(other) }, false, "degraded since 20"},
+		{"recovered", func(l *testLog) { l.finding(low); l.finding(back) }, true, "raw event bodies are stored again since 20"},
+		{"low again", func(l *testLog) { l.finding(low); l.finding(back); l.finding(low) }, false, "degraded since 20"},
+		// The daemon reads the free space when it starts and says so again
+		// when it is still low.
+		{"low before a restart", func(l *testLog) { l.finding(low); l.kind(entry.KindDaemonStart, "") }, true, "raw event bodies are stored; no storage-low since the daemon started"},
+		{"low after a restart", func(l *testLog) { l.kind(entry.KindDaemonStart, ""); l.finding(low) }, false, "degraded since 20"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newTestLog(t)
+			l.event(event.Event{Event: event.Stop}, "")
+			tc.build(l)
+			l.event(event.Event{Event: event.Stop}, "")
+			l.close()
+			sc, err := scanLog(l.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch := storageCheck(sc)
+			if ch.name != "storage" || ch.ok != tc.ok || !strings.HasPrefix(ch.text, tc.want) {
+				t.Fatalf("%+v, want ok %v and %q", ch, tc.ok, tc.want)
+			}
+			if !tc.ok && !strings.Contains(ch.text, "event entries are stored without their raw event (free=1 floor=2 total=3)") {
+				t.Fatalf("degraded text %q", ch.text)
+			}
+		})
+	}
+}
+
+func TestStatusIntake(t *testing.T) {
+	flood := detect.Finding{Rule: "intake-flood", Severity: detect.Critical, Message: "uid 1000 sent 400 events in one second", Evidence: "uid=1000 rate=400 threshold=200 seconds=5"}
+	l := newTestLog(t)
+	l.event(event.Event{Event: event.Stop}, "")
+	l.close()
+	sc, err := scanLog(l.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch := intakeCheck(sc, logStart); ch.name != "intake" || !ch.ok || ch.text != "no intake flood among the last 1 entry" {
+		t.Fatalf("no flood: %+v", ch)
+	}
+
+	l = newTestLog(t)
+	l.finding(flood)
+	l.at(30 * time.Second)
+	seq := l.finding(flood)
+	l.event(event.Event{Event: event.Stop}, "")
+	l.close()
+	if sc, err = scanLog(l.dir); err != nil {
+		t.Fatal(err)
+	}
+	// A flood that goes on is told every minute, so one told within the
+	// last two is taken to go on.
+	ch := intakeCheck(sc, logStart.Add(90*time.Second))
+	if ch.ok || !strings.HasPrefix(ch.text, "flood reported 1 minute ago (seq "+strconv.FormatUint(seq, 10)+"): uid=1000 rate=400 threshold=200 seconds=5") {
+		t.Fatalf("recent flood: %+v", ch)
+	}
+	ch = intakeCheck(sc, logStart.Add(10*time.Minute))
+	if !ch.ok || !strings.HasPrefix(ch.text, "no flood now; the last was reported at ") || !strings.Contains(ch.text, "(seq "+strconv.FormatUint(seq, 10)+")") {
+		t.Fatalf("old flood: %+v", ch)
+	}
+}
+
+func TestStatusRetention(t *testing.T) {
+	l := newTestLog(t)
+	l.event(event.Event{Event: event.Stop}, "")
+	l.at(3 * 24 * time.Hour)
+	l.event(event.Event{Event: event.Stop}, "")
+	l.close()
+	if ch := retentionCheck(l.dir, 0); ch.name != "retention" || !ch.ok || ch.text != "the log is kept forever; the oldest segment is from 2026-12-19" {
+		t.Fatalf("no retention: %+v", ch)
+	}
+	if ch := retentionCheck(l.dir, 30); !ch.ok || ch.text != "segments older than 30 days are pruned; the oldest segment is from 2026-12-19" {
+		t.Fatalf("30 days: %+v", ch)
+	}
+	if ch := retentionCheck(l.dir, 1); !ch.ok || ch.text != "segments older than 1 day are pruned; the oldest segment is from 2026-12-19" {
+		t.Fatalf("1 day: %+v", ch)
+	}
+	if ch := retentionCheck(t.TempDir(), 7); !ch.ok || ch.text != "segments older than 7 days are pruned; the log has no segments" {
+		t.Fatalf("empty log: %+v", ch)
+	}
+	if ch := retentionCheck(filepath.Join(t.TempDir(), "absent"), 7); ch.ok || !strings.HasPrefix(ch.text, "segments older than 7 days are pruned; the segments cannot be listed") {
+		t.Fatalf("missing directory: %+v", ch)
+	}
+}
+
+func TestStatusListsStorageIntakeAndRetention(t *testing.T) {
+	l := newTestLog(t)
+	l.event(event.Event{Event: event.Stop}, "")
+	l.close()
+	checks := checkLog(l.dir, time.Minute, 14, logStart)
+	var names []string
+	for _, ch := range checks {
+		names = append(names, ch.name)
+	}
+	if strings.Join(names, ",") != "log,notifier,last entry,chain,storage,intake,retention" {
+		t.Fatalf("checks %v", names)
+	}
+	// An unreadable log leaves the retention setting to tell.
+	checks = checkLog(filepath.Join(t.TempDir(), "absent"), time.Minute, 14, logStart)
+	if len(checks) != 7 || checks[4].text != "not checked, the log cannot be read" || checks[5].text != "not checked, the log cannot be read" ||
+		!strings.HasPrefix(checks[6].text, "segments older than 14 days are pruned; ") {
+		t.Fatalf("checks of an unreadable log: %+v", checks)
 	}
 }
