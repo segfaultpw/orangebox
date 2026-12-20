@@ -43,6 +43,11 @@ func (w *walk) mkdir(dir, p string) {
 // one.
 func (w *walk) downloadDir(dir, p string, sev Severity, seqs []uint64) {
 	k := fileKey(dir, p)
+	// The root and the home directory are no one file, but from such a
+	// source they are directories a download went into like any other.
+	if c := cleanFile(p); k == "" && sev == Critical && (c == "/" || c == "~") {
+		k = c
+	}
 	if k == "" || w.inspect {
 		return
 	}
@@ -55,14 +60,17 @@ func (w *walk) downloadDir(dir, p string, sev Severity, seqs []uint64) {
 			return
 		}
 	}
-	w.cloned(k, sev, seqs)
-	if t := w.ss.files[k]; t != nil && sev == Critical {
-		t.loud = true
-	}
+	w.filled(k, sev, seqs)
+}
+
+// filled records the key k as a directory a download was unpacked or
+// copied into, loud when the source makes running what it holds critical.
+func (w *walk) filled(k string, sev Severity, seqs []uint64) {
+	w.cloned(k, sev, seqs).loud = sev == Critical
 }
 
 // cloned records the key k as a directory a download made.
-func (w *walk) cloned(k string, sev Severity, seqs []uint64) {
+func (w *walk) cloned(k string, sev Severity, seqs []uint64) *tracked {
 	if sev < Critical {
 		sev = Low
 	}
@@ -71,6 +79,7 @@ func (w *walk) cloned(k string, sev Severity, seqs []uint64) {
 		t.wrote(w.seq)
 	}
 	w.record(t)
+	return t
 }
 
 // download records the file p, read in dir, as written by a download, and
@@ -191,7 +200,8 @@ var archiveSuffixes = []string{".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".t
 
 // extract records what unpacking a downloaded archive gives as a
 // downloaded directory: the directory named with -C or -d when it was
-// made for that, see downloadDir, or the one named as the archive is.
+// made for that, see downloadDir, or the one named as the archive is. A
+// command that only lists or tests the archive unpacks nothing.
 func (w *walk) extract(cs *catState, v *view) {
 	if w.session() == nil {
 		return
@@ -199,6 +209,9 @@ func (w *walk) extract(cs *catState, v *view) {
 	archive, into := "", ""
 	if v.base == "unzip" {
 		opts, ops := scanArgs(v.args, optSpec{short: "dxP"})
+		if hasOpt(opts, "-l", "-t", "-p", "-c", "-v", "-z", "-Z") {
+			return
+		}
 		if len(ops) > 0 {
 			archive = ops[0]
 		}
@@ -208,7 +221,11 @@ func (w *walk) extract(cs *catState, v *view) {
 			}
 		}
 	} else {
-		for _, ref := range tarRefs(v.args) {
+		mode, refs := tarRead(v.args)
+		if mode != 'x' {
+			return
+		}
+		for _, ref := range refs {
 			switch {
 			case ref.role&roleRead != 0 && archive == "":
 				archive = ref.path
@@ -232,7 +249,7 @@ func (w *walk) extract(cs *catState, v *view) {
 	for _, suf := range archiveSuffixes {
 		if stem, ok := strings.CutSuffix(archive, suf); ok {
 			if k := fileKey(cs.cwd, stem); k != "" && !w.inspect && !systemPrefixes[k] {
-				w.cloned(k, from.dlSev, from.seqs)
+				w.filled(k, from.dlSev, from.seqs)
 			}
 			return
 		}

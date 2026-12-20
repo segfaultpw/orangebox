@@ -727,12 +727,18 @@ func joinDir(dir, name string) string {
 // tarRefs reads tar, including the old form whose first word is a cluster
 // without a dash, as in tar czf out.tgz dir.
 func tarRefs(args []string) []fileRef {
+	_, out := tarRead(args)
+	return out
+}
+
+// tarRead reads tar as tarRefs does, and also returns what it is told to
+// do: 'c' to write an archive, 'x' to unpack one, 't' to list one, 0 when
+// it does not say.
+func tarRead(args []string) (mode byte, out []fileRef) {
 	if len(args) > 0 && args[0] != "" && args[0][0] != '-' && strings.Trim(args[0], "AcdrtuxzjJZvfpkhPSWOoaC") == "" {
 		args = append([]string{"-" + args[0]}, args[1:]...)
 	}
 	opts, ops := scanArgs(args, tarSpec)
-	var mode byte
-	var out []fileRef
 	archive, dir := "", ""
 	for _, o := range opts {
 		switch o.name {
@@ -768,7 +774,7 @@ func tarRefs(args []string) []fileRef {
 			out = append(out, fileRef{path: archive, role: roleRead})
 		}
 	}
-	return out
+	return mode, out
 }
 
 // interpreterRefs reads a shell or interpreter: code given on the command

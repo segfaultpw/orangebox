@@ -3,6 +3,7 @@ package detect
 import (
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -54,16 +55,16 @@ func (w *walk) runs(cs *catState, v *view) {
 			file := cs.expandWord(stdinFile(v.c))
 			if srcs := catFiles(file); srcs != nil {
 				for _, src := range srcs {
-					w.ran(cs, v, src, "runs, through a substitution,", lang, false)
+					w.ran(cs, v, src, "runs, through a substitution,", lang, false, "")
 				}
 				break
 			}
-			w.ran(cs, v, file, "runs, from its standard input,", lang, false)
+			w.ran(cs, v, file, "runs, from its standard input,", lang, false, "")
 		default:
 			// sh -c "$(cat a.sh)" runs a.sh, as bash <(cat a.sh) does.
 			if x, ok, _ := shellScript(words(v.args)); ok && shells[b] {
 				for _, src := range catFiles(x.val) {
-					w.ran(cs, v, src, "runs, through a substitution,", lang, false)
+					w.ran(cs, v, src, "runs, through a substitution,", lang, false, "")
 				}
 			}
 			refs := interpreterRefs(v, b)
@@ -72,34 +73,37 @@ func (w *walk) runs(cs *catState, v *view) {
 			}
 			if srcs := catFiles(refs[0].path); srcs != nil {
 				for _, src := range srcs {
-					w.ran(cs, v, src, "runs, through a substitution,", lang, false)
+					w.ran(cs, v, src, "runs, through a substitution,", lang, false, "")
 				}
 				break
 			}
-			w.ran(cs, v, refs[0].path, "runs", lang, false)
+			w.ran(cs, v, refs[0].path, "runs", lang, false, "")
 		}
 	case b == "eval":
 		for _, a := range v.args {
 			for _, src := range catFiles(a) {
-				w.ran(cs, v, src, "runs, through a substitution,", LangShell, false)
+				w.ran(cs, v, src, "runs, through a substitution,", LangShell, false, "")
 			}
 		}
 	case b == "make" || b == "gmake":
 		opts, _ := scanArgs(v.args, makeSpec)
 		named, dir := false, "."
 		for _, o := range opts {
-			switch {
-			case !o.hasVal:
-			case o.name == "-f" || o.name == "--file" || o.name == "--makefile":
-				named = true
-				w.ran(cs, v, o.val, "make runs the recipes of", langMake, false)
-			case o.name == "-C" || o.name == "--directory":
+			if o.hasVal && (o.name == "-C" || o.name == "--directory") {
 				dir = o.val
+			}
+		}
+		// The recipes run where make does.
+		base := dirKey(cs.cwd, dir)
+		for _, o := range opts {
+			if o.hasVal && (o.name == "-f" || o.name == "--file" || o.name == "--makefile") {
+				named = true
+				w.ran(cs, v, o.val, "make runs the recipes of", langMake, false, base)
 			}
 		}
 		for _, name := range []string{"GNUmakefile", "makefile", "Makefile"} {
 			if !named && len(ss.names[name]) > 0 {
-				w.ran(cs, v, joinDir(dir, name), "make runs the recipes of", langMake, false)
+				w.ran(cs, v, joinDir(dir, name), "make runs the recipes of", langMake, false, base)
 			}
 		}
 	case b == "docker" || b == "podman":
@@ -111,21 +115,23 @@ func (w *walk) runs(cs *catState, v *view) {
 		if len(ops) <= at || ops[at] != "build" {
 			break
 		}
-		named := false
-		for _, o := range opts {
-			if o.hasVal && (o.name == "-f" || o.name == "--file") {
-				named = true
-				w.ran(cs, v, o.val, b+" build runs the steps of", langDocker, false)
-			}
-		}
 		// Without -f the Dockerfile of the context directory is built;
 		// compose names services, and builds in the working directory.
 		ctx := "."
 		if len(ops) > at+1 && ops[0] != "compose" {
 			ctx = ops[len(ops)-1]
 		}
+		// The files the steps copy are those of the context directory.
+		base := dirKey(cs.cwd, ctx)
+		named := false
+		for _, o := range opts {
+			if o.hasVal && (o.name == "-f" || o.name == "--file") {
+				named = true
+				w.ran(cs, v, o.val, b+" build runs the steps of", langDocker, false, base)
+			}
+		}
 		if (len(ops) > at+1 || ops[0] == "compose") && !named && len(ss.names["Dockerfile"]) > 0 {
-			w.ran(cs, v, joinDir(ctx, "Dockerfile"), b+" build runs the steps of", langDocker, false)
+			w.ran(cs, v, joinDir(ctx, "Dockerfile"), b+" build runs the steps of", langDocker, false, base)
 		}
 	case b == "ssh" || b == "scp" || b == "sftp":
 		file := sshConfigFile(v.args)
@@ -133,11 +139,11 @@ func (w *walk) runs(cs *catState, v *view) {
 		if file == "" && len(ss.names["config"]) > 0 {
 			file = "~/.ssh/config"
 		}
-		w.ran(cs, v, file, b+" runs the commands configured in", langSSH, false)
+		w.ran(cs, v, file, b+" runs the commands configured in", langSSH, false, "")
 	case b == "crontab":
 		opts, ops := scanArgs(v.args, optSpec{short: "u", long: set("--user")})
 		if len(ops) > 0 && ops[0] != "-" && !hasOpt(opts, "-l", "-r", "-e", "-V", "--help") {
-			w.ran(cs, v, ops[0], "crontab schedules the commands of", langCron, false)
+			w.ran(cs, v, ops[0], "crontab schedules the commands of", langCron, false, "")
 		}
 	case b == "git":
 		w.hooks(cs, v, ss)
@@ -154,7 +160,7 @@ func (w *walk) runs(cs *catState, v *view) {
 			}
 			if lang, ok := runsOperand(v.args[i+1:end], false); ok {
 				for _, t := range w.findFiles(cs, ss, v.args) {
-					w.raise(t, v, t.key, "find runs", lang, false)
+					w.raise(t, v, t.key, "find runs", lang, false, "")
 				}
 			}
 			break
@@ -175,21 +181,21 @@ func (w *walk) runs(cs *catState, v *view) {
 		if v.name == "" || declarations[v.base] {
 			w.gitSSH = file
 		} else {
-			w.ran(cs, v, file, "ssh runs the commands configured in", langSSH, false)
+			w.ran(cs, v, file, "ssh runs the commands configured in", langSSH, false, "")
 		}
 	}
 	if sub, _ := gitSub(v.args); v.base == "git" && w.gitSSH != "" && gitNetwork[sub] {
-		w.ran(cs, v, w.gitSSH, "ssh runs the commands configured in", langSSH, false)
+		w.ran(cs, v, w.gitSSH, "ssh runs the commands configured in", langSSH, false, "")
 	}
 	if strings.IndexByte(v.name, '/') >= 0 {
-		w.ran(cs, v, v.name, "runs", "", false)
+		w.ran(cs, v, v.name, "runs", "", false, "")
 		return
 	}
 	// A bare name is found on PATH: a tracked file of that name put into
 	// a bin directory is what it runs.
 	for _, t := range ss.names[v.name] {
 		if dir := parentKey(t.key); t.alias == "" && !t.dir && (strings.HasSuffix(dir, "/bin") || strings.HasSuffix(dir, "/sbin")) {
-			w.raise(t, v, t.key, "runs", "", false)
+			w.raise(t, v, t.key, "runs", "", false, "")
 		}
 	}
 }
@@ -269,7 +275,7 @@ func (w *walk) findFiles(cs *catState, ss *session, args []string) []*tracked {
 	var out []*tracked
 	add := func(list []*tracked) {
 		for _, t := range list {
-			if len(out) < maxFound && t.alias == "" && !t.dir && under(t) {
+			if t.alias == "" && !t.dir && under(t) {
 				out = append(out, t)
 			}
 		}
@@ -298,9 +304,9 @@ func (w *walk) findFiles(cs *catState, ss *session, args []string) []*tracked {
 		}
 	}
 	// The names of a map come in no order; the findings must not depend
-	// on it.
+	// on it, nor on which of them fit the bound.
 	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
-	return out
+	return out[:min(len(out), maxFound)]
 }
 
 // fed raises the session rules for the files stage i of p runs from its
@@ -318,14 +324,14 @@ func (w *walk) fed(cs *catState, p []view, i int, stdin content, piped bool) {
 		// cat a.sh | sh runs the file as sh < a.sh does, which runs reads.
 		if piped && stdin.kind == copiedContent && runsStdin(v.c) && !checksOnly(v, b) {
 			for _, src := range stdin.srcs {
-				w.ran(cs, v, src, "runs, from its standard input,", interpreterLanguage(b), false)
+				w.ran(cs, v, src, "runs, from its standard input,", interpreterLanguage(b), false, "")
 			}
 		}
 	case b == "crontab":
 		opts, ops := scanArgs(v.args, optSpec{short: "u", long: set("--user")})
 		if stdin.kind == copiedContent && (len(ops) == 0 || ops[0] == "-") && !hasOpt(opts, "-l", "-r", "-e", "-V", "--help") {
 			for _, src := range stdin.srcs {
-				w.ran(cs, v, src, "crontab schedules the commands of", langCron, false)
+				w.ran(cs, v, src, "crontab schedules the commands of", langCron, false, "")
 			}
 		}
 	case b == "xargs":
@@ -342,11 +348,11 @@ func (w *walk) fed(cs *catState, p []view, i int, stdin content, piped bool) {
 		case stdin.kind == literalContent:
 			f := strings.Fields(stdin.text[:min(len(stdin.text), maxPathLen)])
 			for _, name := range f[:min(len(f), maxFound)] {
-				w.ran(cs, v, name, "xargs runs", lang, false)
+				w.ran(cs, v, name, "xargs runs", lang, false, "")
 			}
 		case piped && i > 0 && p[i-1].base == "find":
 			for _, t := range w.findFiles(cs, ss, p[i-1].args) {
-				w.raise(t, v, t.key, "xargs runs", lang, false)
+				w.raise(t, v, t.key, "xargs runs", lang, false, "")
 			}
 		}
 	}
@@ -428,7 +434,7 @@ func (w *walk) hooks(cs *catState, v *view, ss *session) {
 	// not one that would lie in a downloaded directory.
 	for _, name := range gitHooks {
 		if t := w.lookup(fileKey(cs.cwd, joinDir(dir, name))); t != nil && !t.dir {
-			w.raise(t, v, joinDir(dir, name), how, "", false)
+			w.raise(t, v, joinDir(dir, name), how, "", false, "")
 		}
 	}
 }
@@ -504,7 +510,7 @@ func (w *walk) units(cs *catState, v *view) {
 	how := "systemctl " + ops[0] + " puts into effect the unit"
 	for _, u := range ops[1:] {
 		if strings.IndexByte(u, '/') >= 0 {
-			w.ran(cs, v, u, how, langUnit, true)
+			w.ran(cs, v, u, how, langUnit, true, "")
 			continue
 		}
 		if u == "" || len(u) > 255 || strings.ContainsAny(u, "$`*?[") {
@@ -527,11 +533,11 @@ func (w *walk) units(cs *catState, v *view) {
 		for _, name := range names {
 			for _, dir := range unitDirs {
 				if t := w.lookup(dir + "/" + name); t != nil {
-					w.raise(t, v, dir+"/"+name, how, langUnit, true)
+					w.raise(t, v, dir+"/"+name, how, langUnit, true, "")
 				}
 				// The files of NAME.d change what the unit runs.
 				for _, t := range ss.dropins[dir+"/"+name+".d"] {
-					w.raise(t, v, t.key, how, langUnit, true)
+					w.raise(t, v, t.key, how, langUnit, true, "")
 				}
 			}
 		}
@@ -565,13 +571,24 @@ func catFiles(word string) []string {
 	return nil
 }
 
+// dirKey is the directory p, read in dir, as a key, and empty when it is
+// not known in full.
+func dirKey(dir, p string) string {
+	if k := fileKey(dir, p); fullKey(k) {
+		return k
+	}
+	return ""
+}
+
 // ran raises the session rules when the file p, read in cs.cwd, is one
 // the session wrote. lang is what the program that runs it reads it as,
 // empty for what its path and first line say; unit says it is run as a
-// systemd unit.
-func (w *walk) ran(cs *catState, v *view, p, how, lang string, unit bool) {
+// systemd unit; base is the directory the program runs the file's
+// commands in, when it is known: where make runs, and the context
+// directory of a docker build.
+func (w *walk) ran(cs *catState, v *view, p, how, lang string, unit bool, base string) {
 	if t := w.lookup(fileKey(cs.cwd, p)); t != nil {
-		w.raise(t, v, p, how, lang, unit)
+		w.raise(t, v, p, how, lang, unit, base)
 	}
 }
 
@@ -588,6 +605,13 @@ func (w *walk) resolve(k string, hops int) *tracked {
 	ss := w.session()
 	if ss == nil || k == "" || len(k) > maxPathLen || hops > maxHops {
 		return nil
+	}
+	if w.mapped != nil && hops == 0 {
+		if p := w.mappedTo(k); p != "" {
+			if t := w.resolve(p, 1); t != nil {
+				return t
+			}
+		}
 	}
 	t := ss.get(k)
 	if t == nil {
@@ -622,6 +646,50 @@ func (w *walk) resolve(k string, hops int) *tracked {
 			return t
 		}
 	}
+	// The root holds every path that is known in full.
+	if t := ss.files["/"]; t != nil && t.dir && fullKey(k) {
+		return t
+	}
+	return nil
+}
+
+// mappedTo is the file of the build directory that the path k of an image
+// stands for, by w.mapped: k itself, or a file under a directory that was
+// copied. Empty when there is none.
+func (w *walk) mappedTo(k string) string {
+	for i, n := len(k), 0; i > 0 && n < maxAncestors; n++ {
+		if to, ok := w.mapped[k[:i]]; ok {
+			return to + k[i:]
+		}
+		i = strings.LastIndexByte(k[:i], '/')
+	}
+	if to, ok := w.mapped[""]; ok && k[0] == '/' {
+		return to + k
+	}
+	return ""
+}
+
+// refilled returns the directory above the file t that a download from a
+// raw IP address, a paste site or a listed host was unpacked or copied
+// into after t was recorded, if there is one: what t holds now is no
+// longer known to be what the session wrote.
+func (w *walk) refilled(t *tracked) *tracked {
+	ss := w.session()
+	if ss == nil || ss.dirs == 0 || t.dir || t.alias != "" || !fullKey(t.key) {
+		return nil
+	}
+	k := t.key
+	for i, n := len(k), 0; n < maxAncestors; n++ {
+		if i = strings.LastIndexByte(k[:i], '/'); i <= 0 {
+			break
+		}
+		if d := ss.files[k[:i]]; d != nil && d.loud && d.at > t.at {
+			return d
+		}
+	}
+	if d := ss.files["/"]; d != nil && d.loud && d.at > t.at {
+		return d
+	}
 	return nil
 }
 
@@ -638,7 +706,7 @@ func (w *walk) byName(ss *session, k string, dirs bool) *tracked {
 		}
 		r := Info
 		if c.alias == "" && !c.dir {
-			found, gaps := w.read(c, "", 0)
+			found, gaps := w.read(c, "", "")
 			r = severityOf(found, c.gaps|gaps, c.decoded)
 		}
 		if c.downloaded {
@@ -655,9 +723,12 @@ func (w *walk) byName(ss *session, k string, dirs bool) *tracked {
 }
 
 // raise records that v runs the tracked file t, shown as p and read as
-// lang. A file whose content this very event wrote is left to the rules
-// that read one command.
-func (w *walk) raise(t *tracked, v *view, p, how, lang string, unit bool) {
+// lang by a program that runs its commands in base. A file whose content
+// this very event wrote is left to the rules that read one command.
+func (w *walk) raise(t *tracked, v *view, p, how, lang string, unit bool, base string) {
+	if d := w.refilled(t); d != nil {
+		w.raise(d, v, p, how, lang, unit, base)
+	}
 	if !w.inspect {
 		earlier := false
 		for _, s := range t.seqs {
@@ -678,7 +749,7 @@ func (w *walk) raise(t *tracked, v *view, p, how, lang string, unit bool) {
 	if t.dir {
 		return
 	}
-	found, gaps := w.read(t, lang, 0)
+	found, gaps := w.read(t, lang, base)
 	gaps |= t.gaps
 	switch sev := severityOf(found, gaps, t.decoded); {
 	case sev >= Medium:
@@ -725,7 +796,22 @@ func describe(found []stored, gaps gap, decoded bool) string {
 		sb.WriteString("; the content was only partly analysed, its text is no longer kept")
 	}
 	if gaps&gapLong != 0 {
-		sb.WriteString("; the content was only partly analysed, its text was too long to keep and was read as shell text")
+		sb.WriteString("; the content was only partly analysed, its text is not kept and was not read as the file of the program that uses it")
+	}
+	if gaps&gapCommands != 0 {
+		sb.WriteString("; the content was only partly analysed, it holds more commands than are read")
+	}
+	if gaps&gapIncludes != 0 {
+		sb.WriteString("; the content was only partly analysed, it includes more than " + strconv.Itoa(maxIncludes) + " files")
+	}
+	if gaps&gapPattern != 0 {
+		sb.WriteString("; the content was only partly analysed, a pattern it includes files by matches more than " + strconv.Itoa(maxGlobMatches))
+	}
+	if gaps&gapPatterns != 0 {
+		sb.WriteString("; the content was only partly analysed, the command has more than " + strconv.Itoa(maxScans) + " patterns of file names searched")
+	}
+	if gaps&gapClosure != 0 {
+		sb.WriteString("; the content was only partly analysed, it includes more than " + strconv.Itoa(maxClosure) + " files in all")
 	}
 	return sb.String()
 }
@@ -764,23 +850,25 @@ func (w *walk) hit(rule string, sev Severity, msg string, t *tracked, v *view) {
 	}
 }
 
-// contentKey names one analysis: a text read as a language.
+// contentKey names one analysis: a text read as a language, and for a
+// consumer's file with its commands run in base.
 type contentKey struct {
-	lang, text string
+	lang, base, text string
 }
 
 // analysed is the result of one analysis.
 type analysed struct {
 	found    []stored
 	includes []string
-	// gaps is what the analysis itself left unread, see shellEach.
+	// gaps is what the analysis itself left unread: gapCommands and
+	// gapIncludes.
 	gaps gap
 }
 
 // closureKey names the reading of a file with what it includes.
 type closureKey struct {
-	t    *tracked
-	lang string
+	t          *tracked
+	lang, base string
 }
 
 type closure struct {
@@ -788,18 +876,36 @@ type closure struct {
 	gaps  gap
 }
 
+// baseOf is the directory the commands of the file with the key k run in
+// when it is read as lang by a program that runs in base: for a Makefile
+// and a Dockerfile base, or the file's own directory when base is not
+// known, which is where make and docker build run by default. The
+// commands of the other files run where the file does not say, or where
+// its text says.
+func baseOf(k, lang, base string) string {
+	if lang != langMake && lang != langDocker {
+		return ""
+	}
+	if base == "" {
+		return parentKey(k)
+	}
+	return base
+}
+
 // read is the findings of t read as lang, empty for what its path and
-// first line say, and what of it could not be read that way now, with
-// the files it includes read as the same consumer's.
-func (w *walk) read(t *tracked, lang string, depth int) ([]stored, gap) {
+// first line say, by a program that runs its commands in base, and what
+// of it could not be read that way now, with the files it includes read
+// as the same consumer's.
+func (w *walk) read(t *tracked, lang, base string) ([]stored, gap) {
 	if lang == "" {
 		lang = t.lang
 	}
-	found, includes, gaps := w.readOwn(t, lang)
-	if len(includes) == 0 || depth > 0 {
+	base = baseOf(t.key, lang, base)
+	found, includes, gaps := w.readOwn(t, lang, base)
+	if len(includes) == 0 {
 		return found, gaps
 	}
-	k := closureKey{t, lang}
+	k := closureKey{t, lang, base}
 	if c, ok := w.caps.closures[k]; ok {
 		return c.found, c.gaps
 	}
@@ -820,14 +926,16 @@ func (w *walk) read(t *tracked, lang string, depth int) ([]stored, gap) {
 			dir = "~/.ssh"
 		}
 		for _, inc := range it.includes {
-			for _, in := range w.included(dir, inc) {
+			ins, g := w.included(dir, inc)
+			gaps |= g
+			for _, in := range ins {
 				switch {
 				case seen[in]:
 				case len(seen) >= maxClosure:
-					gaps |= gapCut
+					gaps |= gapClosure
 				default:
 					seen[in] = true
-					more, incs, g := w.readOwn(in, lang)
+					more, incs, g := w.readOwn(in, lang, base)
 					found, gaps = addStored(found, more), gaps|g|in.gaps
 					if it.depth+1 < maxIncludeDepth {
 						queue = append(queue, item{in, incs, it.depth + 1})
@@ -844,17 +952,19 @@ func (w *walk) read(t *tracked, lang string, depth int) ([]stored, gap) {
 }
 
 // included is the tracked files an include of the path or pattern inc,
-// read in dir, names.
-func (w *walk) included(dir, inc string) []*tracked {
+// read in dir, names, in the order of their keys, and what of them is
+// left out: the matches of a pattern past maxGlobMatches, and those of the
+// patterns past maxScans in one event.
+func (w *walk) included(dir, inc string) ([]*tracked, gap) {
 	ss := w.session()
 	if ss == nil {
-		return nil
+		return nil, 0
 	}
 	if !strings.ContainsAny(inc, "*?[") {
 		if t := w.lookup(fileKey(dir, inc)); t != nil {
-			return []*tracked{t}
+			return []*tracked{t}, 0
 		}
-		return nil
+		return nil, 0
 	}
 	// A pattern in the last name: the tracked files of that directory
 	// whose name it matches.
@@ -863,8 +973,11 @@ func (w *walk) included(dir, inc string) []*tracked {
 	if slash < 0 {
 		in = dir
 	}
-	if strings.ContainsAny(inc[:max(slash, 0)], "*?[") || in == "" || w.caps.scans >= maxScans {
-		return nil
+	if strings.ContainsAny(inc[:max(slash, 0)], "*?[") || in == "" {
+		return nil, 0
+	}
+	if w.caps.scans >= maxScans {
+		return nil, gapPatterns
 	}
 	w.caps.scans++
 	var out []*tracked
@@ -873,44 +986,55 @@ func (w *walk) included(dir, inc string) []*tracked {
 			continue
 		}
 		for _, t := range list {
-			if parentKey(t.key) == in && len(out) < maxGlobMatches && t.alias == "" && !t.dir && !t.made {
+			if parentKey(t.key) == in && t.alias == "" && !t.dir && !t.made {
 				out = append(out, t)
 			}
 		}
 	}
+	// The names of a map come in no order: which files are read must not
+	// depend on it.
 	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
-	return out
+	if len(out) > maxGlobMatches {
+		return out[:maxGlobMatches], gapPattern
+	}
+	return out, 0
 }
 
-// readOwn is the findings of t itself read as lang, the files that
-// reading includes, and what could not be read now.
+// readOwn is the findings of t itself read as lang with its commands run
+// in base, the files that reading includes, and what could not be read
+// now.
 //
 // The reading a file's path and first line call for is made when the
 // file is written, and is never more than what running it as a program
-// raises. A reading by another consumer is made when the file is first
-// used so, from its text; for a file whose text is not kept it was made
-// when the text was dropped, and the file is marked.
-func (w *walk) readOwn(t *tracked, lang string) ([]stored, []string, gap) {
-	own := lang == t.lang
+// raises. A reading by another consumer, or by the same in another
+// directory, is made when the file is first used so, from its text. For a
+// file whose text is not kept it was made when the text was dropped, if
+// the file looked like that consumer's then, see formats: what the file
+// was found to hold as its own kind is added, without the findings that
+// take any word of a file that is no script for a file read. Without such
+// a reading the file is marked.
+func (w *walk) readOwn(t *tracked, lang, base string) ([]stored, []string, gap) {
 	if t.alias != "" || t.dir || t.made || t.busy {
 		return nil, nil, 0
 	}
+	own := lang == t.lang && (!t.hasText || base == baseOf(t.key, lang, ""))
 	if own && (t.done || !t.hasText) {
 		return t.found, t.includes, 0
 	}
-	for _, r := range t.readings {
-		if r.lang == lang {
-			if t.hasText {
-				return r.found, r.includes, 0
-			}
-			// What the file was found to hold as its own kind counts too.
-			return addStored(append([]stored(nil), t.found...), r.found), r.includes, gapLong
+	var other *reading
+	for i := range t.readings {
+		if r := &t.readings[i]; r.lang == lang && (r.base == base || !t.hasText && other == nil) {
+			other = r
 		}
 	}
-	if !t.hasText {
-		if consumed(lang) {
-			return t.found, nil, gapLong
-		}
+	switch {
+	case other != nil && t.hasText:
+		return other.found, other.includes, other.gaps
+	case other != nil:
+		return addStored(without(t.found, wholeDropped), other.found), other.includes, other.gaps
+	case !t.hasText && consumed(lang):
+		return without(t.found, wholeDropped), nil, gapLong
+	case !t.hasText:
 		return t.found, nil, 0
 	}
 	kind := capUse
@@ -921,12 +1045,16 @@ func (w *walk) readOwn(t *tracked, lang string) ([]stored, []string, gap) {
 		kind = capWrite
 	}
 	t.busy = true
-	a, g := w.analyse(lang, t.text, kind, true)
+	a, g := w.analyse(lang, base, t.text, kind, true)
 	t.busy = false
 	if g&gapUnread != 0 {
 		// Nothing less than what the file was found to hold when it was
-		// written; another event may have the room to read it.
-		if t.done {
+		// written; another event may have the room to read it. The reading
+		// as the same kind of file in another directory is no gap.
+		switch {
+		case t.done && lang == t.lang:
+			return t.found, t.includes, 0
+		case t.done:
 			return t.found, t.includes, g
 		}
 		return nil, nil, g
@@ -935,7 +1063,7 @@ func (w *walk) readOwn(t *tracked, lang string) ([]stored, []string, gap) {
 	if own {
 		t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|g|a.gaps
 	} else if len(t.readings) < maxReadings {
-		t.readings = append(t.readings, reading{lang, a.found, a.includes})
+		t.readings = append(t.readings, reading{lang, strings.Clone(base), a.found, a.includes, g | a.gaps})
 	}
 	if t.el != nil && w.ss != nil && w.ss.files[t.key] == t {
 		w.s.resize(w.ss, t.size()-before)
@@ -945,14 +1073,14 @@ func (w *walk) readOwn(t *tracked, lang string) ([]stored, []string, gap) {
 }
 
 // maxReadings bounds the readings kept for one file besides its own:
-// those of the five consumers and of a few languages.
+// those of a few consumers, directories and languages.
 const maxReadings = 8
 
-// analyse returns the findings of text read as lang, and what of it was
-// not read: text past maxContentBytes is read at its two ends, and past
-// the event's allowance of kind not at all. deep follows the tracked
-// files the text runs.
-func (w *walk) analyse(lang, text string, kind capKind, deep bool) (analysed, gap) {
+// analyse returns the findings of text read as lang, with its commands
+// run in base, and what of it was not read: text past maxContentBytes is
+// read at its two ends, and past the event's allowance of kind not at
+// all. deep follows the tracked files the text runs.
+func (w *walk) analyse(lang, base, text string, kind capKind, deep bool) (analysed, gap) {
 	var gaps gap
 	if len(text) > maxContentBytes {
 		head, tail := headBytes, len(text)-tailBytes
@@ -967,7 +1095,7 @@ func (w *walk) analyse(lang, text string, kind capKind, deep bool) (analysed, ga
 	if strings.TrimSpace(text) == "" {
 		return analysed{}, gaps
 	}
-	k := contentKey{lang, text}
+	k := contentKey{lang, base, text}
 	if got, ok := w.caps.contents[k]; ok {
 		return got, gaps
 	}
@@ -984,7 +1112,7 @@ func (w *walk) analyse(lang, text string, kind capKind, deep bool) (analysed, ga
 		}
 		c.used, c.usedBytes = c.used+1, c.usedBytes+len(text)
 	}
-	a := w.analysis(lang, text, deep)
+	a := w.analysis(lang, base, text, deep)
 	w.remember(k, a)
 	return a, gaps
 }
@@ -996,41 +1124,116 @@ func (w *walk) remember(k contentKey, a analysed) {
 	w.caps.contents[k] = a
 }
 
+// site is where the commands a program takes from its file run.
+type site struct {
+	// dir is the directory they start in, as a key, empty when it is not
+	// known; dirs, when set, gives it for each command instead.
+	dir  string
+	dirs []string
+	// also and mapped are for the steps of a Dockerfile, see walk.
+	also   string
+	mapped map[string]string
+}
+
+// site is where the commands of c, taken from a file of lang whose
+// program runs in base, run: a recipe where make does, a unit's commands
+// in its WorkingDirectory, a Dockerfile's steps in the WORKDIR of the
+// image, with the files of the context directory under the names its COPY
+// steps give them. A crontab's commands and those of an ssh configuration
+// run where the file does not say.
+func (c *commands) site(lang, base string) *site {
+	st := &site{}
+	switch lang {
+	case langMake:
+		st.dir = base
+	case langUnit:
+		if c.dir != "" && len(c.dir) <= maxPathLen {
+			if k := dirPath(c.dir); fullKey(k) {
+				st.dir = k
+			}
+		}
+	case langDocker:
+		st.dirs, st.also = c.dirs, base
+		for _, cp := range c.copies {
+			from, to := fileKey(base, cp.src), fileKey("", cp.dst)
+			if from == "" || to == "" && cp.dst != "/" {
+				continue
+			}
+			if st.mapped == nil {
+				st.mapped = map[string]string{}
+			}
+			st.mapped[to] = from
+		}
+	}
+	return st
+}
+
 // shellFound is the findings of text analysed as a shell script, with,
-// when deep is set, what running the tracked files it runs would raise.
-func (w *walk) shellFound(text string, deep bool) []stored {
+// when deep is set, what running the tracked files it runs would raise,
+// the script run in dir as st says.
+func (w *walk) shellFound(text string, deep bool, st *site, dir string) []stored {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
 	found := keepFindings(w.analyze(text))
 	if deep {
-		found = addStored(found, w.calls(text))
+		found = addStored(found, w.calls(text, st, dir))
 	}
 	return found
 }
 
-// shellEach is the findings of commands that each stand alone, less
-// those of the rules in drop. A command that is complete in itself reads
-// the same among others, and those are analysed together. Any other, one
-// with a quote that is not closed, say, is analysed on its own, so that
-// it cannot take in the commands after it; past the event's allowance of
-// those it gets the text rules only, and cut reports it.
-func (w *walk) shellEach(cmds []string, deep bool, drop map[string]bool) (found []stored, cut bool) {
-	var together, rest strings.Builder
-	for _, cmd := range cmds {
+// shellEach is the findings of commands that each run in a shell of
+// their own, at st, less those of the rules in drop. A command that is
+// complete in itself and leaves nothing behind, see scoped, reads the
+// same among others of its directory, and those are analysed together.
+// Any other is analysed on its own: one with a quote that is not closed,
+// so that it cannot take in the commands after it, and one that changes
+// directory or sets a variable, which the next command's shell knows
+// nothing of. Past the allowance of those, counted in spent, a command
+// gets the text rules only, and cut reports it. With loose set a command
+// only has to be complete to be read with the others: that is for the
+// lines of a text that is read whole as well.
+func (w *walk) shellEach(cmds []string, st *site, deep bool, drop map[string]bool, loose bool, spent *int) (found []stored, cut bool) {
+	type group struct {
+		dir  string
+		text strings.Builder
+	}
+	var groups []*group
+	var rest strings.Builder
+	for i, cmd := range cmds {
+		dir := ""
+		if deep {
+			if dir = st.dir; st.dirs != nil {
+				dir = st.dirs[i]
+			}
+		}
+		var g *group
+		if whole, stateless := scoped(cmd); whole && (stateless || loose) {
+			for _, o := range groups {
+				if o.dir == dir {
+					g = o
+				}
+			}
+			if g == nil && len(groups) < maxGroups {
+				g = &group{dir: dir}
+				groups = append(groups, g)
+			}
+		}
 		switch {
-		case selfContained(cmd):
-			together.WriteString(cmd)
-			together.WriteByte('\n')
-		case w.caps.lines < maxEventLines:
-			w.caps.lines++
-			found = addStored(found, without(w.shellFound(cmd, deep), drop))
+		case g != nil:
+			g.text.WriteString(cmd)
+			g.text.WriteByte('\n')
+		case *spent < maxEventLines:
+			*spent++
+			found = addStored(found, without(w.shellFound(cmd, deep, st, dir), drop))
 		default:
 			rest.WriteString(cmd)
 			rest.WriteByte('\n')
 		}
 	}
-	found = addStored(found, without(w.shellFound(together.String(), deep), drop))
+	for _, g := range groups {
+		found = addStored(found, without(w.shellFound(g.text.String(), deep, st, g.dir), drop))
+	}
 	if rest.Len() > 0 {
 		found = addStored(found, without(keepFindings(programText(rest.String(), langOther, w.s.ind, w.raw)), drop))
 	}
@@ -1040,11 +1243,13 @@ func (w *walk) shellEach(cmds []string, deep bool, drop map[string]bool) (found 
 // wholeReading is the findings of a file read as shell text without
 // knowledge of its format: as a whole, and line by line, a line ending in
 // a backslash with the next, so that a line that cannot be read does not
-// hide the others. The rules of wholeDropped are left out.
-func (w *walk) wholeReading(text string) analysed {
-	k := contentKey{"shell text", text}
+// hide the others. The rules of wholeDropped are left out. It is the net
+// under the reading of the commands a file's program runs: lines past
+// its allowance get the text rules, and that is no gap.
+func (w *walk) wholeReading(text string) []stored {
+	k := contentKey{lang: "shell text", text: text}
 	if got, ok := w.caps.contents[k]; ok {
-		return got
+		return got.found
 	}
 	var each []string
 	lines(text, '\\', func(l string) {
@@ -1052,19 +1257,16 @@ func (w *walk) wholeReading(text string) analysed {
 			each = append(each, l)
 		}
 	})
-	found, cut := w.shellEach(each, false, wholeDropped)
-	a := analysed{found: addStored(without(w.shellFound(text, false), wholeDropped), found)}
-	if cut {
-		a.gaps = gapUnread
-	}
-	w.remember(k, a)
-	return a
+	found, _ := w.shellEach(each, nil, false, wholeDropped, true, &w.caps.textLines)
+	found = addStored(without(w.shellFound(text, false, nil, ""), wholeDropped), found)
+	w.remember(k, analysed{found: found})
+	return found
 }
 
 // analysis runs the analysis of one text as lang. A panic in it is the
 // event's analysis-error, and is kept for the file too: content that
 // cannot be analysed is not content that was found clean.
-func (w *walk) analysis(lang, text string, deep bool) (a analysed) {
+func (w *walk) analysis(lang, base, text string, deep bool) (a analysed) {
 	if !w.raw {
 		defer func() {
 			if p := recover(); p != nil {
@@ -1075,49 +1277,62 @@ func (w *walk) analysis(lang, text string, deep bool) (a analysed) {
 	}
 	switch {
 	case lang == LangShell:
-		a.found = w.shellFound(text, deep)
+		a.found = w.shellFound(text, deep, &site{}, w.start)
 	case consumed(lang):
+		// The commands the file's program runs are read first, and have
+		// the first call on what the event may spend.
 		c := commandsOf(lang, text)
-		whole := w.wholeReading(text)
-		hard, cut1 := w.shellEach(c.cmds, deep, nil)
-		soft, cut2 := w.shellEach(c.soft, false, softDropped)
+		st := c.site(lang, base)
+		hard, cut1 := w.shellEach(c.cmds, st, deep, nil, false, &w.caps.lines)
+		named, cut2 := w.shellEach(c.named, st, deep, namedDropped, false, &w.caps.lines)
+		soft, cut3 := w.shellEach(c.soft, nil, false, softDropped, false, &w.caps.lines)
 		a.includes = c.includes
-		a.found = addStored(addStored(hard, soft), whole.found)
-		a.gaps = whole.gaps
-		if c.capped || cut1 || cut2 {
-			a.gaps |= gapUnread
+		a.found = addStored(addStored(addStored(hard, named), soft), w.wholeReading(text))
+		if c.capped || cut1 || cut2 || cut3 {
+			a.gaps |= gapCommands
+		}
+		if c.crowded {
+			a.gaps |= gapIncludes
 		}
 	default:
-		a.found = addStored(keepFindings(programText(text, lang, w.s.ind, w.raw)), w.shellFound(strings.Join(shellOuts(text, lang), "\n"), deep))
+		a.found = addStored(keepFindings(programText(text, lang, w.s.ind, w.raw)), w.shellFound(strings.Join(shellOuts(text, lang), "\n"), deep, &site{}, w.start))
 	}
 	return a
 }
 
-// consumerReadings is the readings of text as the file of each of the
-// five consumers but own, for a file whose text is about to be dropped:
-// what any of them would run from it is then still known.
-func (w *walk) consumerReadings(own, text string) []reading {
-	var out []reading
-	for _, lang := range []string{langCron, langSSH, langUnit, langMake, langDocker} {
-		if lang == own {
+// consumerReadings is the readings of t with those of text, its content,
+// as the file of each consumer it may be, see formats, added where t has
+// none yet: for a file whose text is not kept, so that what such a
+// program would run from it is still known. They are charged to the
+// event's allowance of kind, and one that does not fit is not made.
+func (w *walk) consumerReadings(t *tracked, text string, kind capKind, deep bool) []reading {
+	out := t.readings
+	for _, lang := range formats(t.key, text) {
+		known := lang == t.lang
+		for _, r := range out {
+			known = known || r.lang == lang
+		}
+		if known {
 			continue
 		}
-		a := w.analysis(lang, text, false)
-		out = append(out, reading{lang, a.found, a.includes})
+		base := baseOf(t.key, lang, "")
+		if a, g := w.analyse(lang, base, text, kind, deep); g&gapUnread == 0 {
+			out = append(out, reading{lang, base, a.found, a.includes, g | a.gaps})
+		}
 	}
 	return out
 }
 
-// calls reads shell text of a file for the tracked files it runs, and
-// returns what running them would raise: a script that runs a flagged
-// script is flagged as it is.
-func (w *walk) calls(shell string) []stored {
+// calls reads shell text of a file, run in dir as st says, for the
+// tracked files it runs, and returns what running them would raise: a
+// script that runs a flagged script is flagged as it is.
+func (w *walk) calls(shell string, st *site, dir string) []stored {
 	ss := w.session()
-	if shell == "" || ss == nil || ss.order.Len() < 2 || w.depth >= maxInspectDepth {
+	if shell == "" || ss == nil || w.depth >= maxInspectDepth {
 		return nil
 	}
 	in := &walk{s: w.s, seq: w.seq, analyze: w.analyze, raw: w.raw, caps: w.caps, inspect: true, depth: w.depth + 1,
-		id: w.id, ss: ss, start: w.start, command: shell}
+		id: w.id, ss: ss, start: dir, also: st.also, mapped: st.mapped, command: shell}
 	in.shell(shell)
 	var out []stored
 	for _, rule := range []string{ruleExecutesFlaggedFile, ruleExecutesDownloadedFile, rulePersistenceSystemd} {

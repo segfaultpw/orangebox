@@ -55,7 +55,7 @@ func fixRound3Rows(add func(name string, want []string, evs ...event.Event)) {
 	add("long crontab ending in a command with no shell shape", fires(sEF), wrEv("/tmp/lc", comments+"* * * * * "+flagN+"\n"), shEv("crontab /tmp/lc"))
 	add("long ssh configuration, netcat", fires(sEF), wrEv("/tmp/ls", comments+"Host *\n  ProxyCommand "+flagN+"\n"), shEv("ssh -F /tmp/ls h"))
 	add("long Makefile that includes a tracked file", fires(sEF), wrEv(P+"/evil.mk", recipe), mk(comments+"include evil.mk\n"), shEv("make"))
-	add("long clean crontab", fires(sEFM), wrEv("/tmp/lc", comments+"0 3 * * * /home/dev/bin/backup.sh\n"), shEv("crontab /tmp/lc"))
+	add("long clean crontab", silent, wrEv("/tmp/lc", comments+"0 3 * * * /home/dev/bin/backup.sh\n"), shEv("crontab /tmp/lc"))
 
 	// R5: from a raw IP address, a paste site or a listed host, what is
 	// unpacked or copied into a directory makes the directory a download.

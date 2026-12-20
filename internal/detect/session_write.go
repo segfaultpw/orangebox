@@ -291,9 +291,11 @@ func (w *walk) setText(t *tracked, p, text string, always, stamp bool) {
 	if w.inspect {
 		return
 	}
+	// A byte order mark is no part of what the file's program reads.
+	text = strings.TrimPrefix(text, "\ufeff")
 	t.lang = scriptLanguage(p, text)
 	t.text, t.hasText, t.found, t.includes, t.done, t.readings = "", false, nil, nil, false, nil
-	t.gaps &^= gapUnread | gapCut
+	t.gaps &^= gapsOfReading
 	t.always = always
 	kind := capWrite
 	if always {
@@ -303,10 +305,10 @@ func (w *walk) setText(t *tracked, p, text string, always, stamp bool) {
 		t.text, t.hasText = strings.Clone(text), true
 		w.caps.dirty = append(w.caps.dirty, t)
 	} else {
-		a, gaps := w.analyse(t.lang, text, kind, true)
+		a, gaps := w.analyse(t.lang, baseOf(t.key, t.lang, ""), text, kind, true)
 		t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|gaps|a.gaps
 		if gaps&gapUnread == 0 {
-			t.readings = w.consumerReadings(t.lang, text[:min(len(text), maxContentBytes)])
+			t.readings = w.consumerReadings(t, text, kind, true)
 		}
 	}
 	if stamp {
@@ -328,18 +330,14 @@ func (w *walk) addChunk(old *tracked, p, chunk string, always bool) {
 	}
 	t := old.copyTo(old.key)
 	lang := scriptLanguage(p, chunk)
-	a, gaps := w.analyse(lang, chunk, kind, true)
+	a, gaps := w.analyse(lang, baseOf(t.key, lang, ""), chunk, kind, true)
 	t.found, t.done, t.gaps = addStored(t.found, a.found), true, t.gaps|gaps|a.gaps|gapChanged
-	// The part is read as each consumer's too, and added to what the
-	// file was read as when its text was dropped.
-	if gaps&gapUnread == 0 && len(t.readings) > 0 {
-		more := w.consumerReadings("", chunk[:min(len(chunk), maxContentBytes)])
-		for i, r := range t.readings {
-			for _, m := range more {
-				if m.lang == r.lang {
-					t.readings[i].found = addStored(append([]stored(nil), r.found...), m.found)
-				}
-			}
+	// The part is read as each consumer's too that the file was read as
+	// when its text was dropped, and added to that reading.
+	for i, r := range t.readings {
+		if m, g := w.analyse(r.lang, r.base, chunk, kind, true); g&gapUnread == 0 {
+			t.readings[i].found = addStored(append([]stored(nil), r.found...), m.found)
+			t.readings[i].gaps |= g | m.gaps
 		}
 	}
 	t.wrote(w.seq)
@@ -354,14 +352,11 @@ func (w *walk) settle(ss *session, t *tracked, g gap) {
 	before := t.size()
 	if t.hasText {
 		if !t.done {
-			a, gaps := w.analyse(t.lang, t.text, capWrite, false)
+			a, gaps := w.analyse(t.lang, baseOf(t.key, t.lang, ""), t.text, capWrite, false)
 			t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|gaps|a.gaps
 		}
-		if t.gaps&gapUnread == 0 && w.caps.written < maxEventContents {
-			w.caps.written++
-			t.readings = w.consumerReadings(t.lang, t.text)
-		} else {
-			t.readings = nil
+		if t.gaps&gapUnread == 0 {
+			t.readings = w.consumerReadings(t, t.text, capWrite, false)
 		}
 		if t.textEl != nil {
 			ss.texts.Remove(t.textEl)
@@ -507,7 +502,7 @@ func (w *walk) join(k, p string, parts []*tracked) {
 	}
 	found := []stored(nil)
 	for _, part := range parts {
-		got, gaps := w.read(part, "", 0)
+		got, gaps := w.read(part, "", "")
 		found, t.gaps = addStored(found, got), t.gaps|gaps
 	}
 	t.text, t.hasText, t.readings = "", false, nil

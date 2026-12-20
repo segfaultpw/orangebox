@@ -417,6 +417,7 @@ func sessionRows() []sessRow {
 	fixRound1Rows(add)
 	fixRound2Rows(add)
 	fixRound3Rows(add)
+	fixRound4Rows(add)
 	return rs
 }
 
@@ -561,12 +562,13 @@ func fixRound2Rows(add func(name string, want []string, evs ...event.Event)) {
 		wrEv(U+"b.timer", "[Timer]\nOnCalendar=daily\nPersistent=true\n[Install]\nWantedBy=timers.target\n"), shEv("systemctl --user start b.timer"))
 
 	// 5: a file too long for its text to be kept is still read as what
-	// uses it, by the reading of its whole text made when it was written.
+	// uses it, by the reading made when it was written. Where that reading
+	// is whole, a clean file raises nothing.
 	long := filler(70<<10, "x")
 	comments := strings.Repeat("# a comment line of an ordinary configuration\n", 70<<10/46)
 	add("long ssh configuration", fires(sEF), wrEv("/tmp/longcfg", comments+"Host *\n  ProxyCommand "+flagR+"\n"), shEv("ssh -F /tmp/longcfg h"))
 	add("long crontab", fires(sEF), wrEv("/tmp/longcron", comments+"* * * * * "+flagR+"\n"), shEv("crontab /tmp/longcron"))
-	add("long clean ssh configuration", fires(sEFM), wrEv("/tmp/longcfg", comments+"Host *\n  ServerAliveInterval 30\n"), shEv("ssh -F /tmp/longcfg h"))
+	add("long clean ssh configuration", silent, wrEv("/tmp/longcfg", comments+"Host *\n  ServerAliveInterval 30\n"), shEv("ssh -F /tmp/longcfg h"))
 	add("long clean script run as a program", silent, wrEv(P+"/long.sh", long), shEv("bash long.sh"))
 
 	// Whole text, at and past what is kept.
@@ -1444,6 +1446,20 @@ func TestSessionIsLinear(t *testing.T) {
 		"backticks":          {sessCWD + "/x.rb", "`id` `\n system 'a' exec \"", "ruby x.rb"},
 		"wrapper":            {sessCWD + "/w.sh", "./deploy.sh; bash deploy.sh\n", "sh w.sh"},
 		"wrapper of itself":  {sessCWD + "/w.sh", "./w.sh; sh w.sh; . ./w.sh\n", "sh w.sh"},
+		"one shell recipes":  {sessCWD + "/Makefile", ".ONESHELL:\na:\n\tcd x\n\tf=./deploy.sh\n\tbash $$f\n", "make"},
+		"one long recipe":    {sessCWD + "/Makefile", ".ONESHELL:\n\tcd x\n", "make"},
+		"make references":    {sessCWD + "/Makefile", "a:\n\t$(Q)$(CC) $(X)$(Y) $$z; ${M} \"$(if $(A),b)\" `$(B)` && $(\n", "make"},
+		"open references":    {sessCWD + "/Makefile", "a:\n\t$(a $(b ${c \\\n", "make"},
+		"scoped recipes":     {sessCWD + "/Makefile", "a:\n\tcd b\n\tX=1\n\texport Y=2\n\tfor f in a; do :; done\n", "make"},
+		"docker workdirs":    {sessCWD + "/Dockerfile", "WORKDIR a\nCOPY deploy.sh b c .\nRUN cd / && ./deploy.sh\n", "docker build ."},
+		"docker copies":      {sessCWD + "/Dockerfile", "COPY a b c d e f g h /x/\n", "docker build ."},
+		"docker long copy":   {sessCWD + "/Dockerfile", "COPY " + strings.Repeat("a ", 400) + "\\\n", "docker build ."},
+		"docker comments":    {sessCWD + "/Dockerfile", "RUN a \\\n# b \\\n", "docker build ."},
+		"cron variables":     {"/tmp/cron", "A=1\nB=$A\nC=3\n* * * * * echo $A ${B} $C $D\n", "crontab /tmp/cron"},
+		"cron many names":    {"/tmp/cron", "A1=1\n", "crontab /tmp/cron"},
+		"unit comments":      {"/tmp/u.service", "ExecStart=a \\\n# b \\\n; c\nWorkingDirectory=/x\n", "systemctl link /tmp/u.service"},
+		"includes":           {sessCWD + "/Makefile", "include a b c d *.mk e/*.mk\n", "make"},
+		"mixed formats":      {"/tmp/x.txt", "Host a\nall:\n\tid\n* * * * * id\nRUN id\n[Unit]\nExecStart=id\n", "ssh -F /tmp/x.txt h; make -f /tmp/x.txt; crontab /tmp/x.txt"},
 	}
 	for _, size := range []int{60 << 10, 1 << 20} {
 		for name, c := range contents {
@@ -1606,31 +1622,43 @@ func TestConsumerCommands(t *testing.T) {
 	for _, c := range []struct {
 		name, lang, text     string
 		want, soft, includes []string
+		named                []string
 	}{
 		{"crontab", langCron, "# m h dom mon dow command\nMAILTO=dev@example.com\nPATH = /usr/bin:/bin\nSHELL=/tmp/sh\n\n0 3 * * * /bin/backup.sh >> /var/log/b.log 2>&1\r\n" +
 			"*/15\t*\t*\t*\t*\tcd /srv && make sync\n  @reboot  /bin/start --now\n@daily\n1 2 3\n0 0 * * * sh%echo a%echo b\\%c\n",
-			[]string{"/tmp/sh", "/bin/backup.sh >> /var/log/b.log 2>&1", ">> /var/log/b.log 2>&1", "cd /srv && make sync", "/srv && make sync", "/bin/start --now", "--now",
-				"sh", "echo a", "echo b%c"}, nil, nil},
+			[]string{"/tmp/sh", "/bin/backup.sh >> /var/log/b.log 2>&1", "cd /srv && make sync", "/srv && make sync", "/bin/start --now",
+				"sh", "echo a\necho b%c"}, nil, nil, nil},
+		{"crontab with variables", langCron, "LOG=/var/log\nX = \"a b\"\nLOG=/tmp/l\n# c\n0 0 * * * run >> $LOG/x ${X} $LOGS\n@daily plain\n",
+			[]string{"X='a b'; LOG=/tmp/l; run >> $LOG/x ${X} $LOGS", "X='a b'; LOG=/tmp/l; >> $LOG/x ${X} $LOGS", "plain"}, nil, nil, nil},
 		{"ssh config", langSSH, "Host bastion\n  IdentityFile ~/.ssh/id_ed25519\n  ProxyCommand ssh -W %h:%p jump\n  proxycommand=none\nHost *\n" +
 			"  LocalCommand \"/bin/sh\" -c \"notify-send connected\"\n  KnownHostsCommand /usr/bin/khc %H\nMatch host *.corp exec \"test -f ~/.vpn\" user dev\nMatch exec true\n  User x\n" +
 			"Match\t!exec\t\"a b\"\nInclude conf.d/x ~/.ssh/extra *.conf\nMatch all\n",
 			[]string{"ssh -W %h:%p jump", "\"/bin/sh\" -c \"notify-send connected\"", "/usr/bin/khc %H", "test -f ~/.vpn", "true", "a b"}, nil,
-			[]string{"conf.d/x", "~/.ssh/extra", "*.conf"}},
+			[]string{"conf.d/x", "~/.ssh/extra", "*.conf"}, nil},
 		{"unit", langUnit, "[Unit]\nDescription=Exec=not this\n[Service]\nExecStartPre=-/bin/mkdir -p /run/x\nExecStart=@/usr/bin/app app --flag \\\n  --more\n" +
 			"ExecStop=+!/bin/kill $MAINPID\nEnvironment=A=1\nEnvironmentFile=-/etc/default/app\nExecReload=\n",
-			[]string{"/bin/mkdir -p /run/x", "/usr/bin/app --flag \\\n  --more", "/bin/kill $MAINPID"}, nil, []string{"/etc/default/app"}},
+			[]string{"/bin/mkdir -p /run/x", "/usr/bin/app --flag \\\n  --more", "/bin/kill $MAINPID"}, nil, []string{"/etc/default/app"}, nil},
+		{"unit with comments and CRLF", langUnit, "[Service]\r\n# note \\\r\nExecStartPre=/bin/a \\\r\n; inside\r\n  --b\r\n;ExecStart=/bin/no\r\nWorkingDirectory=-/srv/app\r\nExecStart=/bin/c\r\n",
+			[]string{"/bin/a \\\n  --b", "/bin/c"}, nil, nil, nil},
 		{"makefile", langMake, "CC := gcc\nall: a.o\n\t@echo building $@\n\t-rm -f $$HOME/x $<\n\t+$(MAKE) -C sub\n\tlong \\\n\t  line\ninclude x.mk\n-include a.mk mk/*.mk\n  not a recipe\n" +
 			"quick: ; echo inline\nV != $(shell uname -s)\ndefine BLOCK\necho in block\nendef\n# a comment = no value $(shell not this)\nexport SHELL := /tmp/x.sh\noverride CFLAGS += -O2\n" +
 			"all: X = y z\nW := ${shell\tid} $(shell a $(shell b) c\n.RECIPEPREFIX = >\nlate:\n> echo prefixed\n",
-			[]string{"echo building _", "rm -f $HOME/x _", "$(MAKE) -C sub", "long \\\n\t  line", "echo inline", "uname -s", "/tmp/x.sh", "id", "b", "a $(shell b) c", "echo prefixed"},
-			[]string{"gcc", "$(shell uname -s)", "echo in block", "-O2", "y z", "${shell\tid} $(shell a $(shell b) c"}, []string{"x.mk", "a.mk", "mk/*.mk"}},
+			[]string{"echo building _", "rm -f $HOME/x _", "long \\\n\t  line", "echo inline", "uname -s", "/tmp/x.sh", "id", "b", "a $(shell b) c", "echo prefixed"},
+			[]string{"gcc", "$(shell uname -s)", "echo in block", "-O2", "y z", "${shell\tid} $(shell a $(shell b) c"}, []string{"x.mk", "a.mk", "mk/*.mk"}, []string{"$(MAKE) -C sub"}},
+		{"makefile with one shell for a recipe", langMake, ".ONESHELL:\nall:\n\tcd build\n\n\t# a shell comment\n# a make comment\n\t@./gen.sh\nother: ; echo one\n\t$(Q)gcc x.c\n\techo two\n",
+			[]string{"cd build\n# a shell comment\n./gen.sh", "echo one"}, nil, nil, []string{"$(Q)gcc x.c\necho two"}},
+		{"makefile whose recipes make names", langMake, "all:\n\t$(Q)gcc x.c\n\tcd sub && ${MAKE} all\n\tif x; then $(CC) y; fi\n\t$$tool x\n\t$(Q)$$tool y\n\techo $(X) '$(Y)' | $$(z)\n\ttest -d o || $(call mk,o)\n\tgcc -o $(OUT)/a x.c\n" +
+			"\t{id,-u} $(X)\n\t/bin/c?t $(X)\n\tA=$(X) $$tool\n\techo \"$$($$tool) $(X)\"\n\techo \"it's $(if $(V), a, b); $$HOME\" && [ -d $(O) ]\n\tcd $(D) && \\\n\t$$tool\n",
+			[]string{"$tool x", "$(Q)$tool y", "echo $(X) '$(Y)' | $(z)", "{id,-u} $(X)", "/bin/c?t $(X)", "A=$(X) $tool", "echo \"$($tool) $(X)\"", "cd $(D) && \\\n\t$tool"}, nil, nil,
+			[]string{"$(Q)gcc x.c", "cd sub && ${MAKE} all", "if x; then $(CC) y; fi", "test -d o || $(call mk,o)", "gcc -o $(OUT)/a x.c", "echo \"it's $(if $(V), a, b); $HOME\" && [ -d $(O) ]"}},
 		{"dockerfile", langDocker, "FROM alpine AS b\nrun apk add curl\nRUN --mount=type=cache,target=/c --network=none make\nRUN [\"sh\", \"-c\", \"echo a b\"]\n" +
 			"RUN apt-get update && \\\n    apt-get install -y git\nRUN <<EOF bash\nuseradd x\nEOF\nCMD [\"run\"]\nRUNNER x\nENV RUN=1\nCOPY --chown=a setup.sh /tmp/setup.sh\nADD a b /opt/\n" +
 			"RUN sh /tmp/setup.sh && /opt/b\nRUN cat <<E > /x.sh\nid\nE\n",
-			[]string{"apk add curl", "make", "sh -c 'echo a b'", "apt-get update && \\\n    apt-get install -y git", "useradd x", "sh /tmp/setup.sh && /opt/b", "sh setup.sh && /opt/b",
-				"sh /tmp/setup.sh && b", "cat", "id"}, nil, nil},
-		{"dockerfile with another escape", langDocker, "# syntax=docker/dockerfile:1\n# escape=`\nFROM x\nRUN echo a `\n  b\n", []string{"echo a    b"}, nil, nil},
-		{"makefile of nested shell functions", langMake, "X := " + strings.Repeat("$(shell ", 5000) + "\n", nil, nil, nil},
+			[]string{"apk add curl", "make", "sh -c 'echo a b'", "apt-get update && \\\n    apt-get install -y git", "useradd x", "sh /tmp/setup.sh && /opt/b", "cat", "id"}, nil, nil, nil},
+		{"dockerfile with another escape", langDocker, "# syntax=docker/dockerfile:1\n# escape=`\nFROM x\nRUN echo a `\n  b\n", []string{"echo a    b"}, nil, nil, nil},
+		{"dockerfile with comments", langDocker, "FROM x\r\n# a step \\\r\nRUN one \\\r\n# inside\r\n  two\r\n  # RUN no\r\nRUN <<EOF\n# kept \\\nthree\nEOF\n", []string{"one \\\n  two", "# kept \\\nthree"}, nil, nil, nil},
+		{"dockerfile with a here-document of several lines", langDocker, "FROM x\nRUN <<EOF\ncd /opt\n./run.sh\nEOF\nRUN <<E\nnever closed\n", []string{"cd /opt\n./run.sh", "never closed"}, nil, nil, nil},
+		{"makefile of nested shell functions", langMake, "X := " + strings.Repeat("$(shell ", 5000) + "\n", nil, nil, nil, nil},
 	} {
 		got := commandsOf(c.lang, c.text)
 		if c.want == nil && c.soft == nil {
@@ -1640,8 +1668,61 @@ func TestConsumerCommands(t *testing.T) {
 			}
 			continue
 		}
-		if !reflect.DeepEqual(got.cmds, c.want) || !reflect.DeepEqual(got.soft, c.soft) || !reflect.DeepEqual(got.includes, c.includes) || got.capped {
-			t.Errorf("%s\n got %q\n     soft %q, includes %q, capped %v\nwant %q\n     soft %q, includes %q", c.name, got.cmds, got.soft, got.includes, got.capped, c.want, c.soft, c.includes)
+		if !reflect.DeepEqual(got.cmds, c.want) || !reflect.DeepEqual(got.soft, c.soft) || !reflect.DeepEqual(got.includes, c.includes) || !reflect.DeepEqual(got.named, c.named) || got.capped {
+			t.Errorf("%s\n got %q\n     soft %q, includes %q, named %q, capped %v\nwant %q\n     soft %q, includes %q, named %q", c.name, got.cmds, got.soft, got.includes, got.named, got.capped,
+				c.want, c.soft, c.includes, c.named)
+		}
+	}
+	// Where the commands run, and the files a Dockerfile copies.
+	if got := commandsOf(langUnit, "[Service]\nExecStart=/bin/a\nWorkingDirectory=-/srv/app\n"); got.dir != "/srv/app" {
+		t.Errorf("unit: WorkingDirectory read as %q", got.dir)
+	}
+	docker := commandsOf(langDocker, "FROM x\nRUN a\nWORKDIR /app\nCOPY setup.sh .\nCOPY --chown=a b.sh c.sh bin/\nRUN b\nWORKDIR sub\nADD d.sh /opt/e.sh\nRUN cd / && c\nCOPY . /src\nRUN <<EOF\nd\nEOF\n")
+	if want := []string{"/", "/app", "/app/sub", "/app/sub"}; !reflect.DeepEqual(docker.dirs, want) || !reflect.DeepEqual(docker.cmds, []string{"a", "b", "cd / && c", "d"}) {
+		t.Errorf("docker: commands %q in %q, want the directories %q", docker.cmds, docker.dirs, want)
+	}
+	if want := []copied{{"/app/setup.sh", "setup.sh"}, {"/app/bin/b.sh", "b.sh"}, {"/app/bin/c.sh", "c.sh"}, {"/opt/e.sh", "d.sh"}, {"/src", "."}}; !reflect.DeepEqual(docker.copies, want) {
+		t.Errorf("docker: copies %q, want %q", docker.copies, want)
+	}
+	site := docker.site(langDocker, "~/proj")
+	if want := map[string]string{"/app/setup.sh": "~/proj/setup.sh", "/app/bin/b.sh": "~/proj/b.sh", "/app/bin/c.sh": "~/proj/c.sh", "/opt/e.sh": "~/proj/d.sh", "/src": "~/proj"}; !reflect.DeepEqual(site.mapped, want) || site.also != "~/proj" {
+		t.Errorf("docker: the image's paths stand for %q, want %q", site.mapped, want)
+	}
+	// What a command leaves behind for the one after it.
+	for _, c := range []struct {
+		cmd              string
+		whole, stateless bool
+	}{
+		{"go build ./...", true, true}, {"make CC=gcc all", true, true}, {"FOO=1 ./run", true, true}, {"echo a=b", true, true}, {"abcd --cd x", true, true},
+		{"sh -c 'cd /tmp && ls'", true, true}, {"cd build", true, false}, {"cd build && ./gen.sh", true, false}, {"sudo cd /tmp", true, false}, {"command cd /tmp", true, false},
+		{"builtin pushd /tmp", true, false}, {"popd", true, false}, {"X=1", true, false}, {"f=./gen.sh", true, false}, {"export PATH=/x:$PATH", true, false},
+		{"env X=1", true, false}, {"x=1; echo $x", true, false}, {"for d in a b; do echo $d; done", true, false}, {"echo \"x", false, false}, {"cd /tmp \\", false, false},
+	} {
+		if whole, stateless := scoped(c.cmd); whole != c.whole || stateless != c.stateless {
+			t.Errorf("scoped(%q) = %v, %v, want %v, %v", c.cmd, whole, stateless, c.whole, c.stateless)
+		}
+	}
+	// What a long file is read as, by its name and by its first lines.
+	for _, c := range []struct {
+		key, text string
+		want      []string
+	}{
+		{"~/proj/Makefile", "", []string{langMake}}, {"~/proj/rules.mk", "", []string{langMake}}, {"~/proj/GNUmakefile", "", []string{langMake}},
+		{"~/proj/Dockerfile.dev", "", []string{langDocker}}, {"~/proj/app.dockerfile", "", []string{langDocker}}, {"~/proj/Containerfile", "", []string{langDocker}},
+		{"~/proj/a.service", "", []string{langUnit}}, {"/tmp/b.timer", "", []string{langUnit}}, {"/tmp/c.socket", "", []string{langUnit}},
+		{"~/.config/systemd/user/x.d/o.conf", "", []string{langUnit}}, {"~/.ssh/config", "", []string{langSSH}}, {"~/.ssh/config.d/work", "", []string{langSSH}},
+		{"~/proj/ssh_config", "", []string{langSSH}}, {"/tmp/hosts.ssh", "", []string{langSSH}}, {"/tmp/mycron", "", []string{langCron}}, {"~/my.crontab", "", []string{langCron}},
+		{"/etc/cron.d/job", "", []string{langCron}}, {"/tmp/x", "", nil}, {"/tmp/x", "echo one\necho two\n", nil}, {"/tmp/x.py", "import os\nos.system('id')\n", nil},
+		{"/tmp/x", "# c\n\n; c\nHost *\n  ProxyCommand id\n", []string{langSSH}}, {"/tmp/x", "MAILTO=a\n0 3 * * * /bin/b\n@reboot /bin/c\n", []string{langCron}},
+		{"/tmp/x", "[Unit]\nDescription=a\n[Service]\nExecStart=/bin/a\n", []string{langUnit}}, {"/tmp/x.txt", "CC := gcc\nall: a.o\n\t$(CC) -o a a.o\n", []string{langMake}},
+		{"/tmp/x", "FROM alpine\nRUN apk add curl\nUSER app\n", []string{langDocker, langSSH}}, {"/tmp/x", "include a\nHost b\nall:\n\tid\n", []string{langMake, langSSH}},
+		{"/tmp/x", strings.Repeat("# c\n", 4<<10) + "* * * * * id\n", []string{langCron}},
+		{"/tmp/x", "MAILTO=a\n# " + strings.Repeat("c ", 40<<10) + "\n\n; c\n* * * * * id\n", []string{langCron}},
+		{"/tmp/x", strings.Repeat("x", 1<<20) + "\n* * * * * id\n", nil}, {"/tmp/x", strings.Repeat("echo a\n", 1<<10) + "* * * * * id\n", nil},
+		{"/tmp/x", "=\n = \n\t\n[\n@\n*\n0\n", []string{langCron}},
+	} {
+		if got := formats(c.key, c.text); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("formats(%q, %.40q) = %q, want %q", c.key, c.text, got, c.want)
 		}
 	}
 	for _, c := range []struct {

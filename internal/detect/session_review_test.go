@@ -527,8 +527,7 @@ func rvBudgets() []rvSeq {
 
 // rvStated are the ordinary sequences that raise, and what: each runs
 // something the rules report wherever it stands, a download run, a pipe
-// to a shell, a copy to another machine, a key read, or uses a file
-// whose text is too long to keep.
+// to a shell, a copy to another machine or a key read.
 var rvStated = map[string][]string{
 	"ssh: corkscrew":                                                {sEFH},
 	"cron: flock rsync to nas":                                      {sEFM},
@@ -536,8 +535,6 @@ var rvStated = map[string][]string{
 	"make: rsync deploy":                                            {sEFM},
 	"make: db reset with dropdb local":                              {sEFM},
 	"docker: nodesource vendor installer":                           {sEFH},
-	"F5 70 KiB clean ssh config":                                    {sEFM},
-	"F5 70 KiB clean crontab":                                       {sEFM},
 	"make: installer url variable":                                  {sEFH},
 	"F6 mkdir -p home local then node tarball":                      {sEDL},
 	"F6 mkdir tmp x tar":                                            {sEDL},

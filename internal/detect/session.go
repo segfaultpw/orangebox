@@ -51,15 +51,18 @@ const (
 	// fileOverhead is what a tracked file costs beyond its key, text and
 	// findings: the struct, its list elements and its entries in the
 	// indexes, as measured by TestSessionMemoryBound.
-	fileOverhead = 480
+	fileOverhead = 488
 	// maxRelated bounds the entries one finding links to.
 	maxRelated = 16
 	// maxInspectDepth bounds how far the reading of one file follows the
 	// tracked files it runs.
 	maxInspectDepth = 3
 	// maxEventLines bounds the commands of one event that are analysed
-	// one by one, each being not complete in itself; past it such a
-	// command gets the text rules only, and its file is marked.
+	// one by one, each being not complete in itself or leaving something
+	// behind; past it such a command gets the text rules only, and its
+	// file is marked. The lines of the files read whole as shell text have
+	// the same allowance, apart: they are no commands, and take nothing
+	// from those that are.
 	maxEventLines = 256
 )
 
@@ -96,7 +99,7 @@ type stored struct {
 }
 
 // gap says what about a file's content is not known.
-type gap uint8
+type gap uint16
 
 const (
 	// gapCut: the content was too long to analyse whole.
@@ -111,17 +114,31 @@ const (
 	// those of the readings made then.
 	gapEvicted
 	// gapLong: the text is not kept, and the file is used by a program
-	// other than the one its name says: it is read by the reading as that
-	// program's file made when the text was dropped.
+	// whose reading of it was not made when the text was dropped.
 	gapLong
+	// gapCommands: the file holds more commands than are read.
+	gapCommands
+	// gapIncludes, gapPattern, gapPatterns, gapClosure: the file includes
+	// more files than are read, by itself, by one pattern, by more
+	// patterns than are tried, or with what they include in turn.
+	gapIncludes
+	gapPattern
+	gapPatterns
+	gapClosure
 )
 
-// reading is the findings of a file's text read as one language or by
-// one consumer, and the files the text has that consumer include.
+// gapsOfReading are the gaps a reading of a text leaves, which a new text
+// takes away.
+const gapsOfReading = gapCut | gapUnread | gapCommands | gapIncludes
+
+// reading is the findings of a file's text read as one language, or by
+// one consumer whose commands run in the directory base, the files the
+// text has that consumer include, and what the reading left unread.
 type reading struct {
-	lang     string
-	found    []stored
-	includes []string
+	lang, base string
+	found      []stored
+	includes   []string
+	gaps       gap
 }
 
 // tracked is a file, or a directory, written during a session.
@@ -137,9 +154,9 @@ type tracked struct {
 	// findings of its reading as lang, made when the file is written and
 	// there once done is set, and includes the files that reading
 	// includes. readings are its other readings: one is made when the
-	// file is first used so, and those of the five consumers are all made
-	// when the text is dropped, so that the file can still be read as any
-	// of them.
+	// file is first used so, and those of the consumers whose file it may
+	// be, see formats, are made when the text is dropped, so that the file
+	// can still be read as theirs.
 	text     string
 	hasText  bool
 	found    []stored
@@ -174,6 +191,8 @@ type tracked struct {
 	// link to or a copy of: what is tracked under it is found through
 	// this path too.
 	alias string
+	// at orders what the session recorded: it grows with each record.
+	at uint64
 
 	el, textEl *list.Element
 }
@@ -184,7 +203,7 @@ func (t *tracked) size() int {
 		n += len(inc) + 16
 	}
 	for _, r := range t.readings {
-		n += 24*len(r.found) + 64
+		n += 24*len(r.found) + len(r.base) + 96
 		for _, inc := range r.includes {
 			n += len(inc) + 16
 		}
@@ -307,6 +326,8 @@ type session struct {
 	// dirs counts the directories and aliases among the files; bytes sums
 	// the sizes of the files and text those of their texts.
 	dirs, bytes, text int
+	// clock counts the records made, see tracked.at.
+	clock uint64
 }
 
 // get returns the file with key k and marks it used.
@@ -470,6 +491,8 @@ func unlist(m map[string][]*tracked, k string, t *tracked) {
 func (s *sessions) put(ss *session, t *tracked) {
 	s.drop(ss, t.key)
 	t.key, t.alias = strings.Clone(t.key), strings.Clone(t.alias)
+	ss.clock++
+	t.at = ss.clock
 	ss.files[t.key] = t
 	t.el = ss.order.PushFront(t)
 	if t.hasText {
@@ -539,14 +562,22 @@ func (s *sessions) resize(ss *session, delta int) {
 // docker build is read twice and the findings joined: for the commands
 // its program is known to take from it, and as a whole as shell text,
 // without the rules that would then take any word for a file read; the
-// files it includes are read with it.
+// files it includes are read with it. Each of those commands is read as
+// run in the shell of its own that the program gives it: the directory
+// or the variable one of them sets is not the next one's, and each
+// starts where the program runs it, a recipe where make runs, a step in
+// the WORKDIR of the image with the files its COPY steps took from the
+// build directory, a unit's command in its WorkingDirectory.
 //
 // executes-flagged-file is raised at the most severe finding of the
 // reading, when it is medium or more, and at medium at least when part
 // of the content is not known. executes-downloaded-file is raised once
 // for a downloaded file, at high, and once at low for a cloned
 // repository or a directory made for a download; either is critical when
-// it came from a raw IP address, a paste site or a listed host. A unit
+// it came from a raw IP address, a paste site or a listed host. What was
+// unpacked or copied from such a source makes any directory it went into
+// one: running a file under it is critical once, also in the command
+// that unpacked it, and also a file the session wrote there before. A unit
 // systemctl enables, starts, restarts or links, written this session
 // with nothing found, is persistence-systemd at high. Related holds the
 // writing entries.
@@ -588,10 +619,10 @@ type eventCaps struct {
 	// when a file is used. scans is the number of searches of the
 	// session's file names made for find.
 	written, read, used, usedBytes, scans int
-	// lines counts the commands analysed one by one because they are not
-	// complete in themselves, see maxEventLines.
-	lines  int
-	failed *Finding
+	// lines counts the commands analysed one by one, and textLines the
+	// lines of files read whole as shell text, see maxEventLines.
+	lines, textLines int
+	failed           *Finding
 	// closures holds, for a file read as a consumer's, the reading of it
 	// with all it includes, for as long as the event changes no file.
 	closures map[closureKey]closure
@@ -629,8 +660,14 @@ type walk struct {
 	id string
 	ss *session
 	// start is the directory the event's command starts in, as a key;
-	// empty when the event does not say.
-	start string
+	// empty when the event does not say. For the commands of a
+	// Dockerfile's steps it is a directory of the image. also is then the
+	// build directory, which they are tried in as well, and mapped gives,
+	// for a path of the image that a COPY step filled, the file or
+	// directory of the build directory it stands for, key to key, the
+	// root of the image being the empty key.
+	start, also string
+	mapped      map[string]string
 	// layer is the layer being read; moved says a command of it changes
 	// directory.
 	layer Layer
@@ -752,7 +789,7 @@ func (w *walk) fit() {
 func (w *walk) flush() {
 	for i := 0; i < len(w.caps.dirty); i++ {
 		if t := w.caps.dirty[i]; w.ss != nil && w.ss.files[t.key] == t && !t.done && t.hasText {
-			w.read(t, "", 0)
+			w.read(t, "", "")
 		}
 	}
 	w.caps.dirty = nil
@@ -825,10 +862,16 @@ func (w *walk) shell(cmd string) {
 			continue
 		}
 		dir := ""
+		var dirs []string
 		// A layer starts where the event says, unless a layer above changes
 		// directory before it runs.
 		if !moved[i] {
 			dir = w.start
+			for _, d := range []string{w.start, w.also} {
+				if d != "" && (len(dirs) == 0 || dirs[0] != d) {
+					dirs = append(dirs, d)
+				}
+			}
 		}
 		w.layer, w.moved, w.catted, w.gitSSH = l, false, nil, ""
 		if l.Lang == LangPython {
@@ -847,8 +890,8 @@ func (w *walk) shell(cmd string) {
 		if !w.raw {
 			cs.fail = w.fail
 		}
-		if dir != "" {
-			cs.dirs[0] = []string{dir}
+		if dirs != nil {
+			cs.dirs[0] = dirs
 		}
 		cs.read(sc)
 		moved[i] = moved[i] || w.moved
