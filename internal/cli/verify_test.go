@@ -187,15 +187,16 @@ func TestWriteVerifyReport(t *testing.T) {
 		},
 	}
 	var buf bytes.Buffer
-	if code := writeVerify(&buf, rep, "key from prompt", loc); code != 0 {
+	suspended := map[uint64]entry.Kind{100: entry.KindSuspend, 200: entry.KindSuspend}
+	if code := writeVerify(&buf, rep, "key from prompt", loc, suspended); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
 	want := "Hash chain:  OK (184,202 entries, 2026-12-19 to 2027-01-04)\n" +
 		"History:     starts at seq 1\n" +
 		"Signatures:  OK (184,202 entries) using key from prompt\n" +
-		"Gaps:        2 clean, 0 unclean\n" +
-		"             clean   after seq 100: 2026-12-19 09:00:00 to 2026-12-19 17:00:00 (8h0m0s)\n" +
-		"             clean   after seq 200: 2026-12-19 18:00:00 to 2026-12-19 19:00:00 (1h0m0s)\n" +
+		"Gaps:        2 clean (suspend), 0 unclean\n" +
+		"             suspend after seq 100: 2026-12-19 09:00:00 to 2026-12-19 17:00:00 (8h0m0s)\n" +
+		"             suspend after seq 200: 2026-12-19 18:00:00 to 2026-12-19 19:00:00 (1h0m0s)\n" +
 		"Last entry:  12 seconds ago\n"
 	if buf.String() != want {
 		t.Fatalf("report:\n%s\nwant:\n%s", buf.String(), want)
@@ -214,7 +215,7 @@ func TestWriteVerifyReport(t *testing.T) {
 		bad.BadMACs = append(bad.BadMACs, uint64(4+i))
 	}
 	buf.Reset()
-	if code := writeVerify(&buf, bad, "key from k", loc); code != 1 {
+	if code := writeVerify(&buf, bad, "key from k", loc, nil); code != 1 {
 		t.Fatalf("a failed report exits %d", code)
 	}
 	out := buf.String()
@@ -238,15 +239,33 @@ func TestWriteVerifyReport(t *testing.T) {
 	gapOnly := verify.Report{Entries: 3, FirstSeq: 1, ChainOK: true, LastTS: t0, LastAge: 3 * time.Hour,
 		Gaps: []verify.Gap{{AfterSeq: 2, From: t0, To: t0.Add(time.Hour)}}}
 	buf.Reset()
-	if code := writeVerify(&buf, gapOnly, "no key", loc); code != 2 || !strings.Contains(buf.String(), "Signatures:  not checked (no key supplied)\n") ||
+	if code := writeVerify(&buf, gapOnly, "no key", loc, nil); code != 2 || !strings.Contains(buf.String(), "Signatures:  not checked (no key supplied)\n") ||
 		!strings.Contains(buf.String(), "Last entry:  3 hours ago\n") {
 		t.Fatalf("unclean gap: %d\n%s", code, buf.String())
 	}
 
 	buf.Reset()
-	if code := writeVerify(&buf, verify.Report{ChainOK: true}, "no key", loc); code != 0 ||
+	if code := writeVerify(&buf, verify.Report{ChainOK: true}, "no key", loc, nil); code != 0 ||
 		buf.String() != "Hash chain:  OK (no entries)\nSignatures:  not checked (no key supplied)\nGaps:        none\nLast entry:  none\n" {
 		t.Fatalf("empty log: %d\n%s", code, buf.String())
+	}
+}
+
+func TestGapSummary(t *testing.T) {
+	for _, tc := range []struct {
+		by   map[string]int
+		want string
+	}{
+		{map[string]int{}, "0 clean"},
+		{map[string]int{"suspend": 2}, "2 clean (suspend)"},
+		{map[string]int{"stop": 1}, "1 clean (stop)"},
+		{map[string]int{"suspend": 2, "stop": 1}, "3 clean (2 suspend, 1 stop)"},
+		{map[string]int{"clean": 2}, "2 clean"},
+		{map[string]int{"stop": 1, "clean": 1}, "2 clean (1 stop, 1 other)"},
+	} {
+		if got := cleanSummary(tc.by); got != tc.want {
+			t.Errorf("cleanSummary(%v) = %q, want %q", tc.by, got, tc.want)
+		}
 	}
 }
 

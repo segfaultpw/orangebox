@@ -83,23 +83,94 @@ func readSegment(root *os.Root, name string, newest bool, yield func(Record, err
 		return yield(Record{Segment: name}, fmt.Errorf("open segment: %w", err))
 	}
 	defer func() { _ = f.Close() }()
+	end, err := scanSegment(f, name, SegmentPos{}, yield)
+	switch {
+	case err != nil:
+		return yield(Record{Segment: name}, err)
+	case end.Stopped:
+		return false
+	case end.Partial && !newest:
+		return yield(Record{Segment: name}, &LineError{Segment: name, Line: end.Pos.Line, Err: errors.New("unterminated last line")})
+	}
+	return true
+}
+
+// SegmentPos is a place in a segment file: the byte offset of a line start
+// and that line's number. The zero value is the start of the segment.
+type SegmentPos struct {
+	Offset int64
+	Line   int // 1-based; 0 means 1
+}
+
+// SegmentEnd is how far ReadSegment got.
+type SegmentEnd struct {
+	// Pos is just after the last complete line read.
+	Pos SegmentPos
+	// Partial is set when bytes without a final newline follow Pos: a line
+	// being written in the newest segment, a torn line in any other.
+	Partial bool
+	// Stopped is set when yield returned false; Pos is after the line it
+	// was given.
+	Stopped bool
+}
+
+// ErrSegmentShrank is returned by ReadSegment when the segment is shorter
+// than the offset to read from. The store only appends, so the file was cut
+// or replaced.
+var ErrSegmentShrank = errors.New("segment is shorter than the offset read before")
+
+// ReadSegment yields the entries of the complete lines of segment name in
+// dir from pos on, as Read does: a line that cannot be parsed is yielded as
+// a *LineError and reading goes on. Bytes after the last newline are not
+// yielded; SegmentEnd.Partial reports them, and the caller decides whether
+// they are a line still being written or a torn one.
+func ReadSegment(dir, name string, pos SegmentPos, yield func(Record, error) bool) (SegmentEnd, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return SegmentEnd{Pos: pos}, fmt.Errorf("open log directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	f, err := openSegment(root, name)
+	if err != nil {
+		return SegmentEnd{Pos: pos}, fmt.Errorf("open segment: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	if pos.Offset > 0 {
+		fi, err := f.Stat()
+		if err != nil {
+			return SegmentEnd{Pos: pos}, fmt.Errorf("stat %s: %w", name, err)
+		}
+		if fi.Size() < pos.Offset {
+			return SegmentEnd{Pos: pos}, fmt.Errorf("%s has %d bytes, read up to %d before: %w", name, fi.Size(), pos.Offset, ErrSegmentShrank)
+		}
+		if _, err := f.Seek(pos.Offset, io.SeekStart); err != nil {
+			return SegmentEnd{Pos: pos}, fmt.Errorf("seek %s: %w", name, err)
+		}
+	}
+	return scanSegment(f, name, pos, yield)
+}
+
+// scanSegment reads f, positioned at pos, line by line.
+func scanSegment(f *os.File, name string, pos SegmentPos, yield func(Record, error) bool) (SegmentEnd, error) {
+	if pos.Line == 0 {
+		pos.Line = 1
+	}
 	r := bufio.NewReaderSize(f, scanChunk)
-	for n := 1; ; n++ {
+	for {
 		b, err := r.ReadBytes('\n')
 		if err == nil {
-			rec, perr := parseRecord(b[:len(b)-1], name, n)
+			rec, perr := parseRecord(b[:len(b)-1], name, pos.Line)
+			pos.Offset += int64(len(b))
+			pos.Line++
 			if !yield(rec, perr) {
-				return false
+				return SegmentEnd{Pos: pos, Stopped: true}, nil
 			}
 			continue
 		}
 		if errors.Is(err, io.EOF) {
-			if len(b) > 0 && !newest {
-				return yield(Record{Segment: name}, &LineError{Segment: name, Line: n, Err: errors.New("unterminated last line")})
-			}
-			return true
+			return SegmentEnd{Pos: pos, Partial: len(b) > 0}, nil
 		}
-		return yield(Record{Segment: name}, fmt.Errorf("read %s: %w", name, err))
+		return SegmentEnd{Pos: pos}, fmt.Errorf("read %s: %w", name, err)
 	}
 }
 

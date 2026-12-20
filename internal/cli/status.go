@@ -189,7 +189,7 @@ func checkLog(dir string, heartbeat time.Duration, now time.Time) []check {
 
 func scanLog(dir string) (logScan, error) {
 	var sc logScan
-	segs, err := segments(dir)
+	segs, err := store.ListSegments(dir)
 	if err != nil {
 		return sc, err
 	}
@@ -199,7 +199,13 @@ func scanLog(dir string) (logScan, error) {
 			last     *store.Record
 			notifier *store.Record
 		)
-		_, _, err := readSegment(dir, segs[i].name, segRead{line: 1}, func(rec store.Record, err error) bool {
+		keep := func(it chainItem) {
+			ring = append(ring, it)
+			if len(ring) > chainWindow {
+				ring = ring[1:]
+			}
+		}
+		end, err := store.ReadSegment(dir, segs[i].Name, store.SegmentPos{}, func(rec store.Record, err error) bool {
 			it := chainItem{err: err}
 			if err == nil {
 				it = chainItem{seq: rec.Body.Seq, hash: rec.Line.Hash, prev: rec.Body.Prev, hashOK: rec.Line.HashOK()}
@@ -211,14 +217,15 @@ func scanLog(dir string) (logScan, error) {
 					notifier = &r
 				}
 			}
-			ring = append(ring, it)
-			if len(ring) > chainWindow {
-				ring = ring[1:]
-			}
+			keep(it)
 			return true
 		})
 		if err != nil {
 			return sc, err
+		}
+		// Only the newest segment may end in a line still being written.
+		if end.Partial && i < len(segs)-1 {
+			keep(chainItem{err: tornLine(segs[i].Name, end.Pos)})
 		}
 		sc.window = append(ring, sc.window...)
 		if len(sc.window) > chainWindow {

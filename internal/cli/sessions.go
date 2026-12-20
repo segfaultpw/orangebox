@@ -6,7 +6,6 @@ import (
 	"io"
 	"strconv"
 	"time"
-	"unicode/utf8"
 
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/event"
@@ -105,7 +104,7 @@ func writeSessions(w io.Writer, fm *formatter, list []*sessionSummary) {
 		if cwds[i] == "" {
 			cwds[i] = "-"
 		}
-		cwdCol = max(cwdCol, utf8.RuneCountInString(cwds[i]))
+		cwdCol = max(cwdCol, displayWidth(cwds[i]))
 	}
 	_, _ = fmt.Fprintf(w, "%-19s  %-8s  %s  %6s  %5s  %8s  %s\n", "START", "SESSION", pad("CWD", cwdCol), "EVENTS", "TOOLS", "FINDINGS", "WORST")
 	for i, s := range list {

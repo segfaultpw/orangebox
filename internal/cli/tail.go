@@ -2,18 +2,13 @@ package cli
 
 import (
 	"bufio"
-	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/signal"
-	"regexp"
-	"slices"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -29,142 +24,48 @@ const (
 	maxShown = 1 << 16
 )
 
-// segmentPattern is the store's segment file name: the UTC date and the
-// first seq of the segment.
-var segmentPattern = regexp.MustCompile(`^\d{8}-(\d{12,20})\.jsonl$`)
-
-type segFile struct {
-	name  string
-	first uint64
-}
-
-func (a segFile) compare(b segFile) int {
-	return cmp.Or(cmp.Compare(a.first, b.first), cmp.Compare(a.name, b.name))
-}
-
-// segments lists the segment files of dir in the order store.Read reads
-// them: by first seq, not by date, because the clock can step back.
-func segments(dir string) ([]segFile, error) {
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var segs []segFile
-	for _, e := range ents {
-		if !e.Type().IsRegular() {
-			continue
-		}
-		m := segmentPattern.FindStringSubmatch(e.Name())
-		if m == nil {
-			continue
-		}
-		first, err := strconv.ParseUint(m[1], 10, 64)
-		if err != nil {
-			continue
-		}
-		segs = append(segs, segFile{name: e.Name(), first: first})
-	}
-	slices.SortFunc(segs, segFile.compare)
-	return segs, nil
-}
-
-// segRead is how far a segment has been read: the byte offset after the
-// last complete line and the number of the next line.
-type segRead struct {
-	off  int64
-	line int
-	// partial is set when bytes follow the last complete line.
-	partial bool
-}
-
-// readSegment passes every complete line of dir/name after pos to fn, as
-// store.Read would, and returns the new position. stopped reports that fn
-// returned false.
-func readSegment(dir, name string, pos segRead, fn func(store.Record, error) bool) (segRead, bool, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return pos, false, err
-	}
-	defer func() { _ = root.Close() }()
-	f, err := root.Open(name)
-	if err != nil {
-		return pos, false, err
-	}
-	defer func() { _ = f.Close() }()
-	if _, err := f.Seek(pos.off, io.SeekStart); err != nil {
-		return pos, false, err
-	}
-	r := bufio.NewReaderSize(f, 64<<10)
-	pos.partial = false
-	for {
-		b, err := r.ReadBytes('\n')
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				pos.partial = len(b) > 0
-				return pos, false, nil
-			}
-			return pos, false, err
-		}
-		pos.off += int64(len(b))
-		rec, perr := parseLine(b[:len(b)-1], name, pos.line)
-		pos.line++
-		if !fn(rec, perr) {
-			return pos, true, nil
-		}
-	}
-}
-
-// parseLine reads one segment line as store.Read does.
-func parseLine(b []byte, segment string, n int) (store.Record, error) {
-	rec := store.Record{Segment: segment}
-	if err := json.Unmarshal(b, &rec.Line); err != nil {
-		return rec, &store.LineError{Segment: segment, Line: n, Err: err}
-	}
-	if len(rec.Line.Body) == 0 {
-		return rec, &store.LineError{Segment: segment, Line: n, Err: errors.New("no body")}
-	}
-	body, err := rec.Line.Decode()
-	if err != nil {
-		return rec, &store.LineError{Segment: segment, Line: n, Err: err}
-	}
-	rec.Body = body
-	return rec, nil
-}
-
 // follower reads a log as it grows: the current segment from where it
-// stopped, then each newer segment in turn.
+// stopped, then each newer segment in turn. It yields what store.Read would.
 type follower struct {
 	dir string
-	cur segFile // zero before the first segment
-	pos segRead
+	cur store.Segment // zero before the first segment
+	pos store.SegmentPos
+	// warn receives a line when a segment turns out shorter than what was
+	// already read from it.
+	warn io.Writer
 }
 
-// poll passes every entry added since the last poll to fn.
+// poll passes every entry added since the last poll to fn. fn receives
+// records and *store.LineError values only; any other error ends the poll
+// and is returned.
 func (fl *follower) poll(fn func(store.Record, error) bool) error {
 	for {
 		// Listing before reading matters: the store creates a new segment
 		// only after its last write to the old one, so when the listing
 		// shows a newer segment, the read that follows sees all of the old.
-		segs, err := segments(fl.dir)
+		segs, err := store.ListSegments(fl.dir)
 		if err != nil {
 			return err
 		}
 		next, ok := fl.after(segs)
-		if fl.cur.name != "" {
-			pos, stopped, err := readSegment(fl.dir, fl.cur.name, fl.pos, fn)
+		if fl.cur.Name != "" {
+			end, err := store.ReadSegment(fl.dir, fl.cur.Name, fl.pos, fn)
 			switch {
+			case errors.Is(err, store.ErrSegmentShrank):
+				_, _ = fmt.Fprintf(fl.warn, "orangebox: warning: %s is shorter than when it was read; reading it again from the start; run orangebox verify\n", fl.cur.Name)
+				fl.pos = store.SegmentPos{}
+				continue
 			case errors.Is(err, fs.ErrNotExist) && ok:
 				// Retention removed the segment while it was being read; the
 				// newer ones still hold everything after it.
 			case err != nil:
 				return err
-			case stopped:
-				fl.pos = pos
+			case end.Stopped:
+				fl.pos = end.Pos
 				return nil
 			default:
-				fl.pos = pos
-				if ok && pos.partial && !fn(store.Record{Segment: fl.cur.name},
-					&store.LineError{Segment: fl.cur.name, Line: pos.line, Err: errors.New("unterminated last line")}) {
+				fl.pos = end.Pos
+				if ok && end.Partial && !fn(store.Record{Segment: fl.cur.Name}, tornLine(fl.cur.Name, end.Pos)) {
 					return nil
 				}
 			}
@@ -172,17 +73,41 @@ func (fl *follower) poll(fn func(store.Record, error) bool) error {
 		if !ok {
 			return nil
 		}
-		fl.cur, fl.pos = next, segRead{line: 1}
+		fl.cur, fl.pos = next, store.SegmentPos{}
 	}
 }
 
-func (fl *follower) after(segs []segFile) (segFile, bool) {
+// tornLine is the error store.Read yields for bytes after the last newline
+// of a segment that is not the newest.
+func tornLine(segment string, pos store.SegmentPos) error {
+	return &store.LineError{Segment: segment, Line: pos.Line, Err: errors.New("unterminated last line")}
+}
+
+// after returns the segment that follows the current one in segs, which
+// is in read order.
+func (fl *follower) after(segs []store.Segment) (store.Segment, bool) {
+	if fl.cur.Name == "" {
+		if len(segs) == 0 {
+			return store.Segment{}, false
+		}
+		return segs[0], true
+	}
+	for i, s := range segs {
+		if s.Name == fl.cur.Name {
+			if i+1 < len(segs) {
+				return segs[i+1], true
+			}
+			return store.Segment{}, false
+		}
+	}
+	// The current segment is gone, so continue with the first one written
+	// after it.
 	for _, s := range segs {
-		if fl.cur.name == "" || s.compare(fl.cur) > 0 {
+		if s.First > fl.cur.First {
 			return s, true
 		}
 	}
-	return segFile{}, false
+	return store.Segment{}, false
 }
 
 func runTail(args []string, stdout, stderr io.Writer) int {
@@ -366,17 +291,17 @@ func tailLog(ctx context.Context, dir string, f Filter, n int, every time.Durati
 // log holds at least n matching rows, or at the first segment, so the
 // backlog does not need the whole log read.
 func (t *tailer) start(n int) (*follower, error) {
-	segs, err := segments(t.dir)
+	segs, err := store.ListSegments(t.dir)
 	if err != nil {
 		return nil, err
 	}
-	fl := &follower{dir: t.dir}
+	fl := &follower{dir: t.dir, warn: t.stderr}
 	if len(segs) == 0 {
 		return fl, nil
 	}
 	i := len(segs) - 1
 	for rows := 0; i > 0; i-- {
-		_, _, err := readSegment(t.dir, segs[i].name, segRead{line: 1}, func(rec store.Record, err error) bool {
+		_, err := store.ReadSegment(t.dir, segs[i].Name, store.SegmentPos{}, func(rec store.Record, err error) bool {
 			if err == nil && rec.Body.Kind != entry.KindFinding && rec.Body.Kind != entry.KindHeartbeat &&
 				rec.Body.Kind != entry.KindSegmentHeader && t.m.match(Row{Event: rec}) {
 				rows++
@@ -390,6 +315,6 @@ func (t *tailer) start(n int) (*follower, error) {
 			break
 		}
 	}
-	fl.cur, fl.pos = segs[i], segRead{line: 1}
+	fl.cur = segs[i]
 	return fl, nil
 }

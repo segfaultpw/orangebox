@@ -14,6 +14,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/client"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/store"
 )
 
 // fakeDaemon listens on a socket and answers every connection with reply,
@@ -137,7 +138,7 @@ func TestStatusChainWindowSpansSegments(t *testing.T) {
 		l.event(event.Event{SessionID: "s", Event: event.Stop}, "")
 	}
 	l.close()
-	segs, err := segments(l.dir)
+	segs, err := store.ListSegments(l.dir)
 	if err != nil || len(segs) < 10 {
 		t.Fatalf("want many segments, got %d: %v", len(segs), err)
 	}
@@ -158,7 +159,7 @@ func TestStatusChainWindowSpansSegments(t *testing.T) {
 	tamper := func(seq uint64) check {
 		t.Helper()
 		for _, s := range segs {
-			p := filepath.Join(l.dir, s.name)
+			p := filepath.Join(l.dir, s.Name)
 			data, err := os.ReadFile(p)
 			if err != nil {
 				t.Fatal(err)

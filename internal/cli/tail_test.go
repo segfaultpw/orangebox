@@ -92,7 +92,7 @@ func TestTailBacklogFollowAndLateFindings(t *testing.T) {
 		t.Fatalf("a backlog of 2 items must hold cmd-three and the finding about an older entry only:\n%s", out)
 	}
 
-	before, err := segments(l.dir)
+	before, err := store.ListSegments(l.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestTailBacklogFollowAndLateFindings(t *testing.T) {
 	for k := range 40 {
 		last = l.event(bash("follow-"+strconv.Itoa(k)+"-"+strings.Repeat("x", 100), "s1"), "")
 	}
-	after, err := segments(l.dir)
+	after, err := store.ListSegments(l.dir)
 	if err != nil || len(after) <= len(before) {
 		t.Fatalf("segments %d then %d: %v; the test needs rotation", len(before), len(after), err)
 	}
@@ -155,11 +155,11 @@ func TestTailReportsUnterminatedOldSegment(t *testing.T) {
 		l.event(bash("c"+strconv.Itoa(k)+strings.Repeat("y", 64), "s"), "")
 	}
 	l.close()
-	segs, err := segments(l.dir)
+	segs, err := store.ListSegments(l.dir)
 	if err != nil || len(segs) < 2 {
 		t.Fatalf("segments %v %v", segs, err)
 	}
-	f, err := os.OpenFile(filepath.Join(l.dir, segs[0].name), os.O_APPEND|os.O_WRONLY, 0)
+	f, err := os.OpenFile(filepath.Join(l.dir, segs[0].Name), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestTailReportsUnterminatedOldSegment(t *testing.T) {
 	}
 	r := startTail(t, l.dir, Filter{}, 1000)
 	r.await(t, "c19")
-	if !strings.Contains(r.errs.String(), "orangebox: warning: "+segs[0].name+" line ") {
+	if !strings.Contains(r.errs.String(), "orangebox: warning: "+segs[0].Name+" line ") {
 		t.Fatalf("stderr %q, want a warning about the torn line", r.errs.String())
 	}
 }
@@ -197,11 +197,11 @@ func TestHeadReadsNewestSegment(t *testing.T) {
 		}
 		want = rec
 	}
-	segs, err := segments(l.dir)
+	segs, err := store.ListSegments(l.dir)
 	if err != nil || len(segs) < 2 {
 		t.Fatalf("segments %v %v", segs, err)
 	}
-	f, err := os.OpenFile(filepath.Join(l.dir, segs[len(segs)-1].name), os.O_APPEND|os.O_WRONLY, 0)
+	f, err := os.OpenFile(filepath.Join(l.dir, segs[len(segs)-1].Name), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

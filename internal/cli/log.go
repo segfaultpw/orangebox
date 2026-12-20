@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bufio"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -159,8 +158,7 @@ func listRows(name string, args []string, stdout, stderr io.Writer, severityDefa
 	}
 	out := bufio.NewWriter(stdout)
 	fm := newFormatter(out, stdout)
-	enc := json.NewEncoder(out)
-	enc.SetEscapeHTML(false)
+	terminal, _ := terminalOut(stdout)
 	for row, err := range Query(dir, f) {
 		if err != nil {
 			if recoverable(err) {
@@ -171,7 +169,7 @@ func listRows(name string, args []string, stdout, stderr io.Writer, severityDefa
 			return failRead(stderr, dir, err)
 		}
 		if *asJSON {
-			err = writeJSONRow(enc, row)
+			err = writeJSONRow(out, row, terminal)
 		} else {
 			err = fm.row(row)
 		}

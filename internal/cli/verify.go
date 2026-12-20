@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
 	"github.com/segfaultpw/orangebox/internal/verify"
@@ -132,12 +133,58 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return failRead(stderr, dir, err)
 		}
 	}
+	before, err := gapKinds(dir, rep.Gaps)
+	if err != nil {
+		return failRead(stderr, dir, err)
+	}
 	out := bufio.NewWriter(stdout)
-	code := writeVerify(out, rep, ks.describe(), time.Local)
+	code := writeVerify(out, rep, ks.describe(), time.Local, before)
 	if err := out.Flush(); err != nil {
 		return fail(stderr, "write output: %s", rootCause(err))
 	}
 	return code
+}
+
+// gapKinds returns the kind of the entry before each clean gap, which says
+// whether the daemon stopped or the machine suspended.
+func gapKinds(dir string, gaps []verify.Gap) (map[uint64]entry.Kind, error) {
+	want := map[uint64]bool{}
+	for _, g := range gaps {
+		if g.Clean {
+			want[g.AfterSeq] = true
+		}
+	}
+	kinds := map[uint64]entry.Kind{}
+	if len(want) == 0 {
+		return kinds, nil
+	}
+	for rec, err := range store.Read(dir) {
+		if err != nil {
+			if recoverable(err) {
+				continue
+			}
+			return nil, err
+		}
+		if want[rec.Body.Seq] {
+			kinds[rec.Body.Seq] = rec.Body.Kind
+		}
+	}
+	return kinds, nil
+}
+
+// gapLabel names a gap for the report: suspend or stop for a clean gap,
+// by the entry before it, and unclean otherwise.
+func gapLabel(g verify.Gap, before map[uint64]entry.Kind) string {
+	if !g.Clean {
+		return "unclean"
+	}
+	switch before[g.AfterSeq] {
+	case entry.KindSuspend:
+		return "suspend"
+	case entry.KindDaemonStop:
+		return "stop"
+	}
+	return "clean"
 }
 
 // firstSeq returns the seq of the first readable entry, or 0.
@@ -203,7 +250,7 @@ func promptKey(fd int, stderr io.Writer, prompt string, optional bool) (seal.Key
 // writeVerify prints the report in the layout of the spec and returns the
 // exit status: 0 when it passed, 1 when it failed, 2 when it passed with
 // unclean gaps. Errors surface at the caller's Flush.
-func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location) int {
+func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location, before map[uint64]entry.Kind) int {
 	line := func(label, text string) { _, _ = fmt.Fprintf(w, "%-*s%s\n", labelCol, label, text) }
 	more := func(text string) { _, _ = fmt.Fprintf(w, "%*s%s\n", labelCol, "", text) }
 	failed := false
@@ -261,10 +308,11 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 		}
 	}
 
-	var cleanGaps, uncleanGaps int
+	var uncleanGaps int
+	cleanBy := map[string]int{}
 	for _, g := range rep.Gaps {
 		if g.Clean {
-			cleanGaps++
+			cleanBy[gapLabel(g, before)]++
 		} else {
 			uncleanGaps++
 		}
@@ -272,13 +320,9 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 	if len(rep.Gaps) == 0 {
 		line("Gaps:", "none")
 	} else {
-		line("Gaps:", fmt.Sprintf("%d clean, %d unclean", cleanGaps, uncleanGaps))
+		line("Gaps:", fmt.Sprintf("%s, %d unclean", cleanSummary(cleanBy), uncleanGaps))
 		for _, g := range rep.Gaps {
-			kind := "unclean"
-			if g.Clean {
-				kind = "clean"
-			}
-			more(fmt.Sprintf("%-7s after seq %s: %s to %s (%s)", kind, thousands(g.AfterSeq),
+			more(fmt.Sprintf("%-7s after seq %s: %s to %s (%s)", gapLabel(g, before), thousands(g.AfterSeq),
 				g.From.In(loc).Format(time.DateTime), g.To.In(loc).Format(time.DateTime), g.To.Sub(g.From).Round(time.Second)))
 		}
 	}
@@ -310,6 +354,32 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 		return 2
 	}
 	return 0
+}
+
+// cleanSummary counts clean gaps as the spec sketch does, "2 clean
+// (suspend)", splitting the count when the causes differ.
+func cleanSummary(by map[string]int) string {
+	total := 0
+	var parts []string
+	for _, label := range []string{"suspend", "stop", "clean"} {
+		if n := by[label]; n > 0 {
+			total += n
+			if label != "clean" {
+				parts = append(parts, fmt.Sprintf("%d %s", n, label))
+			} else {
+				parts = append(parts, fmt.Sprintf("%d other", n))
+			}
+		}
+	}
+	switch {
+	case total == 0:
+		return "0 clean"
+	case len(parts) == 1 && by["clean"] == 0:
+		return fmt.Sprintf("%d clean (%s)", total, strings.SplitN(parts[0], " ", 2)[1])
+	case len(parts) == 1:
+		return fmt.Sprintf("%d clean", total)
+	}
+	return fmt.Sprintf("%d clean (%s)", total, strings.Join(parts, ", "))
 }
 
 func span(rep verify.Report, loc *time.Location) string {
