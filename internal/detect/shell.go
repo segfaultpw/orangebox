@@ -20,12 +20,28 @@ type Script struct {
 	// loops are the for loops over a word list, in order.
 	loops []loopVar
 	// meta says, for each pipeline, where it stands; the token fallback
-	// leaves it empty. parents gives, for each list scope, the scope whose
-	// working directory it starts from: the one it stands in, or for a case
-	// item reached by falling through, the item before it; -1 for the top
+	// leaves it empty. parents gives, for each list scope, the scope it
+	// stands in, whose working directory it starts from; -1 for the top
 	// level.
 	meta    []pipeMeta
 	parents []int
+	// seeds lists, for a scope bash can enter from more than one place,
+	// the scopes whose working directories it may start from, the most
+	// recent last, in place of its parent: a case item starts where the
+	// case was entered, or where an earlier item that fell through to it
+	// ended. Some of these scopes hold no pipeline and only gather the
+	// directories of others. nil for every other scope.
+	seeds [][]int
+	// joins are the points where a scope takes on the directories of
+	// another, in order: after esac the shell may be wherever an item left
+	// it.
+	joins []scopeJoin
+}
+
+// scopeJoin says that from pipeline at on, scope into may also be in any
+// of the working directories scope from ended with.
+type scopeJoin struct {
+	at, into, from int
 }
 
 // pipeMeta places a pipeline in the command's lists. scope numbers the
@@ -164,9 +180,9 @@ func parseTree(src string, r *run) (Script, bool) {
 	if err != nil {
 		return Script{}, false
 	}
-	b := &builder{src: src, r: r, vars: map[string]wordInfo{}, parents: []int{-1}}
+	b := &builder{src: src, r: r, vars: map[string]wordInfo{}, parents: []int{-1}, seeds: [][]int{nil}}
 	b.stmts(f.Stmts)
-	return Script{Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta, parents: b.parents}, true
+	return Script{Pipelines: b.out, Parsed: true, loops: b.loops, meta: b.meta, parents: b.parents, seeds: b.seeds, joins: b.joins}, true
 }
 
 // builder turns a syntax tree into a Script.
@@ -183,6 +199,8 @@ type builder struct {
 	loops   []loopVar
 	meta    []pipeMeta
 	parents []int
+	seeds   [][]int
+	joins   []scopeJoin
 	// scope is the list being read, scopes the number handed out so far;
 	// orRight, sub and async describe the pipeline being read, see
 	// pipeMeta.
@@ -196,8 +214,18 @@ func (b *builder) enter(f func()) {
 	b.scopes++
 	b.scope = b.scopes
 	b.parents = append(b.parents, saved)
+	b.seeds = append(b.seeds, nil)
 	f()
 	b.scope = saved
+}
+
+// gather hands out a scope that holds no pipeline and stands for the
+// working directories of the scopes given, the most recent last.
+func (b *builder) gather(from ...int) int {
+	b.scopes++
+	b.parents = append(b.parents, b.scope)
+	b.seeds = append(b.seeds, from)
+	return b.scopes
 }
 
 func (b *builder) stmts(ss []*syntax.Stmt) {
@@ -305,33 +333,12 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 			b.enter(func() { p = b.stage(c.Stmt, p, piped) })
 		}
 	case *syntax.CaseClause:
-		// Each item is a list of its own: a cd in one does not reach
-		// another, unless bash goes on from it. After ;& the next item runs,
-		// and after ;;& any later item may, in the directory the item left.
-		// 0 is the top level, never an item, and stands for none.
-		b.enter(func() {
-			b.nested(c.Word)
-			carry, resumed := 0, 0
-			for _, it := range c.Items {
-				b.enter(func() {
-					if carry != 0 {
-						b.parents[b.scope] = carry
-					}
-					for _, pat := range it.Patterns {
-						b.nested(pat)
-					}
-					b.stmts(it.Stmts)
-					switch it.Op {
-					case syntax.Fallthrough:
-						carry = b.scope
-					case syntax.Resume, syntax.ResumeKorn:
-						carry, resumed = b.scope, b.scope
-					default:
-						carry = resumed
-					}
-				})
-			}
-		})
+		if piped {
+			// A pipeline stage runs in a subshell.
+			b.enter(func() { b.caseClause(c) })
+		} else {
+			b.caseClause(c)
+		}
 		p = b.opaque(s, p, piped)
 	default:
 		if f, ok := c.(*syntax.ForClause); ok {
@@ -341,6 +348,62 @@ func (b *builder) stage(s *syntax.Stmt, p []Cmd, piped bool) []Cmd {
 		p = b.opaque(s, p, piped)
 	}
 	return p
+}
+
+// caseClause reads a case statement. Each item is a list of its own, and
+// bash can enter it from several places: from the top of the case when
+// its pattern matches, from the item before it after ;&, and from any
+// earlier item that ended with ;;&, which goes on testing the patterns
+// that follow. Bash runs the statement in the current shell, so after esac
+// the directory may be the one any item left.
+func (b *builder) caseClause(c *syntax.CaseClause) {
+	outer := b.scope
+	// 0 is the top level, never one of these scopes, and stands for none.
+	left := 0
+	b.enter(func() {
+		b.nested(c.Word)
+		entry := b.scope
+		resumed, prev := 0, 0
+		through := false
+		for _, it := range c.Items {
+			item := 0
+			b.enter(func() {
+				item = b.scope
+				from := []int{entry}
+				if resumed != 0 {
+					from = append(from, resumed)
+				}
+				if through {
+					from = append(from, prev)
+				}
+				if len(from) > 1 {
+					b.seeds[item] = from
+				}
+				for _, pat := range it.Patterns {
+					b.nested(pat)
+				}
+				b.stmts(it.Stmts)
+			})
+			resume := it.Op == syntax.Resume || it.Op == syntax.ResumeKorn
+			through = resume || it.Op == syntax.Fallthrough
+			switch {
+			case !resume:
+			case resumed == 0:
+				resumed = item
+			default:
+				resumed = b.gather(resumed, item)
+			}
+			if left == 0 {
+				left = item
+			} else {
+				left = b.gather(left, item)
+			}
+			prev = item
+		}
+	})
+	if left != 0 {
+		b.joins = append(b.joins, scopeJoin{at: len(b.out), into: outer, from: left})
+	}
 }
 
 // loop records a for loop over a word list. The words are rendered

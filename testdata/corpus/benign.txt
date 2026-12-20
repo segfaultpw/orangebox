@@ -297,3 +297,20 @@ pkill node
 pkill -f 'node|python'
 { cd /tmp/build; make; } & wait
 case "$1" in start) cd app ;& run) make run ;; esac
+# Ordinary commands from the fifth review that must stay below high.
+sudo mount /dev/sdb1 /mnt/usb
+mount -t tmpfs tmpfs /tmp/build
+sudo mount -a
+mount | grep nfs
+sudo mount -o remount,rw /boot
+install -d ~/.claude
+install -d -m 755 ~/.claude
+install -d -m 700 .claude/hooks
+cd src && rm -rf build
+cd build && rm -rf *
+cd .git && rm -rf hooks
+case "$TARGET" in docker) cd deploy/docker ;; k8s) cd deploy/k8s ;; esac; make build
+case $x in a) cd /tmp/build ;; esac; rm -rf *
+setfacl -m u:dev:rwx ~/.claude/commands
+pkill -f '[n]ode server.js'
+pkill -f '(?i)node|[p]ython'

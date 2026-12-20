@@ -153,7 +153,7 @@ func canonical(p string) string {
 		}
 	}
 	if p[0] != '/' {
-		c := path.Clean(p)
+		c := cleanPath(p)
 		for strings.HasPrefix(c, "../") {
 			c = c[3:]
 		}
@@ -162,7 +162,20 @@ func canonical(p string) string {
 		}
 		return c
 	}
-	return fromRoot(path.Clean(p))
+	return fromRoot(cleanPath(p))
+}
+
+// cleanPath is path.Clean. A path that is clean already, the usual case,
+// is found so by a few searches, which cost far less on a long path than
+// the byte by byte reading of path.Clean; a file named under a long
+// working directory is cleaned several times.
+func cleanPath(p string) string {
+	if p == "" || strings.HasSuffix(p, "/") || strings.HasSuffix(p, "/.") || strings.HasSuffix(p, "/..") ||
+		p[0] == '.' && (p == "." || p == ".." || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../")) ||
+		strings.Contains(p, "//") || strings.Contains(p, "/./") || strings.Contains(p, "/../") {
+		return path.Clean(p)
+	}
+	return p
 }
 
 // underHome is the canonical form of rest, a path starting at a home
@@ -250,18 +263,22 @@ func classifyCanonical(c string) (sensitive, bool) {
 // tried, then the names that count wherever they are. skip is how many
 // leading segments were tried already.
 func classifyAnywhere(rel string, skip int) (sensitive, bool) {
-	rest := rel
-	for seg := 0; rest != ""; seg++ {
-		if seg >= skip && rest[0] == '.' {
-			if s, ok := classifyDotPath(rest, anchorDeep); ok {
-				return s, true
-			}
+	if skip == 0 && rel != "" && rel[0] == '.' {
+		if s, ok := classifyDotPath(rel, anchorDeep); ok {
+			return s, true
 		}
-		slash := strings.IndexByte(rest, '/')
-		if slash < 0 {
+	}
+	// Every later segment that starts with a dot follows a slash; looking
+	// for the pair skips the other segments of a long path in one search.
+	for rest := rel; ; {
+		i := strings.Index(rest, "/.")
+		if i < 0 {
 			break
 		}
-		rest = rest[slash+1:]
+		rest = rest[i+1:]
+		if s, ok := classifyDotPath(rest, anchorDeep); ok {
+			return s, true
+		}
 	}
 	return classifyName(rel)
 }

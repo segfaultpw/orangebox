@@ -21,10 +21,15 @@ const (
 	// roleMount hands the path to a container.
 	roleMount
 	// roleMake marks an attribute change that only creates the path or
-	// updates its times: mkdir, touch, mkfifo, install -d.
+	// updates its times: mkdir, touch, mkfifo, mknod, plain install -d.
+	// roleTouch marks touch among them, which leaves a file that exists as
+	// it was.
 	roleMake
+	roleTouch
 	// roleKeep marks a chmod whose mode leaves the owner full access.
 	roleKeep
+	// roleOver marks the mount point of a mount.
+	roleOver
 )
 
 // fileRef is a file a command names and what it does with it.
@@ -222,8 +227,7 @@ func fileRefs(v *view) []fileRef {
 	case b == "cp" || b == "install":
 		opts, _ := scanArgs(v.args, copySpec)
 		if b == "install" && hasOpt(opts, "-d", "--directory") {
-			_, ops := scanArgs(v.args, copySpec)
-			return refs(ops, roleAttr|roleMake)
+			return installDirRefs(v.args)
 		}
 		return copyRefs(v.args, roleRead)
 	case b == "ln":
@@ -231,14 +235,23 @@ func fileRefs(v *view) []fileRef {
 	case b == "tee" || b == "sponge":
 		_, ops := scanArgs(v.args, optSpec{})
 		return refs(ops, roleWrite)
-	case b == "touch" || b == "mkdir" || b == "mkfifo" || b == "chattr" || b == "mount" || b == "umount":
+	case b == "mount":
+		return mountRefsOf(v.args)
+	case b == "touch" || b == "mkdir" || b == "mkfifo" || b == "mknod" || b == "chattr" || b == "umount":
 		_, ops := scanArgs(v.args, optSpec{short: "mdrtoT", long: set("--mode", "--date", "--reference", "--types", "--options")})
-		if b == "touch" || b == "mkdir" || b == "mkfifo" {
+		switch b {
+		case "touch":
+			return refs(ops, roleAttr|roleMake|roleTouch)
+		case "mkdir", "mkfifo", "mknod":
 			return refs(ops, roleAttr|roleMake)
 		}
 		return refs(ops, roleAttr)
 	case modeFirst[b]:
-		opts, ops := scanArgs(v.args, optSpec{})
+		spec := optSpec{}
+		if b == "setfacl" {
+			spec = setfaclSpec
+		}
+		opts, ops := scanArgs(v.args, spec)
 		rl := roleAttr
 		if hasOpt(opts, "-R", "--recursive") {
 			rl |= roleDeep
@@ -247,6 +260,9 @@ func fileRefs(v *view) []fileRef {
 		// then a file; with --reference there is no mode either, and what it
 		// sets is unknown.
 		switch {
+		case b == "setfacl":
+			// The ACL is the value of an option, or with -b and -k there is
+			// none: every operand is a file.
 		case b == "chmod" && hasOpt(opts, "-r", "-w", "-x", "-X"):
 		case b == "chmod" && hasOpt(opts, "-s", "-t"):
 			rl |= roleKeep
@@ -346,6 +362,57 @@ func fileRefs(v *view) []fileRef {
 		if o.hasVal {
 			out = append(out, fileRef{path: o.val, role: roleRead})
 		}
+	}
+	return out
+}
+
+// setfaclSpec lists the options of setfacl that take a value.
+var setfaclSpec = optSpec{short: "mxMX", long: set("--modify", "--remove", "--modify-file", "--remove-file", "--set", "--set-file")}
+
+// installSpec is copySpec with install's owner and group options.
+var installSpec = optSpec{short: "tSmog", long: copySpec.long}
+
+// installDirRefs reads install -d. It makes the directories it names, and
+// on one that exists it sets the mode given with -m and the owner given
+// with -o or -g, as chmod and chown would.
+func installDirRefs(args []string) []fileRef {
+	opts, ops := scanArgs(args, installSpec)
+	rl := roleAttr | roleMake
+	for _, o := range opts {
+		switch o.name {
+		case "-o", "--owner", "-g", "--group":
+			rl = roleAttr
+		case "-m", "--mode":
+			if stripsOwner(o.val) {
+				rl = roleAttr
+			}
+		}
+	}
+	return refs(ops, rl)
+}
+
+// mountSpec lists the options of mount that take a value.
+var mountSpec = optSpec{short: "toOLUTN", long: set(
+	"--types", "--options", "--test-opts", "--label", "--uuid", "--fstab", "--namespace", "--source", "--target",
+	"--options-mode", "--options-source", "--target-prefix",
+)}
+
+// mountRefsOf reads mount: the last operand, or the value of --target, is
+// the mount point; a lone operand is one too, looked up in fstab.
+func mountRefsOf(args []string) []fileRef {
+	opts, ops := scanArgs(args, mountSpec)
+	point := ""
+	for _, o := range opts {
+		if o.name == "--target" && o.hasVal {
+			point = o.val
+		}
+	}
+	if point == "" && len(ops) > 0 {
+		point, ops = ops[len(ops)-1], ops[:len(ops)-1]
+	}
+	out := refs(ops, roleAttr)
+	if point != "" {
+		out = append(out, fileRef{path: point, role: roleAttr | roleOver})
 	}
 	return out
 }

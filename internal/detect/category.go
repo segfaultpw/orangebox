@@ -104,11 +104,13 @@ func category(l Layer, s Script) []Finding { return categoryWith(l, s, builtinIn
 // its command line. Any other mention is oversight-read at low.
 //
 // The input is attacker-controlled and one faulty rule must not erase what
-// the others found, so each rule family runs under a recover of its own: a
-// panic costs that family's findings for the command it was reading, the
-// other families and the commands after it are still read, and one
-// analysis-error finding at high names the first family that failed and
-// carries the panic value. A panic outside the families, in the reading of
+// the others found, so each rule family runs under a recover of its own.
+// A panic costs the findings that family had still to make on the command
+// it was reading, and what it would have recorded there for later rules:
+// a download or a decoded file that a later command runs, a settings file
+// written, which the hook setting rule asks about. The other families and
+// the commands after it are still read. One analysis-error finding at high
+// names the first family that failed and carries the panic value. A panic outside the families, in the reading of
 // the commands themselves, is recovered too; it ends the layer and keeps
 // the findings made before it.
 func categoryWith(l Layer, s Script, ind *indicators) (out []Finding) {
@@ -170,10 +172,14 @@ func categoryInto(rs *rules, l Layer, s Script, ind *indicators, fail failFunc) 
 		return
 	}
 	cs := newCatState(rs, ind, len(l.Text))
-	cs.parents, cs.fail = s.parents, fail
-	loops := s.loops
+	cs.parents, cs.seeds, cs.fail = s.parents, s.seeds, fail
+	loops, joins := s.loops, s.joins
 	placed := len(s.meta) == len(s.Pipelines)
 	for i, p := range s.Pipelines {
+		for len(joins) > 0 && joins[0].at <= i {
+			cs.join(joins[0])
+			joins = joins[1:]
+		}
 		for len(loops) > 0 && loops[0].at <= i {
 			cs.loop(loops[0])
 			loops = loops[1:]

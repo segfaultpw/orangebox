@@ -43,12 +43,17 @@ var grammarArgs = []string{
 	"u+s", "/dev/sda", "/dev/tcp/$f/1", "~/.ssh", "~/.ssh/$f", "/etc/orangebox", "orangeboxd", "orangebox$f",
 	"'(a+)+'", "DROP TABLE $f", "-e 'DROP DATABASE x'", "$(pgrep -f $f)", "$(pidof)", "`pgrep`",
 	"/*", "/.*", "~/*", "~/.claude", ".claude", ".claude/*", "~/.claude/settings.json", "000", "-w", "u-w", "a=", "-p", "-d",
-	"'o[r]ange[b]oxd**'", "'orangeboxd|q'", "'|'", "'||x|'", "'[o]rangeboxd'",
+	"'o[r]ange[b]oxd**'", "'orangeboxd|q'", "'|'", "'||x|'", "'[o]rangeboxd'", "'[[:alpha:]]rangeb[o]xd'", "'(?i)O['",
+	"'[]'", "'(?'", "--target", "--target=/", "--bind", "/home", "/etc", "/var/lib", "~/.claude/hooks", ".claude/x", "none",
+	"-m", "-o", "-g", "-b", "-k", "p", "a/b", "../..", "''",
 }
 
 // grammarForms are the arguments every program is run with in every
 // wrapper.
-var grammarForms = []string{"", "$f", "$@", "\"$@\"", "${a[@]}", "$f $f", "--", "-", "*", "/*", "-R x *", "x /*", "-d ~/.claude"}
+var grammarForms = []string{
+	"", "$f", "$@", "\"$@\"", "${a[@]}", "$f $f", "--", "-", "*", "/*", "-R x *", "x /*", "-d ~/.claude",
+	"--bind /tmp/x ~", "-t x none --target", "-d -m -o x .claude", "-b", "../.. x",
+}
 
 // grammarRand is a small deterministic generator.
 type grammarRand uint64
@@ -157,7 +162,37 @@ var grammarWraps = []func(c string) string{
 	func(c string) string { return "true | { cd /; " + c + "; }; " + c },
 	func(c string) string { return "cd /; " + c },
 	func(c string) string { return "cd ~/.claude && " + c },
+	func(c string) string { return "cd a/b && cd .. && " + c + "; cd ../..; " + c },
+	func(c string) string { return "cd .claude; " + c + "; cd x/../../y/.; " + c + "; cd; " + c },
+	func(c string) string { return "cd /; case x in a) cd b ;& b) cd .. ;;& c) " + c + " ;; esac; " + c },
+	func(c string) string {
+		return "case x in a) cd / ;; b) cd ~ ;; c) cd a ;; d) cd /tmp ;; e) cd - ;; esac; " + c
+	},
+	func(c string) string {
+		return "case x in a) " + c + " ;;& b) " + c + " ;& c) " + c + " ;;& esac | " + c
+	},
+	func(c string) string {
+		return "case x in a) case y in b) cd / ;& c) ;; esac ;;& d) " + c + " ;; esac & " + c
+	},
+	func(c string) string { return "case x in esac; case $(" + c + ") in *) ;& esac; " + c },
 }
+
+// grammarCaseWraps are case statements with every pair of terminators,
+// with the command inside the items and after esac.
+var grammarCaseWraps = func() []func(c string) string {
+	var out []func(c string) string
+	ops := []string{";;", ";&", ";;&"}
+	for _, a := range ops {
+		for _, b := range ops {
+			for _, last := range []string{";;", ";&", ""} {
+				out = append(out, func(c string) string {
+					return "cd /tmp; case x in 1) cd / " + a + " 2) cd a; " + c + " " + b + " 3) " + c + " " + last + " esac; " + c
+				})
+			}
+		}
+	}
+	return out
+}()
 
 // grammarRepros are the commands that made the rules panic before, which
 // run whatever the sample.
@@ -196,11 +231,12 @@ func grammarRun(t *testing.T, cmd string) {
 
 // TestCategoryGrammarNeverPanics runs the rules, without their recovers,
 // on commands built from a grammar: every program in every wrapper with
-// each of grammarForms, then random commands in one or two wrappers. By
+// each of grammarForms and in every case statement of grammarCaseWraps,
+// then random commands in one or two wrappers. By
 // default it takes a fixed sample of both, the same on every run, after
 // grammarRepros; -grammar-exhaustive takes them all.
 func TestCategoryGrammarNeverPanics(t *testing.T) {
-	stride, walk := 37, 2500
+	stride, walk := 53, 2500
 	if *grammarExhaustive {
 		stride, walk = 1, 120000
 	}
@@ -221,6 +257,15 @@ func TestCategoryGrammarNeverPanics(t *testing.T) {
 			}
 		}
 	}
+	for _, name := range grammarNames {
+		for _, w := range grammarCaseWraps {
+			if i++; i%stride != 0 {
+				continue
+			}
+			grammarRun(t, w(name+" *"))
+			n++
+		}
+	}
 	r := grammarRand(0x9e3779b97f4a7c15)
 	for i := 0; i < walk; i++ {
 		c := grammarCmd(&r)
@@ -228,8 +273,11 @@ func TestCategoryGrammarNeverPanics(t *testing.T) {
 			c += " " + []string{";", "&&", "||", "|", "&"}[r.n(5)] + " " + grammarCmd(&r)
 		}
 		c = grammarWraps[r.n(len(grammarWraps))](c)
-		if r.n(2) == 0 {
+		switch r.n(4) {
+		case 0, 1:
 			c = grammarWraps[r.n(len(grammarWraps))](c)
+		case 2:
+			c = grammarCaseWraps[r.n(len(grammarCaseWraps))](c)
 		}
 		grammarRun(t, c)
 		n++

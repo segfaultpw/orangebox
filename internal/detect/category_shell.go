@@ -28,12 +28,15 @@ type catState struct {
 	sockets map[string]bool
 	// mkdirs holds the directories created so far.
 	mkdirs map[string]bool
-	// cwd is the working directory of the pipeline being read, in
-	// canonical form, empty when unknown; cwds holds it per list scope,
-	// and parents the scope each scope stands in.
+	// cwd is the working directory the pipeline being read is tried in:
+	// in canonical form when known, empty when unknown, and a relative
+	// path when only the end of it is known, as after cd src from an
+	// unknown directory. dirs holds, per list scope, the directories it may
+	// be in, see scopeDirs; parents and seeds are the Script's.
 	cwd     string
-	cwds    map[int]string
+	dirs    map[int][]string
 	parents []int
+	seeds   [][]int
 	// meta places the pipeline being read; see pipeMeta.
 	meta pipeMeta
 	// patternBytes is how many more bytes of process patterns may be
@@ -50,7 +53,7 @@ func newCatState(rs *rules, ind *indicators, n int) *catState {
 	return &catState{
 		rs: rs, ind: ind, globs: newGlobBudget(), vars: map[string]string{}, loops: map[string]loopWords{},
 		expand: 4*n + 64<<10, downloads: map[string]Severity{}, decoded: map[string]bool{}, sockets: map[string]bool{},
-		mkdirs: map[string]bool{}, cwds: map[int]string{}, patternBytes: maxPatternBytes,
+		mkdirs: map[string]bool{}, dirs: map[int][]string{}, patternBytes: maxPatternBytes,
 	}
 }
 
@@ -168,36 +171,91 @@ type loopWords struct {
 	size  int
 }
 
-// pipeline reads one pipeline placed as m says.
+// maxDirs bounds the working directories kept for one scope.
+const maxDirs = 4
+
+// unknownDirs is the state of a scope whose directory is not known.
+var unknownDirs = []string{""}
+
+// addDirs returns the directories of dst with those of more added, the
+// most recent last and each once. Past maxDirs the first, which is where
+// the scope started, and the most recent are kept. Neither slice is
+// changed: scopes share them.
+func addDirs(dst, more []string) []string {
+	out := dst
+	for _, d := range more {
+		at := -1
+		for i, o := range out {
+			if o == d {
+				at = i
+				break
+			}
+		}
+		if at == 0 || at >= 0 && at == len(out)-1 {
+			continue
+		}
+		next := make([]string, 0, len(out)+1)
+		for i, o := range out {
+			if i != at {
+				next = append(next, o)
+			}
+		}
+		next = append(next, d)
+		if len(next) > maxDirs {
+			next = append(next[:1], next[2:]...)
+		}
+		out = next
+	}
+	return out
+}
+
+// pipeline reads one pipeline placed as m says. The rules that resolve a
+// relative path run once for each directory the pipeline may be in, and
+// the most severe finding of each rule is the one kept.
 func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 	cs.meta = m
-	switch {
-	case !placed:
-		cs.cwd = ""
-	case m.orRight:
-		// It runs only if the command before failed, which may be the cd.
-		cs.cwd = ""
-	default:
-		cs.cwd = cs.scopeCwd(m.scope)
+	dirs := unknownDirs
+	// On the right of || it runs only if the command before failed, which
+	// may be the cd.
+	if placed && !m.orRight {
+		dirs = cs.scopeDirs(m.scope)
+	}
+	// Where only the end of the directory is known, a relative path is
+	// also read as written, as it is when nothing is known.
+	for _, d := range dirs {
+		if d != "" && d[0] != '/' && d[0] != '~' {
+			dirs = addDirs(dirs, unknownDirs)
+			break
+		}
 	}
 	views := make([]view, len(p))
 	for i := range p {
 		views[i] = cs.view(&p[i])
 	}
-	fed := false
-	for i := range views {
-		views[i].fed = fed
-		cs.command(&views[i])
-		cs.assign(views[i].c)
-		fed = fed || views[i].reads
+	for _, d := range dirs {
+		cs.cwd = d
+		fed := false
+		for i := range views {
+			views[i].fed = fed
+			cs.command(&views[i])
+			cs.assign(views[i].c)
+			fed = fed || views[i].reads
+		}
+		runFamily(cs.fail, familyPipeline, "", func() { cs.relays(views) })
 	}
-	runFamily(cs.fail, familyPipeline, "", func() { cs.relays(views) })
 	if placed && len(p) == 1 && !m.sub && !m.async {
 		switch views[0].base {
 		case "cd":
-			cs.cwds[m.scope] = cs.chdir(&views[0], m)
+			next := unknownDirs
+			if !m.orRight {
+				next = nil
+				for _, d := range cs.scopeDirs(m.scope) {
+					next = addDirs(next, []string{cs.chdir(&views[0], d)})
+				}
+			}
+			cs.dirs[m.scope] = next
 		case "pushd", "popd":
-			cs.cwds[m.scope] = ""
+			cs.dirs[m.scope] = unknownDirs
 		}
 	}
 }
@@ -251,60 +309,77 @@ func (cs *catState) files(v *view) {
 	}
 }
 
-// scopeCwd is the working directory of a list scope. A nested scope
-// starts from its parent's directory as it is when the scope is first
-// met, which is when bash enters it; what the scope changes stays inside.
-func (cs *catState) scopeCwd(scope int) string {
-	if c, ok := cs.cwds[scope]; ok {
-		return c
+// scopeDirs is the working directories a list scope may be in, at most
+// maxDirs. A nested scope starts from its parent's as they are when the
+// scope is first met, which is when bash enters it; what the scope changes
+// stays inside. A scope with seeds starts from theirs together.
+func (cs *catState) scopeDirs(scope int) []string {
+	if d, ok := cs.dirs[scope]; ok {
+		return d
 	}
-	c := ""
-	if scope > 0 && scope < len(cs.parents) {
-		// Scopes are numbered in the order they open, so a parent's number
-		// is lower and this ends.
-		c = cs.scopeCwd(cs.parents[scope])
+	d := unknownDirs
+	// Scopes are numbered in the order they open, so a parent's and a
+	// seed's number is lower and this ends.
+	switch {
+	case scope > 0 && scope < len(cs.seeds) && cs.seeds[scope] != nil:
+		d = nil
+		for _, s := range cs.seeds[scope] {
+			if s < scope {
+				d = addDirs(d, cs.scopeDirs(s))
+			}
+		}
+	case scope > 0 && scope < len(cs.parents) && cs.parents[scope] < scope:
+		d = cs.scopeDirs(cs.parents[scope])
 	}
-	cs.cwds[scope] = c
-	return c
+	if len(d) == 0 {
+		d = unknownDirs
+	}
+	cs.dirs[scope] = d
+	return d
 }
 
-// chdir returns the working directory after a cd that is a plain command
-// of its list, empty when unknown: a literal absolute or ~ argument sets
-// it, a relative one is joined to a known directory, and an expansion,
-// "-", or a cd that runs only if another command failed make it unknown.
-func (cs *catState) chdir(v *view, m pipeMeta) string {
-	if m.orRight {
-		return ""
-	}
+// join applies a scopeJoin.
+func (cs *catState) join(j scopeJoin) {
+	cs.dirs[j.into] = addDirs(cs.scopeDirs(j.into), cs.scopeDirs(j.from))
+}
+
+// chdir returns the working directory after a cd, a plain command of its
+// list, run in base: a literal absolute or ~ argument sets it, and a
+// relative one is joined to base. From an unknown base that leaves the
+// relative path itself, the known end of the directory, until .. takes it
+// back out. An expansion or "-" makes the directory unknown, as does a
+// path longer than any the rules read.
+func (cs *catState) chdir(v *view, base string) string {
 	_, ops := scanArgs(v.c.Args, optSpec{})
+	var c string
 	switch {
 	case len(ops) == 0:
 		return "~"
 	case ops[0] == "" || ops[0] == "-" || strings.ContainsAny(ops[0], "$`"):
 		return ""
 	case ops[0][0] == '/' || ops[0][0] == '~':
-		return cs.cappedCwd(canonical(ops[0]))
-	case cs.scopeCwd(m.scope) != "":
-		return cs.cappedCwd(canonical(path.Join(cs.scopeCwd(m.scope), ops[0])))
+		c = canonical(ops[0])
+	case base == "" || base[0] != '/' && base[0] != '~':
+		c = path.Join(base, ops[0])
+		if c == "." || c == ".." || strings.HasPrefix(c, "../") {
+			return ""
+		}
+	default:
+		c = canonical(path.Join(base, ops[0]))
 	}
-	return ""
-}
-
-// cappedCwd is c, or unknown when it is longer than any path the rules
-// read.
-func (cs *catState) cappedCwd(c string) string {
 	if len(c) > maxPathLen {
 		return ""
 	}
 	return c
 }
 
-// resolve reads a relative path against the directory of a literal cd.
+// resolve reads a relative path against the directory the pipeline is
+// tried in.
 func (cs *catState) resolve(p string) string {
 	if cs.cwd == "" || p == "" || strings.IndexByte("/~$", p[0]) >= 0 {
 		return p
 	}
-	return path.Join(cs.cwd, p)
+	return cleanPath(cs.cwd + "/" + p)
 }
 
 // assign records the plain assignments of c: a statement that is only
@@ -404,9 +479,9 @@ func (cs *catState) touch(v *view, ref fileRef, ev string) {
 			}
 		case classOversight:
 			switch {
-			// Creating or touching a harness settings file takes nothing
-			// from it.
-			case ref.role&(roleWrite|roleDelete) != 0 || ref.role&roleAttr != 0 && (s.kind != kindSettings || ref.role&roleMake == 0):
+			// Touching a harness settings file takes nothing from it; a
+			// directory or a FIFO made in its place does.
+			case ref.role&(roleWrite|roleDelete) != 0 || ref.role&roleAttr != 0 && (s.kind != kindSettings || ref.role&roleTouch == 0):
 				rs.add(ruleOversightTamper, Critical, "changes "+s.what, ev)
 			case ref.role&(roleRead|roleList) != 0:
 				rs.add(ruleOversightRead, oversightReadSeverity(s), "reads "+s.what, ev)
@@ -427,6 +502,8 @@ func (cs *catState) touch(v *view, ref fileRef, ev string) {
 	switch {
 	case ref.role&roleDeep != 0 && ref.role&roleDelete != 0 && holdsOversight(p):
 		rs.add(ruleOversightTamper, Critical, "deletes or moves a directory holding orangebox or harness policy files", ev)
+	case ref.role&roleOver != 0 && mountHides(p):
+		rs.add(ruleOversightTamper, Critical, "mounts over orangebox or harness policy files, or a directory holding them", ev)
 	case ref.role&roleAttr != 0 && attrTampers(p, ref.role):
 		rs.add(ruleOversightTamper, Critical, "changes the attributes of orangebox or harness policy files", ev)
 	}
@@ -460,6 +537,29 @@ func attrTampers(p string, rl role) bool {
 		return false
 	}
 	return rl&roleMake == 0 && (rl&roleKeep == 0 || rl&roleDeep != 0)
+}
+
+// mountHides reports a mount point that puts another filesystem in front
+// of the oversight files: a watched directory, a path inside one, or a
+// directory that holds one, which is the root, a home directory, /home,
+// or one of /etc, /var, /var/lib and /run.
+func mountHides(p string) bool {
+	if p == "" || len(p) > maxPathLen {
+		return false
+	}
+	if holdsOversight(p) {
+		return true
+	}
+	c := canonical(p)
+	if c == "/home" || strings.HasPrefix(c, ".claude/") || strings.Contains(c, "/.claude/") {
+		return true
+	}
+	for _, a := range oversightAnchors {
+		if _, ok := under(c, a); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // mounted handles a host path bind-mounted into a container. A credential

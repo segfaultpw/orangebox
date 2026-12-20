@@ -337,41 +337,78 @@ func TestScopesOfSubshellGroups(t *testing.T) {
 	}
 }
 
-// TestCaseItemScopes: a case item starts from the scope of its case,
-// unless bash can reach it from an earlier item: after ;& the next item
-// starts from that item, and after ;;& every later item does until another
-// one resumes.
+// TestCaseItemScopes: a case item starts where its case was entered, and
+// also where an item bash can reach it from ended: the one before it after
+// ;&, and every earlier one that ended with ;;&. After esac the scope
+// holding the case takes on every item's end.
 func TestCaseItemScopes(t *testing.T) {
-	seed := func(src, name string) string {
-		s := ParseShell(src)
-		if !s.Parsed {
-			t.Fatalf("%q: not parsed", src)
-		}
-		sc := scopeOf(s, name)
-		if sc <= 0 || sc >= len(s.parents) {
-			t.Fatalf("%q: %s in scope %d", src, name, sc)
-		}
+	// from lists what scope sc starts from, by the name of the command
+	// each item runs; "case" is the entry.
+	var from func(s Script, sc int, out map[string]bool)
+	from = func(s Script, sc int, out map[string]bool) {
 		for _, n := range []string{"a", "b", "c", "d"} {
-			if scopeOf(s, n) == s.parents[sc] {
-				return n
+			if scopeOf(s, n) == sc {
+				out[n] = true
+				return
 			}
 		}
-		return "case"
+		if s.seeds[sc] == nil {
+			out["case"] = true
+			return
+		}
+		for _, seed := range s.seeds[sc] {
+			from(s, seed, out)
+		}
+	}
+	starts := func(s Script, sc int) string {
+		out := map[string]bool{}
+		if s.seeds[sc] == nil {
+			out["case"] = true
+		}
+		for _, seed := range s.seeds[sc] {
+			from(s, seed, out)
+		}
+		return strings.Join(keys(out), " ")
 	}
 	for _, c := range []struct{ src, name, want string }{
 		{"case x in 1) a ;; 2) b ;; esac", "b", "case"},
-		{"case x in 1) a ;& 2) b ;; esac", "b", "a"},
-		{"case x in 1) a ;;& 2) b ;; esac", "b", "a"},
+		{"case x in 1) a ;& 2) b ;; esac", "b", "a case"},
+		{"case x in 1) a ;;& 2) b ;; esac", "b", "a case"},
 		{"case x in 1) a ;& 2) b ;; 3) c ;; esac", "c", "case"},
-		{"case x in 1) a ;& 2) b ;& 3) c ;; esac", "c", "b"},
-		{"case x in 1) a ;;& 2) b ;; 3) c ;; esac", "c", "a"},
-		{"case x in 1) a ;;& 2) b ;;& 3) c ;; 4) d ;; esac", "d", "b"},
-		{"case x in 1) a ;;& 2) b ;& 3) c ;; 4) d ;; esac", "d", "a"},
+		{"case x in 1) a ;& 2) b ;& 3) c ;; esac", "c", "b case"},
+		{"case x in 1) a ;;& 2) b ;; 3) c ;; esac", "c", "a case"},
+		{"case x in 1) a ;;& 2) b ;;& 3) c ;; 4) d ;; esac", "d", "a b case"},
+		{"case x in 1) a ;;& 2) b ;& 3) c ;; 4) d ;; esac", "d", "a case"},
+		{"case x in 1) a ;;& 2) b ;& 3) c ;; 4) d ;; esac", "c", "a b case"},
 		{"case x in 1) a ;; 2) b ;& 3) c ;; 4) d ;; esac", "d", "case"},
 		{"case x in 1) a ;& 2) b ;; esac; case y in 3) c ;; 4) d ;; esac", "d", "case"},
 	} {
-		if got := seed(c.src, c.name); got != c.want {
-			t.Errorf("%q: %s starts from %s, want %s", c.src, c.name, got, c.want)
+		s := ParseShell(c.src)
+		sc := scopeOf(s, c.name)
+		if !s.Parsed || sc <= 0 || sc >= len(s.seeds) || len(s.seeds) != len(s.parents) {
+			t.Fatalf("%q: %s in scope %d of %d", c.src, c.name, sc, len(s.seeds))
+		}
+		if got := starts(s, sc); got != c.want {
+			t.Errorf("%q: %s starts from %q, want %q", c.src, c.name, got, c.want)
+		}
+	}
+
+	s := ParseShell("ls; case x in 1) a ;; 2) b ;; esac; c; d")
+	if len(s.joins) != 1 {
+		t.Fatalf("joins %+v", s.joins)
+	}
+	j := s.joins[0]
+	out := map[string]bool{}
+	from(s, j.from, out)
+	if j.into != 0 || j.at != 3 || strings.Join(keys(out), " ") != "a b" {
+		t.Errorf("join %+v from %v", j, keys(out))
+	}
+	// A case that is a pipeline stage or runs in the background leaves the
+	// list around it alone.
+	for _, src := range []string{"true | case x in 1) a ;; esac; c", "case x in 1) a ;; esac & c"} {
+		s := ParseShell(src)
+		if len(s.joins) != 1 || s.joins[0].into == 0 {
+			t.Errorf("%q: joins %+v", src, s.joins)
 		}
 	}
 }

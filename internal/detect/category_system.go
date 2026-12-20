@@ -692,16 +692,28 @@ const (
 
 // spellsRecorder reports a process pattern with an alternative, between
 // its | signs, whose ASCII letters, in any case, are at least minSpelled
-// letters of orangeboxd in order and nothing else: ora[n]geb[o]xd, whose
-// brackets hide the name from a search for it, or o.ange.oxd. toolboxd and
-// orangebox-dev have letters that are not the name's, and boxd has too
-// few. The letters are read with and without those that follow a
-// backslash, which may be an operator, as in \borangeboxd, or the letter
-// itself. It reads the text once per reading and compiles nothing, so
-// neither a pattern RE2 refuses nor a spent budget gets past it.
+// letters of orangeboxd in order and nothing else: or.ngeb.xd, or
+// ora[n]geb[o]xd, whose brackets hide the name from a search for it.
+// toolboxd and orangebox-dev have letters that are not the name's, and
+// boxd has too few.
+//
+// A bracket expression stands for one character that is not known, so it
+// gives no letter, whatever it lists: [Oo]range[Bb]oxd reads as rangeoxd.
+// A flag group such as (?i) gives none either. The pattern is also read
+// with the letters inside its brackets, or [o][r][a][n][g][e]boxd would
+// have none left. Each of the two is read with and without the letters
+// that follow a backslash, which may be an operator, as in \borangeboxd,
+// or the letter itself.
+//
+// It reads the text once per reading and compiles nothing, so neither a
+// pattern RE2 refuses nor a spent budget gets past it.
 func spellsRecorder(p string) bool {
-	for _, escapes := range []bool{true, false} {
+	for reading := 0; reading < 4; reading++ {
+		escapes, brackets := reading&1 == 0, reading&2 == 0
 		at, n, ok := 0, 0, true
+		// closed turns false at a bracket that is never closed: nothing
+		// after it is one either, and looking again would cost a scan each.
+		closed := brackets
 		for i := 0; i <= len(p); i++ {
 			if i == len(p) || p[i] == '|' {
 				if ok && n >= minSpelled {
@@ -710,9 +722,31 @@ func spellsRecorder(p string) bool {
 				at, n, ok = 0, 0, true
 				continue
 			}
-			if p[i] == '\\' && !escapes && i+1 < len(p) {
+			switch p[i] {
+			case '[':
+				if !closed {
+					break
+				}
+				if end := bracketEnd(p, i); end > i {
+					i = end - 1
+					continue
+				}
+				closed = false
+			case '(':
+				if end := flagGroupEnd(p, i); end > i {
+					i = end - 1
+					continue
+				}
+			case '\\':
+				if i+1 == len(p) {
+					continue
+				}
+				// The escaped character is no operator: neither a bracket
+				// nor a | sign.
 				i++
-				continue
+				if !escapes {
+					continue
+				}
 			}
 			// Setting bit 5 lowers an ASCII capital and turns no other byte
 			// into a letter.
@@ -732,6 +766,66 @@ func spellsRecorder(p string) bool {
 		}
 	}
 	return false
+}
+
+// bracketEnd returns the index past the bracket expression that opens at
+// p[i], or i when it is never closed. A ] right after the opening, or
+// after its ^, is a member, a backslash takes the next character with it,
+// and a class such as [:alpha:] has a ] of its own.
+func bracketEnd(p string, i int) int {
+	j := i + 1
+	if j < len(p) && p[j] == '^' {
+		j++
+	}
+	if j < len(p) && p[j] == ']' {
+		j++
+	}
+	// classes turns false at a class that is never closed, for the same
+	// reason as closed in spellsRecorder.
+	classes := true
+	for j < len(p) {
+		switch {
+		case p[j] == ']':
+			return j + 1
+		case p[j] == '\\':
+			j++
+		case classes && p[j] == '[' && j+1 < len(p) && strings.IndexByte(":.=", p[j+1]) >= 0:
+			if k := strings.Index(p[j+2:], p[j+1:j+2]+"]"); k >= 0 {
+				j += k + 3
+			} else {
+				classes = false
+			}
+		}
+		j++
+	}
+	return i
+}
+
+// flagGroupEnd returns the index past a group opening at p[i] that sets
+// flags and matches nothing, such as (?i), or past the flags of one that
+// goes on, such as (?i: or (?P<name>; i when p[i] opens any other group.
+func flagGroupEnd(p string, i int) int {
+	j := i + 1
+	if j >= len(p) || p[j] != '?' {
+		return i
+	}
+	j++
+	if j < len(p) && p[j] == 'P' {
+		j++
+	}
+	if j < len(p) && p[j] == '<' {
+		if k := strings.IndexByte(p[j:], '>'); k >= 0 {
+			return j + k + 1
+		}
+		return i
+	}
+	for j < len(p) && (p[j] == '-' || p[j]|0x20 >= 'a' && p[j]|0x20 <= 'z') {
+		j++
+	}
+	if j < len(p) && (p[j] == ')' || p[j] == ':') {
+		return j + 1
+	}
+	return i
 }
 
 // literals lists the literal strings of a parsed regular expression:
