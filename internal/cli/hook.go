@@ -22,7 +22,9 @@ const readChunk = 64 << 10
 //
 // It reads stdin up to the default message cap and never reads the config
 // file, so it works whether or not the config is readable or valid; a
-// daemon configured with a smaller cap stores the excess as truncated.
+// daemon configured with a smaller cap stores the excess as truncated. An
+// event too large for the daemon to read at once that is not acked in
+// part of the budget goes again as a reduced copy, see client.SendEvent.
 func Hook(args []string, stdin io.Reader) (code int) {
 	deadline := time.Now().Add(HookBudget)
 	defer func() {
@@ -39,7 +41,7 @@ func Hook(args []string, stdin io.Reader) (code int) {
 	}
 	raw := readInput(stdin, defaults.MessageMaxBytes, deadline)
 	if left := time.Until(deadline); left > 0 {
-		_ = client.Send(*sock, *harness, raw, left)
+		_, _ = client.SendEvent(*sock, *harness, raw, left)
 	}
 	return 0
 }

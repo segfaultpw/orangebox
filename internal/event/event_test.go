@@ -68,3 +68,38 @@ func TestNormDefaultsToTheInputCap(t *testing.T) {
 		}
 	}
 }
+
+func TestNormKeepsTheLengthOfACommandCutBefore(t *testing.T) {
+	e := Event{Command: strings.Repeat("x", 2*normMax), CommandTruncated: true, CommandBytes: 4 << 20}
+	if got := e.Norm(normMax); !got.CommandTruncated || got.CommandBytes != 4<<20 || len(got.Command) != normMax {
+		t.Fatalf("norm of a command cut before: %d bytes, cut %v, whole %d", len(got.Command), got.CommandTruncated, got.CommandBytes)
+	}
+}
+
+func TestReductionOf(t *testing.T) {
+	top := map[string]json.RawMessage{
+		ReducedKey: json.RawMessage(`{"reason":"r","event_bytes":9,"event_sha256":"ab","envelope_bytes":50,"envelope_sha256":"cd",` +
+			`"cut":[{"path":"/tool_input/a~1b","bytes":7,"sha256":"ef"},{"path":"/tool_input","bytes":8,"sha256":"01","json":true}]}`),
+	}
+	r, ok := ReductionOf(top)
+	if !ok || r.Reason != "r" || r.EventBytes != 9 || r.EnvelopeSHA256 != "cd" || len(r.Cut) != 2 {
+		t.Fatalf("reduction %+v %v", r, ok)
+	}
+	if c, ok := r.CutAt("/tool_input/" + PointerToken("a/b")); !ok || c.Bytes != 7 || c.JSON {
+		t.Fatalf("cut of a/b: %+v %v", c, ok)
+	}
+	if _, ok := r.CutAt("/tool_input/a"); ok {
+		t.Fatal("a cut that is not there")
+	}
+	if PointerToken("~/x") != "~0~1x" {
+		t.Fatalf("PointerToken = %q", PointerToken("~/x"))
+	}
+	for _, bad := range []string{`"no object"`, `{"reason":"no hash"}`} {
+		if _, ok := ReductionOf(map[string]json.RawMessage{ReducedKey: json.RawMessage(bad)}); ok {
+			t.Fatalf("%s read as a reduction", bad)
+		}
+	}
+	if _, ok := ReductionOf(map[string]json.RawMessage{"other": json.RawMessage(`{}`)}); ok {
+		t.Fatal("an event without the marker read as reduced")
+	}
+}

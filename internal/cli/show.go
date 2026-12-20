@@ -12,6 +12,7 @@ import (
 
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/event"
 	"github.com/segfaultpw/orangebox/internal/store"
 )
 
@@ -110,6 +111,7 @@ func writeEntry(w io.Writer, fm *formatter, rec store.Record, findings []seqFind
 	if b.Harness != "" {
 		field("harness", clean(b.Harness))
 	}
+	writeReduced(w, b)
 	for _, part := range []struct {
 		name string
 		raw  json.RawMessage
@@ -125,6 +127,48 @@ func writeEntry(w io.Writer, fm *formatter, rec store.Record, findings []seqFind
 		for _, sf := range findings {
 			writeFinding(w, sf)
 		}
+	}
+}
+
+// shownCuts bounds the cut values show names of a reduced copy; the raw
+// lists them all.
+const shownCuts = 10
+
+// writeReduced says that an event entry holds the reduced copy orangebox
+// hook sent when the daemon did not take the whole event in time, and
+// what the copy says of the whole.
+func writeReduced(w io.Writer, b entry.Body) {
+	if b.Kind != entry.KindEvent {
+		return
+	}
+	r, ok := event.ReductionOf(rawFields(b.Raw))
+	if !ok {
+		if ev, ok := normOf(b); ok && ev.Reduced {
+			_, _ = io.WriteString(w, "reduced:  this is a reduced copy that orangebox hook sent; the entry does not hold the copy's raw, which says what the whole event was\n")
+		}
+		return
+	}
+	more := func(text string) { _, _ = fmt.Fprintf(w, "%-9s %s\n", "", text) }
+	_, _ = fmt.Fprintf(w, "%-9s %s\n", "reduced:", "this is a reduced copy that orangebox hook sent: "+clean(r.Reason))
+	more(fmt.Sprintf("the whole event: %s bytes, SHA-256 %s; if it reached the log after all, its entry's raw has that hash, "+
+		"or, trimmed to the caps, the size and hash of a member below", thousands(uint64(max(r.EventBytes, 0))), clean(r.EventSHA256)))
+	more(fmt.Sprintf("the whole message: %s bytes, SHA-256 %s", thousands(uint64(max(r.EnvelopeBytes, 0))), clean(r.EnvelopeSHA256)))
+	for _, m := range r.Members {
+		more(fmt.Sprintf("member %s as the event held it: %s bytes, SHA-256 %s", clean(m.Path), thousands(uint64(max(m.Bytes, 0))), clean(m.SHA256)))
+	}
+	if r.Unparsed {
+		more("the event was not a JSON object; the copy holds the beginning of its text")
+	}
+	for k, c := range r.Cut {
+		if k == shownCuts {
+			more(fmt.Sprintf("and %d more values cut, listed under %s in raw", len(r.Cut)-shownCuts, event.ReducedKey))
+			break
+		}
+		what := "cut to its head"
+		if c.JSON {
+			what = "cut to the head of its JSON text"
+		}
+		more(fmt.Sprintf("%s: %s, %s bytes", what, clean(c.Path), thousands(uint64(max(c.Bytes, 0)))))
 	}
 }
 

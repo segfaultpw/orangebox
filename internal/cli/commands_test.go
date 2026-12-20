@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -9,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/segfaultpw/orangebox/internal/client"
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
@@ -84,6 +87,59 @@ func TestShowSaysTheCommandIsCut(t *testing.T) {
 			t.Errorf("show lacks %q", want)
 		}
 	}
+}
+
+// TestShowSaysTheEventIsAReducedCopy: show says plainly that the entry
+// is the copy the hook sent because the whole event was not taken in time,
+// what the whole was, and which values hold only their head.
+func TestShowSaysTheEventIsAReducedCopy(t *testing.T) {
+	l := newTestLog(t)
+	content := strings.Repeat("A", 1<<20)
+	raw, err := json.Marshal(map[string]any{"session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Write",
+		"tool_input": map[string]any{"file_path": "/w/big.txt", "content": content}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reduced := client.Reduce("claude-code", raw, client.ReducedMax, "the daemon did not acknowledge the whole event within 250ms")
+	seq := l.event(event.Event{SessionID: "s", Event: event.ToolPre, ToolName: "Write", Paths: []string{"/w/big.txt"}, Reduced: true}, string(reduced))
+	whole := l.event(event.Event{SessionID: "s", Event: event.ToolPre, ToolName: "Write", Paths: []string{"/w/big.txt"}}, string(raw))
+	degraded := l.event(event.Event{SessionID: "s", Event: event.ToolPre, ToolName: "Write", Reduced: true}, `{"degraded":true,"size":1,"sha256":"00"}`)
+	l.close()
+
+	code, out, errs := runMain([]string{"show", strconv.FormatUint(seq, 10), "--dir", l.dir}, nil)
+	if code != 0 || errs != "" {
+		t.Fatalf("show: %d %q", code, errs)
+	}
+	env := client.Envelope("claude-code", raw)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	input := []byte(fields["tool_input"])
+	for _, want := range []string{
+		"reduced:  this is a reduced copy that orangebox hook sent: the daemon did not acknowledge the whole event within 250ms\n",
+		fmt.Sprintf("          the whole event: %s bytes, SHA-256 %s; if it reached the log after all, its entry's raw has that hash, "+
+			"or, trimmed to the caps, the size and hash of a member below\n", thousands(uint64(len(raw))), hexSum(raw)),
+		fmt.Sprintf("          the whole message: %s bytes, SHA-256 %s\n", thousands(uint64(len(env))), hexSum(env)),
+		fmt.Sprintf("          member /tool_input as the event held it: %s bytes, SHA-256 %s\n", thousands(uint64(len(input))), hexSum(input)),
+		fmt.Sprintf("          cut to its head: /tool_input/content, %s bytes\n", thousands(uint64(len(content)))),
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("show lacks %q:\n%.2000s", want, out)
+		}
+	}
+	if _, out, _ := runMain([]string{"show", strconv.FormatUint(whole, 10), "--dir", l.dir}, nil); strings.Contains(out, "reduced:") {
+		t.Errorf("show of a whole event says reduced:\n%.500s", out)
+	}
+	if _, out, _ := runMain([]string{"show", strconv.FormatUint(degraded, 10), "--dir", l.dir}, nil); !strings.Contains(out,
+		"reduced:  this is a reduced copy that orangebox hook sent; the entry does not hold the copy's raw, which says what the whole event was\n") {
+		t.Errorf("show of a degraded reduced copy:\n%.500s", out)
+	}
+}
+
+func hexSum(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
 }
 
 func TestSessionsUnit(t *testing.T) {

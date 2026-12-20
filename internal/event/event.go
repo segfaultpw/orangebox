@@ -58,11 +58,15 @@ type Event struct {
 	// or unknown tool was given in a field such as command or script. In
 	// an entry's norm a long one is cut, see Norm.
 	Command string `json:"command,omitempty"`
-	// CommandTruncated says the norm's Command is the head of the command,
-	// and CommandBytes is then the length of the whole of it. Neither is
-	// set on an event fresh from an adapter.
+	// CommandTruncated says Command is the head of the command, and
+	// CommandBytes is then the length of the whole of it. The norm cuts a
+	// long command, see Norm, and an adapter sets both when the command
+	// came in a reduced copy that has only its head, see Reduction.
 	CommandTruncated bool `json:"command_truncated,omitempty"`
 	CommandBytes     int  `json:"command_bytes,omitempty"`
+	// Reduced says the event is a reduced copy orangebox hook sent when the
+	// daemon did not take the whole event in time, see Reduction.
+	Reduced bool `json:"reduced,omitempty"`
 	// Paths are the file paths a tool names. They are not always literal
 	// files: Glob contributes its pattern, and config_change the settings
 	// file that changed.
@@ -81,7 +85,8 @@ type Event struct {
 
 // Norm returns e as an entry's norm holds it: a command longer than max
 // bytes is cut there, at a rune boundary, and marked as cut, with its
-// whole length. The daemon gives the cap of a tool input, so that a
+// whole length; a command that was already the head of a longer one keeps
+// that one's length. The daemon gives the cap of a tool input, so that a
 // command the raw keeps whole the norm keeps whole too; the detection
 // engine reads the whole command, from the event. A max that is not
 // positive is DefaultInputMax.
@@ -96,7 +101,10 @@ func (e Event) Norm(max int) Event {
 	for i := 0; i < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(e.Command[cut]); i++ {
 		cut--
 	}
-	e.CommandTruncated, e.CommandBytes = true, len(e.Command)
+	if !e.CommandTruncated {
+		e.CommandBytes = len(e.Command)
+	}
+	e.CommandTruncated = true
 	// A copy, so that the norm does not keep the whole command alive.
 	e.Command = strings.Clone(e.Command[:cut])
 	return e
