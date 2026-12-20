@@ -202,7 +202,7 @@ func TestRekeyLeavesAnyExistingPendingEntryAlone(t *testing.T) {
 			}
 			sys := newFakeSystem()
 			code, out, errs := runAdmin(sys, r.args()...)
-			want := "orangebox: another rekey is in progress: " + r.pending + " exists. If no rekey is running, remove that file and run rekey again\n"
+			want := "orangebox: another rekey is in progress: " + r.pending + " exists. If no rekey is running, run rekey again in 30s: it then replaces the file\n"
 			if code != 1 || out != "" || errs != want {
 				t.Fatalf("rekey: %d %q %q", code, out, errs)
 			}

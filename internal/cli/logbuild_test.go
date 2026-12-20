@@ -2,7 +2,6 @@ package cli
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -49,7 +48,7 @@ func seedKey(t *testing.T, dir string) seal.Key {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := seal.SaveState(filepath.Join(dir, store.KeyFileName), seal.State{Seq: 1, Key: root}); err != nil {
+	if err := store.Seed(dir, root); err != nil {
 		t.Fatal(err)
 	}
 	return root

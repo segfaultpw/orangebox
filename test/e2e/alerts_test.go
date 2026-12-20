@@ -256,7 +256,7 @@ func TestRefusedSubscriberIsReported(t *testing.T) {
 		}
 	})
 	i.WaitFor("the notifier to be refused", func() bool {
-		return strings.Contains(notifierErr.String(), "the daemon refused the connection to "+alertsSock+": too many alert subscribers are attached; check orangebox status")
+		return strings.Contains(notifierErr.String(), alertsSock+": the daemon closed the connection before sending anything; if this repeats, too many subscribers may be attached: check orangebox status")
 	})
 	if strings.Contains(notifierErr.String(), "connected to") || strings.Contains(notifierErr.String(), "lost the connection") {
 		t.Fatalf("a refused connection was told as a made one: %q", notifierErr.String())

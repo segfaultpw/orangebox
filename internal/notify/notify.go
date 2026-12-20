@@ -116,7 +116,7 @@ type notifier struct {
 // connects again when the connection ends, until ctx is done.
 func (n *notifier) follow(ctx context.Context, alerts chan<- Alert) {
 	wait := retryMin
-	down, refused := false, false
+	down, closed := false, false
 	for {
 		var dl net.Dialer
 		c, err := dl.DialContext(ctx, "unix", n.o.Socket)
@@ -128,8 +128,9 @@ func (n *notifier) follow(ctx context.Context, alerts chan<- Alert) {
 					n.o.Log.Printf("connected to %s", n.o.Socket)
 				}
 			}
-			// The daemon closes a connection it refuses at once, so the
-			// connection counts as made once data comes or it stays open.
+			// The daemon closes a connection it refuses at once, and sends
+			// nothing to say so, so the connection counts as made once data
+			// comes or it stays open.
 			grace := time.AfterFunc(acceptGrace, announce)
 			err := n.read(ctx, c, alerts, announce)
 			grace.Stop()
@@ -138,15 +139,17 @@ func (n *notifier) follow(ctx context.Context, alerts chan<- Alert) {
 			}
 			switch {
 			case accepted.Load():
-				down, refused = false, false
+				down, closed = false, false
 				if err != nil {
 					n.o.Log.Printf("lost the connection to %s: %v", n.o.Socket, err)
 				} else {
 					n.o.Log.Printf("lost the connection to %s", n.o.Socket)
 				}
-			case !refused:
-				n.o.Log.Printf("the daemon refused the connection to %s: too many alert subscribers are attached; check orangebox status", n.o.Socket)
-				refused = true
+			case !closed:
+				// A daemon that restarts closes its connections the same
+				// way, so this is not called a refusal.
+				n.o.Log.Printf("%s: the daemon closed the connection before sending anything; if this repeats, too many subscribers may be attached: check orangebox status", n.o.Socket)
+				closed = true
 			}
 			// A daemon that restarts under socket activation is reachable
 			// again at once. One that keeps closing the connection gets the

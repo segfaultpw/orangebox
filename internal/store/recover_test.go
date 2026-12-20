@@ -15,6 +15,10 @@ import (
 	"github.com/segfaultpw/orangebox/internal/seal"
 )
 
+// buildLog writes a log whose first segment holds the entries 1 to n: the
+// segment's header at seq 1 and the events 2 to n, event i at seq i. With a
+// segment size that makes the log rotate, the headers of the later segments
+// come on top.
 func buildLog(t *testing.T, n int, o Options) (string, seal.Key) {
 	t.Helper()
 	dir, root := initDir(t)
@@ -23,7 +27,7 @@ func buildLog(t *testing.T, n int, o Options) (string, seal.Key) {
 		o.Now = newClock().Now
 	}
 	s := mustOpen(t, o)
-	for i := 1; i <= n; i++ {
+	for i := 2; i <= n; i++ {
 		mustAppend(t, s, event(i))
 	}
 	mustClose(t, s)
@@ -204,13 +208,25 @@ func TestKeyAheadOfEmptyLogNotesMismatch(t *testing.T) {
 	dir, root := initDir(t)
 	setKey(t, dir, seal.State{Seq: 5, Key: seal.At(root, 5)})
 	s, notes := openWithNotes(t, dir)
-	if n := onlyNote(t, notes, RuleKeyLogMismatch); !n.KeyAhead {
+	// With every entry gone the log's chains are gone as well, which a
+	// note of its own says, at this start and at every later one.
+	if len(notes) != 2 || notes[0].Rule != RuleChainsLost || !strings.Contains(notes[0].Message, "the key file is at seq 5 and the log has no entries") {
+		t.Fatalf("notes = %+v, want log-chains-lost and key-log-mismatch", notes)
+	}
+	if n := onlyNote(t, notes[1:], RuleKeyLogMismatch); !n.KeyAhead {
 		t.Fatal("note does not mark the key as ahead of the empty log")
 	}
 	b := mustAppend(t, s, event(1))
 	mustClose(t, s)
-	if b.Seq != 5 || b.Prev != "" {
-		t.Fatalf("seq %d prev %q, want 5 and empty", b.Seq, b.Prev)
+	// The log continues at the key's seq with the header of its first
+	// segment, which names no chain: with every segment gone, the store no
+	// longer knows the chains of the log.
+	recs := readAll(t, dir)
+	if hdr := recs[0]; len(recs) != 2 || hdr.Body.Seq != 5 || hdr.Body.Prev != "" || hdr.Body.Kind != entry.KindSegmentHeader || string(hdr.Body.Data) != `{"prev_segment":""}` {
+		t.Fatalf("first entry: %+v", hdr.Body)
+	}
+	if b.Seq != 6 || b.Prev != recs[0].Line.Hash {
+		t.Fatalf("seq %d prev %q, want 6 linked to the header", b.Seq, b.Prev)
 	}
 	if names := segmentNames(t, dir); len(names) != 1 || names[0] != "20261219-000000000005.jsonl" {
 		t.Fatalf("segments = %v", names)
@@ -357,7 +373,11 @@ func TestKeyBehindPositionMissingFromLogNotesMismatch(t *testing.T) {
 	}
 	setKey(t, dir, seal.State{Seq: 2, Key: seal.At(root, 2)})
 	s, notes := openWithNotes(t, dir)
-	n := onlyNote(t, notes, RuleKeyLogMismatch)
+	// The lines that were cut held the log's only segment header.
+	if len(notes) != 2 || notes[0].Rule != RuleChainsLost || !strings.Contains(notes[0].Message, "no segment header that names a key chain is left in the log") {
+		t.Fatalf("notes = %+v, want log-chains-lost and key-log-mismatch", notes)
+	}
+	n := onlyNote(t, notes[1:], RuleKeyLogMismatch)
 	if !strings.Contains(n.Message, "entry 2 is not in the log") {
 		t.Fatalf("note %q", n.Message)
 	}
@@ -499,7 +519,7 @@ func TestCorruptLastLineIsKeptAndNewSegmentStarted(t *testing.T) {
 	if first.Body.Seq != 4 || first.Body.Prev != "" || first.Body.Kind != entry.KindSegmentHeader {
 		t.Fatalf("first entry after the damage = %+v, want header seq 4 with empty prev", first.Body)
 	}
-	if string(first.Body.Data) != `{"prev_segment":"`+filepath.Base(path)+`"}` {
+	if string(first.Body.Data) != `{"prev_segment":"`+filepath.Base(path)+`","chain":`+chain0(root)+`}` {
 		t.Fatalf("header data = %s", first.Body.Data)
 	}
 	if hdr.Seq != 5 || hdr.Prev != first.Line.Hash {
@@ -633,7 +653,7 @@ func TestCorruptTailFailsOpenOnSegmentIOError(t *testing.T) {
 func TestKeyBehindFailsOpenOnSegmentIOError(t *testing.T) {
 	for name, fail := range segmentFailures {
 		t.Run(name, func(t *testing.T) {
-			dir, root := buildLog(t, 3, Options{SegmentMaxBytes: 1})
+			dir, root := buildLog(t, 4, Options{SegmentMaxBytes: 1})
 			names := segmentNames(t, dir)
 			if len(names) != 3 {
 				t.Fatalf("segments = %v, want three", names)

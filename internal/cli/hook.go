@@ -9,10 +9,11 @@ import (
 	"github.com/segfaultpw/orangebox/internal/config"
 )
 
-// hookBudget covers reading stdin, connecting and waiting for the ack. It is
-// well below the 500 ms the harness sees because starting and exiting the
-// process must fit inside that limit too, even on a loaded machine.
-const hookBudget = 400 * time.Millisecond
+// HookBudget covers reading stdin, connecting and waiting for the ack, a
+// second try included. It is well below the 500 ms the harness sees because
+// starting and exiting the process must fit inside that limit too, even on
+// a loaded machine.
+const HookBudget = 400 * time.Millisecond
 
 const readChunk = 64 << 10
 
@@ -23,7 +24,7 @@ const readChunk = 64 << 10
 // file, so it works whether or not the config is readable or valid; a
 // daemon configured with a smaller cap stores the excess as truncated.
 func Hook(args []string, stdin io.Reader) (code int) {
-	deadline := time.Now().Add(hookBudget)
+	deadline := time.Now().Add(HookBudget)
 	defer func() {
 		_ = recover()
 		code = 0

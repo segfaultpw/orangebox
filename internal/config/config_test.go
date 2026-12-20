@@ -20,7 +20,7 @@ func TestDefaultsMatchSpec(t *testing.T) {
 		ResponseMaxBytes: 8 << 10,
 		MessageMaxBytes:  4 << 20,
 		RetentionDays:    0,
-		Flood:            Flood{EventsPerSecond: 200, SustainSeconds: 5, MaxConnsPerUID: 64},
+		Flood:            Flood{EventsPerSecond: 200, SustainSeconds: 5, MaxConnsPerUID: 1024},
 		Storage:          Storage{FloorBytes: 512 << 20, FloorPercent: 5},
 		Desktop:          Desktop{MinSeverity: "high"},
 		Webhook:          Webhook{URL: "", MinSeverity: "high"},

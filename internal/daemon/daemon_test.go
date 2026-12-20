@@ -29,6 +29,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/event"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 	"github.com/segfaultpw/orangebox/internal/verify"
 	"github.com/segfaultpw/orangebox/internal/version"
 )
@@ -90,7 +91,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: 1, Key: e.root}); err != nil {
+	if err := store.Seed(e.cfg.StateDir, e.root); err != nil {
 		t.Fatal(err)
 	}
 	e.cfgPath = filepath.Join(base, "config.toml")
@@ -118,11 +119,17 @@ type running struct {
 
 func (e *env) start(observers ...Observer) *running {
 	e.t.Helper()
-	before := len(e.records())
+	// Entries are told by their seq: a prune at start removes old ones.
+	var last uint64
+	if recs := e.records(); len(recs) > 0 {
+		last = recs[len(recs)-1].Body.Seq
+	}
 	loads := len(rulesLoads(e.t, e.records()))
 	r := &running{env: e, d: New(e.cfg, e.cfgPath), logs: &syncBuffer{}, errc: make(chan error, 1)}
 	r.d.log = log.New(r.logs, "orangeboxd: ", 0)
 	r.d.wrap = e.wrap
+	// The machine's own free space must not decide a test.
+	r.d.space = func(string) (free, total uint64, err error) { return 1 << 50, 1 << 50, nil }
 	if e.detect {
 		r.d.EnableDetection()
 	}
@@ -156,7 +163,10 @@ func (e *env) start(observers ...Observer) *running {
 			// its findings after it.
 			return len(rulesLoads(e.t, recs)) > loads
 		}
-		return len(recs) > before && recs[len(recs)-1].Body.Kind == entry.KindConfigLoad
+		// A finding or a prune entry of the start may follow it.
+		return slices.ContainsFunc(recs, func(rec store.Record) bool {
+			return rec.Body.Seq > last && rec.Body.Kind == entry.KindConfigLoad
+		})
 	})
 	return r
 }
@@ -312,10 +322,16 @@ func TestStartWritesDaemonStartAndConfigLoad(t *testing.T) {
 	text := e.writeConfig("heartbeat_seconds = 60\n")
 	r := e.start()
 	recs := e.records()
-	if got := kinds(recs); !reflect.DeepEqual(got, []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad}) {
+	// The first entry of a log is the header of its first segment.
+	if got := kinds(recs); !reflect.DeepEqual(got, []entry.Kind{entry.KindSegmentHeader, entry.KindDaemonStart, entry.KindConfigLoad}) {
 		t.Fatalf("kinds = %v", got)
 	}
-	if recs[0].Body.Seq != 1 || recs[1].Body.Seq != 2 {
+	if h, err := store.ParseSegmentHeader(recs[0].Body.Data); err != nil || recs[0].Body.Seq != 1 || h.PrevSegment != "" || h.Chain == nil ||
+		*h.Chain != (store.ChainRef{Ordinal: 0, Start: 1, Tag: store.ChainTag(e.root, 0)}) || len(h.Earlier) != 0 {
+		t.Fatalf("first header: seq %d %s (%v)", recs[0].Body.Seq, recs[0].Body.Data, err)
+	}
+	recs = recs[1:]
+	if recs[0].Body.Seq != 2 || recs[1].Body.Seq != 3 {
 		t.Fatalf("seqs %d %d", recs[0].Body.Seq, recs[1].Body.Seq)
 	}
 	if got := dataMap(t, recs[0]); !reflect.DeepEqual(got, map[string]any{"version": version.String()}) {
@@ -542,8 +558,8 @@ func TestHeartbeatWhenIdle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if d := cur.Sub(prev); d < time.Second || d > 3*time.Second {
-			t.Fatalf("heartbeat %d came %v after the entry before it, want about 1s", rec.Body.Seq, d)
+		if d, bound := cur.Sub(prev), timingtest.Plus(t, time.Second, 2*time.Second); d < time.Second || d > bound {
+			t.Fatalf("heartbeat %d came %v after the entry before it, want about 1s and at most %v", rec.Body.Seq, d, bound)
 		}
 	}
 
@@ -581,11 +597,11 @@ func TestCleanShutdownWritesDaemonStop(t *testing.T) {
 	r.send("claude-code", fixture(t, "pretooluse"))
 	r.stop()
 	recs := e.records()
-	want := []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindDaemonStop}
+	want := []entry.Kind{entry.KindSegmentHeader, entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindDaemonStop}
 	if got := kinds(recs); !reflect.DeepEqual(got, want) {
 		t.Fatalf("kinds = %v, want %v", got, want)
 	}
-	if got := dataMap(t, recs[3]); got["reason"] == "" || got["reason"] == nil {
+	if got := dataMap(t, recs[4]); got["reason"] == "" || got["reason"] == nil {
 		t.Fatalf("daemon_stop data = %v, want a reason", got)
 	}
 	for _, p := range []string{e.cfg.IngestSocket(), e.cfg.AlertsSocket()} {
@@ -597,7 +613,7 @@ func TestCleanShutdownWritesDaemonStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.Entries != 4 {
+	if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.Entries != 5 {
 		t.Fatalf("verify: %+v", rep)
 	}
 }
@@ -611,10 +627,10 @@ func TestSIGHUPWritesConfigLoad(t *testing.T) {
 	}
 	r.waitFor("second config_load", func() bool {
 		recs := r.records()
-		return recs[len(recs)-1].Body.Kind == entry.KindConfigLoad && len(recs) > 2
+		return recs[len(recs)-1].Body.Kind == entry.KindConfigLoad && len(recs) > 3
 	})
 	sum := sha256.Sum256(text)
-	if got := dataMap(t, r.records()[2]); !reflect.DeepEqual(got, map[string]any{"file": e.cfgPath, "sha256": hex.EncodeToString(sum[:])}) {
+	if got := dataMap(t, r.records()[3]); !reflect.DeepEqual(got, map[string]any{"file": e.cfgPath, "sha256": hex.EncodeToString(sum[:])}) {
 		t.Fatalf("config_load data = %v", got)
 	}
 	r.sendRaw(client.Envelope("claude-code", []byte(`{"x":"`+strings.Repeat("c", 3000)+`"}`)))
@@ -725,7 +741,10 @@ func TestObserverDraftsFollowTriggerEntry(t *testing.T) {
 }
 
 func TestObserverDoesNotDelayAck(t *testing.T) {
-	o := &observer{delay: 400 * time.Millisecond}
+	// The ack must come well within the observer's delay, both scaled for
+	// the machine.
+	budget := timingtest.Scale(t, 200*time.Millisecond)
+	o := &observer{delay: 2 * budget}
 	r := newEnv(t).start(o)
 	seen := func() int {
 		o.mu.Lock()
@@ -735,11 +754,11 @@ func TestObserverDoesNotDelayAck(t *testing.T) {
 	send := func(name string) {
 		t.Helper()
 		start := time.Now()
-		if err := client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, name), 200*time.Millisecond); err != nil {
+		if err := client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, name), budget); err != nil {
 			t.Fatalf("%s: ack waited for the observer: %v", name, err)
 		}
-		if took := time.Since(start); took >= 200*time.Millisecond {
-			t.Fatalf("%s: Send took %v", name, took)
+		if took := time.Since(start); took >= budget {
+			t.Fatalf("%s: Send took %v, bound %v", name, took, budget)
 		}
 	}
 	send("pretooluse_bash")
@@ -757,7 +776,7 @@ func TestObserverPanicIsContained(t *testing.T) {
 	r.send("claude-code", fixture(t, "stop"))
 	r.send("claude-code", fixture(t, "stop"))
 	r.waitFor("both panics logged", func() bool { return strings.Count(r.logs.String(), "observer failure") == 2 })
-	if got := kinds(r.records()); !reflect.DeepEqual(got, []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent}) {
+	if got := kinds(r.records()); !reflect.DeepEqual(got, []entry.Kind{entry.KindSegmentHeader, entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent}) {
 		t.Fatalf("kinds = %v", got)
 	}
 }
@@ -805,7 +824,8 @@ func buildLog(t *testing.T, e *env, events int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range events {
+	// The header of the first segment is the first of the entries.
+	for i := range events - 1 {
 		if _, err := s.Append(store.Draft{Kind: entry.KindEvent, Harness: "claude-code", Norm: json.RawMessage(`{"n":` + strconv.Itoa(i) + `}`)}); err != nil {
 			t.Fatal(err)
 		}
@@ -1106,8 +1126,11 @@ func TestExistingLockFileIsMadePrivate(t *testing.T) {
 // faultyStore wraps the real store and fails on request.
 type faultyStore struct {
 	*store.Store
-	mu       sync.Mutex
-	mode     string // "", "after-write" (body and error) or "refuse" (no body)
+	mu sync.Mutex
+	// mode is "", "after-write" (body and error), "refuse" (no body),
+	// "refuse-refused" (no body for a refused entry) or "refuse-prune" (no
+	// prune entry).
+	mode     string
 	appends  int
 	syncs    int
 	attempts []entry.Kind
@@ -1120,6 +1143,10 @@ func (f *faultyStore) Append(d store.Draft) (entry.Body, error) {
 	f.attempts = append(f.attempts, d.Kind)
 	f.mu.Unlock()
 	switch mode {
+	case "refuse-refused":
+		if d.Kind == entry.KindRefused {
+			return entry.Body{}, errors.New("injected: disk full")
+		}
 	case "refuse":
 		return entry.Body{}, errors.New("injected: disk full")
 	case "after-write":
@@ -1130,6 +1157,16 @@ func (f *faultyStore) Append(d store.Draft) (entry.Body, error) {
 		return b, errors.New("injected: key file not advanced")
 	}
 	return f.Store.Append(d)
+}
+
+func (f *faultyStore) RecordPrune(p store.PrunePlan) error {
+	f.mu.Lock()
+	mode := f.mode
+	f.mu.Unlock()
+	if mode == "refuse-prune" {
+		return errors.New("injected: prune refused")
+	}
+	return f.Store.RecordPrune(p)
 }
 
 func (f *faultyStore) Sync() error {
@@ -1215,15 +1252,21 @@ func TestRefusedAppendStillAcksAndDoesNotSpin(t *testing.T) {
 	f.set("")
 	r.send("claude-code", fixture(t, "sessionend"))
 	// A heartbeat may be stored at any moment once the store recovers, so
-	// only the other entries are counted.
+	// only the other entries are counted: the event, and the refused entry
+	// that follows the first entry the store took, whichever that was.
 	var stored []entry.Kind
 	for _, k := range kinds(e.records()[before:]) {
 		if k != entry.KindHeartbeat {
 			stored = append(stored, k)
 		}
 	}
-	if !reflect.DeepEqual(stored, []entry.Kind{entry.KindEvent}) {
-		t.Fatalf("after the store recovered: kinds %v, want one event besides heartbeats", stored)
+	slices.Sort(stored)
+	if !reflect.DeepEqual(stored, []entry.Kind{entry.KindEvent, entry.KindRefused}) {
+		t.Fatalf("after the store recovered: kinds %v, want one event and one refused entry besides heartbeats", stored)
+	}
+	var lost refusedData
+	if err := json.Unmarshal(lastOfKind(t, e.records(), entry.KindRefused).Body.Data, &lost); err != nil || lost.Events != 3 || lost.Count < 3 {
+		t.Fatalf("refused data %+v (%v), want the three events and the heartbeats tried meanwhile", lost, err)
 	}
 	r.stop()
 	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})

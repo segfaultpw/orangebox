@@ -118,7 +118,7 @@ func TestFollowerAndStatusSeeWhatReadSees(t *testing.T) {
 				t.Fatalf("status scan:\n%v\nRead:\n%v", scanned, want)
 			}
 
-			ch := chainCheck(sc.window)
+			ch := chainCheck(sc)
 			damaged := name == "torn tail in an old segment" || name == "garbage line in the middle"
 			if ch.ok == damaged {
 				t.Fatalf("chain check %+v on %s", ch, name)
@@ -159,8 +159,8 @@ func TestFollowerRestartsAShrunkSegment(t *testing.T) {
 		}
 		return n
 	}
-	if n := count(); n != 5 {
-		t.Fatalf("first poll read %d entries", n)
+	if n := count(); n != 6 {
+		t.Fatalf("first poll read %d entries, want the header and the five events", n)
 	}
 	segs, err := store.ListSegments(l.dir)
 	if err != nil {

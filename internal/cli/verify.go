@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,10 +46,10 @@ var (
 type keySet struct {
 	roots  []seal.Key
 	source string // where they came from, for the Signatures line
-	// fd is the terminal to ask for more keys on when no key given matches
-	// one of the log's key chains; -1 when there is none.
-	fd int
 }
+
+// keysIntro is said before the keys are asked for on a terminal.
+const keysIntro = "Enter every key you hold for this log, one per line; press Enter on an empty line to finish."
 
 func (k *keySet) describe() string {
 	switch len(k.roots) {
@@ -65,7 +64,7 @@ func (k *keySet) describe() string {
 func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newFlagSet("verify", stderr)
 	c := addCommon(fs)
-	keyFile := fs.String("key-file", "", "file with the recovery codes, one per line: every key you hold for this log, in any order (exact for a log that was not pruned)")
+	keyFile := fs.String("key-file", "", "file with the recovery codes, one per line: every key you hold for this log, in any order")
 	noKey := fs.Bool("no-key", false, "check the hash chain only, not the signatures")
 	maxRatchet := fs.Uint64("max-ratchet", 0, fmt.Sprintf("ratchet steps allowed for seqs the log does not hold in order (default %d)", verify.DefaultMaxRatchet))
 	// Exit status 2 means the log passed with unclean gaps, so usage errors
@@ -92,20 +91,21 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		return failRead(stderr, dir, err)
 	}
-	ks := keySet{fd: -1}
+	var ks keySet
 	switch fd, isTerm := stdinTerminal(stdin); {
 	case *keyFile != "":
 		if ks, err = keysFromFile(*keyFile); err != nil {
 			return fail(stderr, "%v", err)
 		}
-	case *noKey || !isTerm:
+	case *noKey:
+	case !isTerm:
+		// Checking the chain alone must be asked for: a job that forgot its
+		// key file would otherwise pass without one signature checked.
+		_, _ = fmt.Fprintln(stderr, "orangebox verify: no key given and no terminal to ask on; pass --key-file <path>, or --no-key to check the hash chain only")
+		return 1
 	default:
-		k, ok, err := promptKey(fd, stderr, "Recovery code: ", false)
-		if err != nil {
+		if ks, err = promptKeys(fd, stderr); err != nil {
 			return fail(stderr, "%v", err)
-		}
-		if ok {
-			ks = keySet{roots: []seal.Key{k}, source: "prompt", fd: fd}
 		}
 	}
 	if len(ks.roots) > 0 && first > slowStartSeq {
@@ -118,27 +118,6 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	rep, err := verify.Run(opts)
 	if err != nil {
 		return failRead(stderr, dir, err)
-	}
-	// Every key entered is kept: one that matches nothing fails the run in
-	// the end, as it does from a key file.
-	for ks.fd >= 0 && rep.MACUncheckedFrom != 0 {
-		prompt := uncheckedLines(rep)[0] + "\nAnother recovery code (Enter to stop): "
-		prompt = strings.ToUpper(prompt[:1]) + prompt[1:]
-		if slices.Contains(rep.UnusedRoots, len(ks.roots)-1) {
-			prompt = "That key matches nothing in this log. " + prompt
-		}
-		k, ok, err := promptKey(ks.fd, stderr, prompt, true)
-		if err != nil {
-			return fail(stderr, "%v", err)
-		}
-		if !ok {
-			break
-		}
-		ks.roots = append(ks.roots, k)
-		opts.Roots = ks.roots
-		if rep, err = verify.Run(opts); err != nil {
-			return failRead(stderr, dir, err)
-		}
 	}
 	before, err := gapKinds(dir, rep.Gaps)
 	if err != nil {
@@ -215,7 +194,7 @@ func keysFromFile(path string) (keySet, error) {
 	if err != nil {
 		return keySet{}, fmt.Errorf("cannot read key file %s: %s", path, rootCause(err))
 	}
-	ks := keySet{source: path, fd: -1}
+	ks := keySet{source: path}
 	for i, line := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -232,26 +211,37 @@ func keysFromFile(path string) (keySet, error) {
 	return ks, nil
 }
 
-// promptKey asks for a recovery code on the terminal fd without echoing it.
-// ok is false when optional is set and nothing was entered.
-func promptKey(fd int, stderr io.Writer, prompt string, optional bool) (seal.Key, bool, error) {
-	_, _ = io.WriteString(stderr, prompt)
-	text, err := readSecret(fd)
-	_, _ = io.WriteString(stderr, "\n")
-	if err != nil {
-		return seal.Key{}, false, fmt.Errorf("read recovery code: %s", rootCause(err))
-	}
-	if strings.TrimSpace(string(text)) == "" {
-		if optional {
-			return seal.Key{}, false, nil
+// promptKeys asks on the terminal fd, without echo, for every key the user
+// holds, until an empty line.
+//
+// All of them are taken before the log is verified. Asking only until
+// everything verifies would stop at the first key for a log that was cut
+// back to before a rekey, and the key that then matches nothing, which is
+// what gives the cut away, would never be entered. A code that cannot be
+// read is said and asked for again; it does not count as a key.
+func promptKeys(fd int, stderr io.Writer) (keySet, error) {
+	ks := keySet{source: "prompt"}
+	_, _ = fmt.Fprintln(stderr, keysIntro)
+	for {
+		_, _ = fmt.Fprintf(stderr, "Recovery code %d: ", len(ks.roots)+1)
+		text, err := readSecret(fd)
+		_, _ = io.WriteString(stderr, "\n")
+		if err != nil {
+			return keySet{}, fmt.Errorf("read recovery code: %s", rootCause(err))
 		}
-		return seal.Key{}, false, errors.New("no recovery code entered; use --no-key to check the hash chain only")
+		if strings.TrimSpace(string(text)) == "" {
+			if len(ks.roots) == 0 {
+				return keySet{}, errors.New("no recovery code entered; use --no-key to check the hash chain only")
+			}
+			return ks, nil
+		}
+		k, err := seal.DecodeRoot(string(text))
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "orangebox: %s; enter it again\n", rootCause(err))
+			continue
+		}
+		ks.roots = append(ks.roots, k)
 	}
-	k, err := seal.DecodeRoot(string(text))
-	if err != nil {
-		return seal.Key{}, false, errors.New(rootCause(err))
-	}
-	return k, true, nil
 }
 
 // writeVerify prints the report in the layout of the spec and returns the
@@ -261,7 +251,9 @@ func promptKey(fd int, stderr io.Writer, prompt string, optional bool) (seal.Key
 // Signatures fail when an entry does not verify, when no key given verifies
 // a key chain, and when a key given verifies nothing: every key the user
 // holds must have its chain in the log, or the log was cut back to before
-// that key's rekey. A rekey that did not take effect is a warning, status 2,
+// that key's rekey. The keys of chains that were pruned are the exception:
+// the log's first segment header lists those chains with a tag only their
+// key reproduces, see verify.Report.PrunedRoots. A rekey that did not take effect is a warning, status 2,
 // whatever the log says about it: whoever holds the current key can write a
 // rekey entry and the finding the daemon would record.
 func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location, before map[uint64]entry.Kind) int {
@@ -291,12 +283,17 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 			h += " (earlier entries were pruned or are missing)"
 		}
 		line("History:", h)
+		if p := rep.LastPrune; p != nil {
+			more(fmt.Sprintf("the newest prune entry, seq %s, removed entries %s to %s, older than %s",
+				thousands(p.Seq), thousands(p.FirstSeq), thousands(p.LastSeq), clean(p.Cutoff)))
+		}
 	}
 
 	if !rep.MACChecked {
 		line("Signatures:", "not checked (no key supplied)")
 	} else if rep.MACOK && rep.MACBudgetExhaustedAt == 0 && rep.MACUncheckedFrom == 0 && len(rep.UnusedRoots) == 0 {
 		line("Signatures:", fmt.Sprintf("OK (%s) using %s", count(rep.Entries-rep.SeqZeroEntries, "entry", "entries"), keys))
+		prunedKeys(more, rep)
 	} else {
 		failed = true
 		line("Signatures:", "FAILED using "+keys)
@@ -316,13 +313,25 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 		for _, text := range uncheckedLines(rep) {
 			more(text)
 		}
-		if n := uint64(len(rep.UnusedRoots)); n > 0 {
+		prunedKeys(more, rep)
+		switch n := uint64(len(rep.UnusedRoots)); {
+		case n == 0:
+		case rep.MACBudgetExhaustedAt != 0:
+			// Checking stopped before the end of the log, so nothing is
+			// known of these keys and the entries after that.
+			more(fmt.Sprintf("%s nothing up to seq %s, where checking stopped; they were not tried on the entries from there on.",
+				count(n, "of the keys given verified", "of the keys given verified"), thousands(rep.MACBudgetExhaustedAt)))
+		default:
 			if rep.MACUncheckedFrom != 0 {
 				more(count(n, "of the keys given matches", "of the keys given match") + " nothing in this log.")
 			}
+			why := "the log may have been cut back to before that key's rekey, or the key belongs to another log."
+			if rep.RekeyNotInEffect != 0 {
+				why = fmt.Sprintf("it may be the key printed for the rekey at seq %s, which did not take effect and so seals nothing; or %s", thousands(rep.RekeyNotInEffect), why)
+			}
 			shown := min(len(rep.UnusedRoots), listLimit)
 			for _, i := range rep.UnusedRoots[:shown] {
-				more(fmt.Sprintf("key number %d matches nothing in this log: the log may have been cut back to before that key's rekey, or the key belongs to another log.", i+1))
+				more(fmt.Sprintf("key number %d matches nothing in this log: %s", i+1, why))
 			}
 			if n > uint64(shown) {
 				more("and " + count(n-uint64(shown), "more key matches", "more keys match") + " nothing in this log")
@@ -413,6 +422,19 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 		return 2
 	}
 	return 0
+}
+
+// prunedKeys names the keys given that are the keys of chains retention
+// removed: each reproduces the tag the log's first segment header gives
+// such a chain.
+func prunedKeys(more func(string), rep verify.Report) {
+	shown := min(len(rep.PrunedRoots), listLimit)
+	for _, p := range rep.PrunedRoots[:shown] {
+		more(fmt.Sprintf("key number %d is the key of chain %d, which was pruned", p.Root+1, p.Chain))
+	}
+	if n := len(rep.PrunedRoots) - shown; n > 0 {
+		more("and " + count(uint64(n), "more key is the key", "more keys are the keys") + " of pruned chains") //nolint:gosec // not negative
+	}
 }
 
 // uncheckedLines names the chains no key given verifies. Their key may be

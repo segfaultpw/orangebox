@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -475,12 +477,24 @@ func (h *hub) notice(k entry.Kind, peer *entry.Peer) {
 }
 
 // record hands drafts to the pipeline. The pipeline never waits on the
-// hub, so the hub may wait on it.
+// hub, so the hub may wait on it. The stop ends the wait: what is not
+// handed over by then is not recorded, and a line says what that was.
 func (h *hub) record(drafts []store.Draft) {
-	for _, dr := range drafts {
+	for i, dr := range drafts {
 		select {
 		case h.out <- sideDraft{Draft: dr}:
 		case <-h.quit:
+			left := map[entry.Kind]int{}
+			for _, d := range drafts[i:] {
+				left[d.Kind]++
+			}
+			for _, k := range slices.Sorted(maps.Keys(left)) {
+				what := "entries were"
+				if left[k] == 1 {
+					what = "entry was"
+				}
+				h.log.Printf("the alert stream is stopping: %d %s %s not recorded", left[k], k, what)
+			}
 			return
 		}
 	}

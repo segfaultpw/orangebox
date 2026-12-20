@@ -221,7 +221,7 @@ func TestRulesLoadIsRecorded(t *testing.T) {
 	if got := dataMap(t, loads[0]); len(loads) != 1 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("config_load data = %v, want %v", got, want)
 	}
-	if got := kinds(r.records()); !reflect.DeepEqual(got, []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad, entry.KindConfigLoad}) {
+	if got := kinds(r.records()); !reflect.DeepEqual(got, []entry.Kind{entry.KindSegmentHeader, entry.KindDaemonStart, entry.KindConfigLoad, entry.KindConfigLoad}) {
 		t.Fatalf("kinds = %v", got)
 	}
 	seq := r.sendEvent(bashHook(t, "terraform destroy -auto-approve"))
@@ -474,6 +474,8 @@ func TestBuiltinRulesHoldTheDaemonsRules(t *testing.T) {
 		store.RuleLogCorrupt: detect.Critical, detect.RuleRulesLoadError: detect.High, ruleSubscribersFull: detect.High,
 		RuleRekeyRejected: detect.Critical, store.RuleRekeyCompleted: detect.Low, store.RuleRekeyAbandoned: detect.Low,
 		store.RuleRekeyIncomplete: detect.Critical,
+		ruleIntakeFlood:           detect.Critical, ruleConnsFull: detect.High, ruleStorageLow: detect.Critical, ruleStorageRecovered: detect.Info,
+		ruleRetentionStalled: detect.Medium, store.RuleChainsLost: detect.Critical, ruleBytesFull: detect.High,
 	} {
 		if got, ok := listed[rule]; !ok || got != sev {
 			t.Errorf("%s: listed %v at %s, want %s", rule, ok, got, sev)

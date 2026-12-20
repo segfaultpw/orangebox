@@ -3,6 +3,7 @@ package seal
 import (
 	"bytes"
 	"encoding/hex"
+	"strings"
 	"testing"
 )
 
@@ -47,14 +48,14 @@ func TestNextIsDeterministicAndOneWay(t *testing.T) {
 
 func TestAtMatchesRepeatedNext(t *testing.T) {
 	r := fixedKey(1)
-	if At(r, 1) != r {
-		t.Fatal("At(r, 1) must be the root")
+	if At(r, 1) != Start(r) || At(r, 1) == r {
+		t.Fatal("At(r, 1) must be the seal start state of the root, not the root")
 	}
-	if got, want := At(r, 4), Next(Next(Next(r))); got != want {
+	if got, want := At(r, 4), Next(Next(Next(Start(r)))); got != want {
 		t.Fatalf("At(r, 4) = %x, want %x", got, want)
 	}
-	if At(r, 0) != r {
-		t.Fatal("At(r, 0) must clamp to the root")
+	if At(r, 0) != Start(r) {
+		t.Fatal("At(r, 0) must clamp to the seal start state")
 	}
 }
 
@@ -90,3 +91,90 @@ func TestMACChangesWithKeyAndHash(t *testing.T) {
 		t.Fatal("MAC does not depend on the hash")
 	}
 }
+
+func hexKey(t *testing.T, s string) Key {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != len(Key{}) {
+		t.Fatalf("bad test key %q: %v", s, err)
+	}
+	var k Key
+	copy(k[:], b)
+	return k
+}
+
+// TestDerivationsKnownAnswers pins the three derivations from a root key.
+// The vectors were computed with an independent HMAC-SHA256 (openssl):
+//
+//	S   = HMAC(R, "orangebox seal")
+//	T   = HMAC(R, "orangebox tag")
+//	tag = HMAC(T, "orangebox chain" || ordinal (8 bytes BE))
+func TestDerivationsKnownAnswers(t *testing.T) {
+	root := hexKey(t, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	wantS := hexKey(t, vectorSealStart)
+	wantT := hexKey(t, vectorTagKey)
+	if got := Start(root); got != wantS {
+		t.Fatalf("Start = %x, want %x", got, wantS)
+	}
+	if got := TagKey(root); got != wantT {
+		t.Fatalf("TagKey = %x, want %x", got, wantT)
+	}
+	if got := ChainTag(wantT, 3); got != vectorTag3 {
+		t.Fatalf("ChainTag(T, 3) = %s, want %s", got, vectorTag3)
+	}
+	if got := ChainTag(wantT, 0); got != vectorTag0 {
+		t.Fatalf("ChainTag(T, 0) = %s, want %s", got, vectorTag0)
+	}
+}
+
+func TestDerivationsAreSeparate(t *testing.T) {
+	root := fixedKey(0x11)
+	s, tk := Start(root), TagKey(root)
+	if s == root || tk == root || s == tk {
+		t.Fatal("the seal start state, the tag key and the root are not three different keys")
+	}
+	// The ratchet runs from the seal start state: At(root, 1) is that
+	// state, never the root, and nothing the ratchet reaches is the tag key.
+	if At(root, 1) != s || At(root, 2) != Next(s) || At(root, 0) != s {
+		t.Fatal("At does not ratchet from the seal start state")
+	}
+	if Advance(s, 0) != s || Advance(s, 3) != At(root, 4) {
+		t.Fatal("Advance does not step the ratchet")
+	}
+	k := s
+	for range 1000 {
+		if k == tk || k == root {
+			t.Fatal("the ratchet reached the tag key or the root")
+		}
+		k = Next(k)
+	}
+	tag := ChainTag(tk, 3)
+	for name, other := range map[string]string{
+		"another tag key":       ChainTag(TagKey(fixedKey(0x12)), 3),
+		"another ordinal":       ChainTag(tk, 4),
+		"the seal state as key": ChainTag(s, 3),
+		"the root as key":       ChainTag(root, 3),
+	} {
+		if other == tag {
+			t.Errorf("%s gives the same tag", name)
+		}
+	}
+	if len(tag) != 64 || strings.ToLower(tag) != tag {
+		t.Fatalf("tag %q is not 64 lower-case hex digits", tag)
+	}
+}
+
+func TestWipe(t *testing.T) {
+	k := fixedKey(0x5a)
+	Wipe(&k)
+	if k != (Key{}) {
+		t.Fatal("Wipe left key bytes")
+	}
+}
+
+const (
+	vectorSealStart = "2e5e0eb433fc518bb0cf33bf76fc28579ac7256ca5591a16ac193d6c06a25a15"
+	vectorTagKey    = "c868de6f5e0a332cfc897888efe003003cc04ef22eb942b01a2a827acd78d254"
+	vectorTag3      = "4edfdddf75e7b6efad8d6b1be8833180b82891ce16ad31bd52e41a2e7b678ed7"
+	vectorTag0      = "c2f7bf2efa53d39ddf0a22a900b1102ab9f9943a8d503d4e2ae4c38bd2da62e0"
+)

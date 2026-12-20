@@ -21,10 +21,27 @@ const unknownHarness = "unknown"
 // the observer goroutine, so detection never delays this ack or the next
 // one. An event the queue has no room for is not analysed, and a finding
 // says so, see skipped: the pipeline does not wait for the observers.
+//
+// Below the free-space floor the entry is stored without its raw, see
+// degradedRaw; the observers still get the whole event. An event that
+// takes its uid's rate past the flood threshold for long enough is
+// followed by an intake-flood finding, written here and not through the
+// observers, so that it is recorded whatever their queue holds.
 func (d *Daemon) process(r *request) {
-	dr, ev, wrapped := d.draft(r)
+	dr, ev, wrapped, received := d.draft(r)
+	d.checkSpaceFor(len(dr.Raw) + len(dr.Norm) + entryOverhead)
+	var whole json.RawMessage
+	if d.degraded {
+		whole, dr.Raw = dr.Raw, degradedMarker(received, wrapped, r.cut)
+	}
 	b, ok := d.append(dr)
 	close(r.done)
+	now := time.Now()
+	if flood, due := d.flood.note(r.peer, now, d.cfg.Flood.EventsPerSecond, time.Duration(d.cfg.Flood.SustainSeconds)*time.Second); due {
+		d.append(flood)
+	}
+	d.limitsDue = d.limitsDue || d.flood.pending
+	d.flood.pending = false
 	if ok {
 		d.remember(b.Seq, &ev)
 	}
@@ -34,8 +51,8 @@ func (d *Daemon) process(r *request) {
 	// The norm repeats the command and the paths, which the observers get
 	// from the event.
 	b.Norm = nil
-	if !d.obsQ.push(observed{b: b, unparsed: wrapped}) {
-		d.skipped(ev.Harness+"\x00"+ev.SessionID, b.Seq, time.Now())
+	if !d.obsQ.push(observed{b: b, unparsed: wrapped, whole: whole}) {
+		d.skipped(ev.Harness+"\x00"+ev.SessionID, b.Seq, now)
 	}
 }
 
@@ -83,12 +100,14 @@ func (d *Daemon) runObserver(o Observer, b entry.Body, ev *event.Event) (drafts 
 //
 // The event is returned for what the pipeline needs of it; the observers
 // get theirs from the stored entry, see eventOf, and wrapped says its raw
-// is the wrapper of such a message.
-func (d *Daemon) draft(r *request) (dr store.Draft, ev event.Event, wrapped bool) {
+// is the wrapper of such a message. received is the event as it came,
+// before anything was trimmed: the envelope's event value, or the whole of
+// a message that is no envelope.
+func (d *Daemon) draft(r *request) (dr store.Draft, ev event.Event, wrapped bool, received []byte) {
 	if !r.cut {
 		if harness, raw, ok := parseEnvelope(r.msg); ok {
 			dr, ev = d.eventDraft(r.peer, harness, raw)
-			return dr, ev, false
+			return dr, ev, false, raw
 		}
 	}
 	ev = event.Fallback(unknownHarness, r.msg)
@@ -98,7 +117,7 @@ func (d *Daemon) draft(r *request) (dr store.Draft, ev event.Event, wrapped bool
 		Harness: unknownHarness,
 		Norm:    normJSON(ev),
 		Raw:     unparsed(r.msg, r.cut),
-	}, ev, true
+	}, ev, true, r.msg
 }
 
 func (d *Daemon) eventDraft(peer *entry.Peer, harness string, raw json.RawMessage) (store.Draft, event.Event) {
@@ -147,10 +166,14 @@ func decodeEnvelope(msg []byte) (string, json.RawMessage, error) {
 			return "", nil, errNotEnvelope
 		}
 		seen[key] = true
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
+		// The value is taken as a part of msg, not as a copy: the event of
+		// a large message is megabytes.
+		var size valueSize
+		if err := dec.Decode(&size); err != nil {
 			return "", nil, err
 		}
+		end := dec.InputOffset()
+		val := json.RawMessage(msg[end-int64(size) : end])
 		switch key {
 		case "v":
 			if string(val) != "1" {
@@ -176,6 +199,15 @@ func decodeEnvelope(msg []byte) (string, json.RawMessage, error) {
 		return "", nil, errNotEnvelope
 	}
 	return harness, ev, nil
+}
+
+// valueSize takes the length of a JSON value as the decoder hands it over,
+// without keeping the value.
+type valueSize int64
+
+func (v *valueSize) UnmarshalJSON(b []byte) error {
+	*v = valueSize(len(b))
+	return nil
 }
 
 func unparsed(msg []byte, cut bool) json.RawMessage {

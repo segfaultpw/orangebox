@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
@@ -103,9 +104,22 @@ type Store struct {
 	segName string
 	segDate string
 	segSize int64
-	// headerFor is the previous segment's name while the active segment
-	// still lacks its header entry.
+	// headerDue is set while the active segment still lacks its header
+	// entry, and headerFor is the previous segment's name to put in it,
+	// empty in the first segment of a log.
+	headerDue bool
 	headerFor string
+	// rotate makes the next entry start a new segment whatever the date and
+	// the size, and holdKey keeps appends from writing the key file; advance
+	// uses both.
+	rotate, holdKey bool
+	// chains are the key chains of the log, the last the one in force, as
+	// every segment header lists them; nil when they are not known, see
+	// chainsOf.
+	chains []ChainRef
+	// accountRekey is set by recover when a rekey entry is on record whose
+	// key was lost, until a segment header after it is on disk, see advance.
+	accountRekey bool
 
 	lastSeq  uint64
 	lastHash string
@@ -203,14 +217,16 @@ func (s *Store) Append(d Draft) (entry.Body, error) {
 }
 
 // Rekey appends a rekey entry sealed by the current chain, then continues
-// with next as the key for the following entry. The rekey entry's data names
-// the first seq of the new chain.
+// with the chain of next: its seal start state seals the following entry,
+// which is the header of a new segment, written at once. The rekey entry's
+// data names the new chain, with the tag next holds for it. The store never
+// sees the chain's root key.
 //
 // The switch has four steps, each synced before the next, so Open can
 // finish or undo it after a crash at any point: the new chain's first
 // state goes to NextKeyFileName; the rekey entry is appended; the key file
 // takes the new state; NextKeyFileName is removed.
-func (s *Store) Rekey(next seal.Key) error {
+func (s *Store) Rekey(next ChainOffer) error {
 	notStarted := func(err error) error { return fmt.Errorf("%w: %w", ErrRekeyNotStarted, err) }
 	if err := s.usable(); err != nil {
 		return notStarted(err)
@@ -223,16 +239,27 @@ func (s *Store) Rekey(next seal.Key) error {
 	if err := s.prepare(now); err != nil {
 		return notStarted(err)
 	}
-	pending := seal.State{Seq: s.state.Seq + 1, Key: next}
+	pending := seal.State{Seq: s.state.Seq + 1, Key: next.Start}
+	rd := RekeyData{NextSeq: pending.Seq}
+	// A store that lost its chains writes a rekey entry that names none,
+	// whatever the offer says: such a log does not verify either way.
+	if n := len(s.chains); n > 0 {
+		ord := s.chains[n-1].Ordinal + 1
+		if next.Ordinal != ord {
+			return notStarted(fmt.Errorf("the key was prepared for chain %d, and the next chain of this log is chain %d", next.Ordinal, ord))
+		}
+		if !validTag(next.Tag) {
+			return notStarted(errors.New("the key was prepared without the tag of its chain"))
+		}
+		rd.Chain = &ChainRef{Ordinal: ord, Start: pending.Seq, Tag: next.Tag}
+	}
 	if err := s.writeNextKey(pending); err != nil {
 		return notStarted(err)
 	}
 	if err := rekeyStop(1); err != nil {
 		return err
 	}
-	data, err := json.Marshal(struct {
-		NextSeq uint64 `json:"next_seq"`
-	}{pending.Seq})
+	data, err := json.Marshal(rd)
 	if err != nil {
 		return notStarted(errors.Join(fmt.Errorf("encode rekey data: %w", err), s.removeNextKey()))
 	}
@@ -248,6 +275,11 @@ func (s *Store) Rekey(next seal.Key) error {
 	// is synced: Open then finishes the switch from NextKeyFileName, and
 	// without the entry it undoes it.
 	s.state = pending
+	if rd.Chain != nil {
+		s.chains = append(slices.Clone(s.chains), *rd.Chain)
+	}
+	// The new chain begins in a segment of its own, see finishSteps.
+	s.rotate = true
 	s.dirty = true
 	s.finishing = true
 	s.finishStep = finishSync
@@ -295,6 +327,15 @@ func (s *Store) finishSteps() error {
 		s.finishStep = finishKeyFile
 	}
 	if s.finishStep == finishKeyFile {
+		// The first entry of the new chain is the header of a new segment,
+		// written at once: it names the chain, and with it on disk the key
+		// file takes the state after it. The chain's seal start state is
+		// then nowhere but in NextKeyFileName, which goes next. When the
+		// segment cannot be started the start state goes to the key file,
+		// so that recording goes on, and the rotation stays owed.
+		if s.rotate {
+			_ = s.prepare(s.now())
+		}
 		err := seal.WriteState(s.keyFile, s.state)
 		if err == nil {
 			err = s.datasync(s.keyFile)
@@ -449,8 +490,18 @@ func (s *Store) usable() error {
 // header, so the caller's entry gets the seq that follows.
 func (s *Store) prepare(now time.Time) error {
 	date := utcDate(now)
-	if s.seg == nil || date != s.segDate || s.segSize >= s.maxBytes {
+	due := s.seg == nil || date != s.segDate || s.segSize >= s.maxBytes
+	// The segment a rekey owes its chain waits until the rekey entry is on
+	// disk: a power loss before that undoes the rekey, and must not leave a
+	// segment of a chain that never started.
+	owed := s.rotate && (!s.finishing || s.finishStep != finishSync)
+	if due || owed {
 		f, name, err := s.newSegment(date)
+		if err != nil && !due {
+			// A rotation that is only owed does not stop recording: the log
+			// goes on in the segment it has.
+			return s.header(now)
+		}
 		if err != nil {
 			return err
 		}
@@ -461,25 +512,36 @@ func (s *Store) prepare(now time.Time) error {
 			if err := s.datasync(s.seg); err != nil {
 				_ = f.Close()
 				_ = s.root.Remove(name)
+				if !due {
+					return s.header(now)
+				}
 				return err
 			}
 			_ = s.seg.Close()
 		}
 		s.seg, s.segName, s.segDate, s.segSize = f, name, date, 0
-		s.headerFor = prev
+		s.headerDue, s.headerFor = true, prev
+		s.rotate = false
 	}
-	if s.headerFor == "" {
+	return s.header(now)
+}
+
+// header writes the header of the active segment if it is still due.
+func (s *Store) header(now time.Time) error {
+	if !s.headerDue {
 		return nil
 	}
-	data, err := json.Marshal(struct {
-		PrevSegment string `json:"prev_segment"`
-	}{s.headerFor})
+	h := SegmentHeader{PrevSegment: s.headerFor}
+	if n := len(s.chains); n > 0 {
+		h.Chain, h.Earlier = &s.chains[n-1], s.chains[:n-1]
+	}
+	data, err := json.Marshal(h)
 	if err != nil {
 		return fmt.Errorf("encode segment header: %w", err)
 	}
 	b, err := s.write(now, Draft{Kind: entry.KindSegmentHeader, Data: data})
 	if b.Seq != 0 {
-		s.headerFor = ""
+		s.headerDue = false
 	}
 	return err
 }
@@ -524,7 +586,7 @@ func (s *Store) writeEntry(now time.Time, d Draft, advanceKey bool) (entry.Body,
 	s.dirty = true
 	// While a rekey entry is not on disk yet the key file stays on the old
 	// chain, as the rekey entry's own append leaves it.
-	if !advanceKey || (s.finishing && s.finishStep == finishSync) {
+	if !advanceKey || s.holdKey || (s.finishing && s.finishStep == finishSync) {
 		return body, nil
 	}
 	if err := seal.WriteState(s.keyFile, s.state); err != nil {
@@ -536,4 +598,13 @@ func (s *Store) writeEntry(now time.Time, d Draft, advanceKey bool) (entry.Body,
 		}
 	}
 	return body, nil
+}
+
+// NextChain is the ordinal the next chain of the log gets. known is false
+// when the store does not know its chains.
+func (s *Store) NextChain() (ordinal uint64, known bool) {
+	if n := len(s.chains); n > 0 {
+		ordinal, known = s.chains[n-1].Ordinal+1, true
+	}
+	return ordinal, known
 }

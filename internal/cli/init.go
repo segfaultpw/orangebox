@@ -19,6 +19,9 @@ const (
 	// daemonAccount is the user and group orangeboxd runs as.
 	daemonAccount = "orangebox"
 	stateDirMode  = 0o750
+	// chainFileMode is that of the log's segments: the name of the first
+	// chain is as public as the headers it goes into.
+	chainFileMode = 0o640
 	notifyUnit    = "orangebox-notify.service"
 )
 
@@ -118,19 +121,34 @@ func runInit(args []string, sys System, stdout, stderr io.Writer) int {
 	if err := prepareStateDir(sys, d, uid, gid); err != nil {
 		return fail(stderr, "cannot prepare the state directory: %s", plainError(err))
 	}
+	// The root key stays in this process: the owner is shown it once and
+	// it is written nowhere. What goes to disk is the seal start state the
+	// daemon seals the first entry with, and the public name of the first
+	// chain, whose tag the daemon could not compute.
 	root, err := seal.NewRoot()
 	if err != nil {
 		return fail(stderr, "cannot generate a key: %s", rootCause(err))
 	}
-	created, err := writeKeyFile(sys, d, store.KeyFileName, seal.State{Seq: 1, Key: root}, uid, gid)
+	defer seal.Wipe(&root)
+	chain := store.EncodeChain(store.InitialChain(root))
+	named, err := writeOwned(sys, d, store.ChainFileName, func(f *os.File) error {
+		_, err := f.WriteAt(chain, 0)
+		return err
+	}, int64(len(chain)), chainFileMode, uid, gid)
 	if err != nil {
+		return fail(stderr, "cannot write %s: %s; no key was created", d.join(store.ChainFileName), keyFileCause(err))
+	}
+	created, err := writeKeyFile(sys, d, store.KeyFileName, seal.State{Seq: 1, Key: seal.Start(root)}, uid, gid)
+	if err != nil {
+		_, _ = d.removeIfHeld(store.ChainFileName, named)
 		return fail(stderr, "cannot write the key file %s: %s; no key was created", d.join(store.KeyFileName), keyFileCause(err))
 	}
 	// The key is printed before any step that depends on the rest of the
 	// system, so a failure there cannot lose it. No daemon has read the key
-	// yet, so when it cannot be printed it is withdrawn instead.
+	// file yet, so when the key cannot be printed it is withdrawn instead.
 	if _, err := io.WriteString(stdout, keyBlock(root)+initNextSteps); err != nil {
 		_, _ = d.removeIfHeld(store.KeyFileName, created)
+		_, _ = d.removeIfHeld(store.ChainFileName, named)
 		return fail(stderr, "cannot print the key: %s; the key file was removed, run init again", rootCause(err))
 	}
 	return finishInit(a, sys, stdout, stderr)
@@ -145,6 +163,11 @@ func checkFresh(d *stateDir, stderr io.Writer) (int, bool) {
 		return fail(stderr, "cannot check for a key file in %s: %s", d.path, rootCause(err)), false
 	case found:
 		return fail(stderr, `already initialized; use "sudo orangebox rekey" to start a new key`), false
+	}
+	// A chain record without a key is what an init that was killed between
+	// its two files leaves; it names a chain nobody holds the key of.
+	if _, err := d.removeStale(store.ChainFileName); err != nil {
+		return fail(stderr, "cannot remove %s, left by an earlier init: %s", d.join(store.ChainFileName), rootCause(err)), false
 	}
 	switch found, err := d.exists(store.NextKeyFileName); {
 	case err != nil:

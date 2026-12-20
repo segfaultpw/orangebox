@@ -435,7 +435,11 @@ func TestNotifyReconnectsAfterAnOverlongLine(t *testing.T) {
 	}
 }
 
-func TestNotifySaysWhenTheDaemonRefusesIt(t *testing.T) {
+// TestNotifySaysWhenAConnectionIsClosedUnused: the daemon sends nothing
+// when it refuses a subscriber, and a daemon that restarts closes its
+// connections just the same, so the notifier says what it saw and names
+// the refusal only as what a repeat may mean.
+func TestNotifySaysWhenAConnectionIsClosedUnused(t *testing.T) {
 	path := socketPath(t)
 	fd := listenAt(t, path)
 	r := startRun(t, Options{Socket: path, Min: detect.High, Sender: &fakeSender{}})
@@ -447,10 +451,13 @@ func TestNotifySaysWhenTheDaemonRefusesIt(t *testing.T) {
 	sendAlert(t, c, Alert{Seq: 1, Finding: detect.Finding{Rule: "r", Severity: detect.Info}})
 	waitFor(t, "the connection to be announced", func() bool { return strings.Contains(r.logs.String(), "connected to ") })
 	logs := r.logs.String()
-	if n := strings.Count(logs, "the daemon refused the connection to "+path+": too many alert subscribers are attached; check orangebox status"); n != 1 {
-		t.Fatalf("%d refusal lines, want one for the streak: %q", n, logs)
+	if n := strings.Count(logs, path+": the daemon closed the connection before sending anything; if this repeats, too many subscribers may be attached: check orangebox status"); n != 1 {
+		t.Fatalf("%d lines for the closed connections, want one for the streak: %q", n, logs)
+	}
+	if strings.Contains(logs, "refused") {
+		t.Fatalf("a connection the daemon closed was called refused: %q", logs)
 	}
 	if strings.Contains(logs, "lost the connection") || strings.Count(logs, "connected to ") != 1 {
-		t.Fatalf("a refused connection was told as a lost one: %q", logs)
+		t.Fatalf("a connection closed unused was told as a lost one: %q", logs)
 	}
 }

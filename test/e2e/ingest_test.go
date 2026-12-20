@@ -19,9 +19,20 @@ import (
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
 	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
-const hookLimit = 500 * time.Millisecond
+// hookBudget is the time orangebox hook gives the daemon before it gives up
+// and exits, see internal/cli/hook.go.
+const hookBudget = 400 * time.Millisecond
+
+// hookLimit is how long one hook may take: its budget, and the rest of
+// the 500ms the design allows it for starting and exiting, which is what
+// depends on the machine.
+func hookLimit(t testing.TB) time.Duration {
+	t.Helper()
+	return timingtest.Plus(t, hookBudget, 100*time.Millisecond)
+}
 
 func assertSilentZero(t *testing.T, what string, r HookResult, limit time.Duration) {
 	t.Helper()
@@ -111,7 +122,7 @@ func TestHookRecordsEveryFixture(t *testing.T) {
 	i := Start(t)
 	names := fixtureNames(t)
 	for _, name := range names {
-		assertSilentZero(t, name, i.Hook(name), hookLimit)
+		assertSilentZero(t, name, i.Hook(name), hookLimit(t))
 	}
 	i.Stop()
 
@@ -138,7 +149,7 @@ func TestHookRecordsEveryFixture(t *testing.T) {
 		}
 	}
 	got := kinds(recs)
-	if !slices.Equal(got[:2], []entry.Kind{entry.KindDaemonStart, entry.KindConfigLoad}) || got[len(got)-1] != entry.KindDaemonStop {
+	if !slices.Equal(got[:3], []entry.Kind{entry.KindSegmentHeader, entry.KindDaemonStart, entry.KindConfigLoad}) || got[len(got)-1] != entry.KindDaemonStop {
 		t.Fatalf("kinds = %v", got)
 	}
 	assertSeqsContinuous(t, recs)
@@ -157,7 +168,7 @@ func TestHookSilentAndZeroOnEveryFailure(t *testing.T) {
 		{"5 MiB stdin", bytes.Repeat([]byte("A"), 5<<20)},
 	}
 	for _, tc := range stored {
-		assertSilentZero(t, tc.name, RunHook(t, tc.stdin, "--harness", "claude-code", "--socket", i.Socket()), hookLimit)
+		assertSilentZero(t, tc.name, RunHook(t, tc.stdin, "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
 	}
 	evs := events(i.Log())
 	if len(evs) != len(stored) {
@@ -203,7 +214,7 @@ func TestHookSilentAndZeroOnEveryFailure(t *testing.T) {
 		{"unknown flag", []string{"--bogus", "--socket", stale}},
 		{"stray argument", []string{"--socket", stale, "extra"}},
 	} {
-		assertSilentZero(t, tc.name, RunHook(t, fixture, tc.args...), hookLimit)
+		assertSilentZero(t, tc.name, RunHook(t, fixture, tc.args...), hookLimit(t))
 	}
 
 	t.Run("daemon hung", func(t *testing.T) {
@@ -213,7 +224,7 @@ func TestHookSilentAndZeroOnEveryFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = l.Close() }()
-		assertSilentZero(t, "daemon hung", RunHook(t, fixture, "--harness", "claude-code", "--socket", hung), hookLimit)
+		assertSilentZero(t, "daemon hung", RunHook(t, fixture, "--harness", "claude-code", "--socket", hung), hookLimit(t))
 	})
 }
 
@@ -227,7 +238,7 @@ func TestFiftyConcurrentHooksKeepSeqUnique(t *testing.T) {
 	}
 	wg.Wait()
 	for _, r := range results {
-		assertSilentZero(t, "concurrent hook", r, 5*time.Second)
+		assertSilentZero(t, "concurrent hook", r, timingtest.Scale(t, 5*time.Second))
 	}
 	i.Stop()
 	recs := i.Log()
@@ -254,14 +265,16 @@ func TestHookOverheadUnderTenMillisP95(t *testing.T) {
 	took := make([]time.Duration, n)
 	for k := range n {
 		r := i.Hook("pretooluse_bash")
-		assertSilentZero(t, "hook", r, hookLimit)
+		assertSilentZero(t, "hook", r, hookLimit(t))
 		took[k] = r.Took
 	}
 	slices.Sort(took)
 	p50, p95 := took[n/2], took[n*95/100-1]
 	t.Logf("hook wall time over %d runs: p50 %v, p95 %v, max %v", n, p50, p95, took[n-1])
-	if p95 >= 10*time.Millisecond {
-		t.Fatalf("p95 hook time %v, want under 10ms", p95)
+	// The design's target is 10ms on the reference machine; a slower or
+	// busier one starts and runs the hook more slowly.
+	if bound := timingtest.Scale(t, 10*time.Millisecond); p95 >= bound {
+		t.Fatalf("p95 hook time %v, want under %v", p95, bound)
 	}
 	if got := len(events(i.Log())); got != n {
 		t.Fatalf("%d event entries for %d hooks", got, n)
@@ -271,12 +284,12 @@ func TestHookOverheadUnderTenMillisP95(t *testing.T) {
 func TestRestartContinuesChain(t *testing.T) {
 	i := Start(t)
 	for range 3 {
-		assertSilentZero(t, "hook", i.Hook("pretooluse_bash"), hookLimit)
+		assertSilentZero(t, "hook", i.Hook("pretooluse_bash"), hookLimit(t))
 	}
 	i.Stop()
 	i.Restart()
 	for range 3 {
-		assertSilentZero(t, "hook", i.Hook("posttooluse"), hookLimit)
+		assertSilentZero(t, "hook", i.Hook("posttooluse"), hookLimit(t))
 	}
 	i.Stop()
 
@@ -285,6 +298,7 @@ func TestRestartContinuesChain(t *testing.T) {
 	// are those of the three commands, one each; a clean restart has no
 	// recovery finding, which would refer to its daemon_start entry.
 	want := []entry.Kind{
+		entry.KindSegmentHeader,
 		entry.KindDaemonStart, entry.KindConfigLoad, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent, entry.KindEvent, entry.KindDaemonStop,
 		entry.KindDaemonStart, entry.KindConfigLoad, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent, entry.KindEvent, entry.KindDaemonStop,
 	}
@@ -351,7 +365,7 @@ func TestSecondDaemonOnSameStateDirExits(t *testing.T) {
 	if want := "orangeboxd: another instance is using " + i.StateDir + "\n"; stderr.String() != want {
 		t.Fatalf("stderr %q, want %q", stderr.String(), want)
 	}
-	assertSilentZero(t, "hook to the first daemon", i.Hook("stop"), hookLimit)
+	assertSilentZero(t, "hook to the first daemon", i.Hook("stop"), hookLimit(t))
 	i.Stop()
 	assertVerified(t, i, len(i.Log()))
 }
@@ -384,7 +398,7 @@ func TestSocketActivationUsesPassedSockets(t *testing.T) {
 	cmd.ExtraFiles = files
 	i.Launch(cmd)
 	i.SetSocket(filepath.Join(dir, "ingest.sock"))
-	assertSilentZero(t, "hook to the passed socket", i.Hook("pretooluse_bash"), hookLimit)
+	assertSilentZero(t, "hook to the passed socket", i.Hook("pretooluse_bash"), hookLimit(t))
 	for _, name := range []string{"ingest.sock", "alerts.sock"} {
 		if _, err := os.Lstat(filepath.Join(i.RunDir, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("daemon created %s although systemd passed it: %v", name, err)

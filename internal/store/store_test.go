@@ -39,7 +39,7 @@ func initDir(t *testing.T) (string, seal.Key) {
 	t.Helper()
 	dir := t.TempDir()
 	root := testRoot(0x11)
-	if err := seal.SaveState(filepath.Join(dir, KeyFileName), seal.State{Seq: 1, Key: root}); err != nil {
+	if err := Seed(dir, root); err != nil {
 		t.Fatal(err)
 	}
 	return dir, root
@@ -95,6 +95,22 @@ func readAll(t *testing.T, dir string) []Record {
 	return out
 }
 
+// chain0 is the tag-bearing chain of a log whose first key is root.
+func chain0(root seal.Key) string {
+	return `{"ordinal":0,"start":1,"tag":"` + ChainTag(root, 0) + `"}`
+}
+
+// afterHeader checks that recs starts with the header of a log's first
+// segment at seq 1 and returns the entries after it.
+func afterHeader(t *testing.T, recs []Record) []Record {
+	t.Helper()
+	if len(recs) == 0 || recs[0].Body.Kind != entry.KindSegmentHeader || recs[0].Body.Seq != 1 || recs[0].Body.Prev != "" ||
+		string(recs[0].Body.Data) != `{"prev_segment":"","chain":`+chain0(testRoot(0x11))+`}` {
+		t.Fatalf("the log does not start with the first segment's header: %+v", recs)
+	}
+	return recs[1:]
+}
+
 func segmentNames(t *testing.T, dir string) []string {
 	t.Helper()
 	segs, err := listSegments(dir)
@@ -110,7 +126,8 @@ func segmentNames(t *testing.T, dir string) []string {
 
 func checkChain(t *testing.T, recs []Record, root seal.Key) {
 	t.Helper()
-	key := root
+	// The first entry is sealed with the seal start state of the root.
+	key := seal.Start(root)
 	prev := ""
 	for i, r := range recs {
 		if want := uint64(i + 1); r.Body.Seq != want {
@@ -143,14 +160,15 @@ func TestAppendAssignsSeqPrevAndTS(t *testing.T) {
 	}
 	mustClose(t, s)
 
-	recs := readAll(t, dir)
+	all := readAll(t, dir)
+	recs := afterHeader(t, all)
 	if len(recs) != 3 {
-		t.Fatalf("got %d records, want 3", len(recs))
+		t.Fatalf("got %d records after the header, want 3", len(recs))
 	}
-	prev := ""
+	prev := all[0].Line.Hash
 	for i, r := range recs {
-		if r.Body.Seq != uint64(i+1) {
-			t.Fatalf("seq = %d, want %d", r.Body.Seq, i+1)
+		if r.Body.Seq != uint64(i+2) {
+			t.Fatalf("seq = %d, want %d", r.Body.Seq, i+2)
 		}
 		if r.Body.Prev != prev {
 			t.Fatalf("seq %d prev = %q, want %q", r.Body.Seq, r.Body.Prev, prev)
@@ -171,8 +189,9 @@ func TestAppendAssignsSeqPrevAndTS(t *testing.T) {
 		}
 		prev = r.Line.Hash
 	}
-	if recs[0].Body.TS != "2026-12-19T10:00:00.123456789Z" {
-		t.Fatalf("first ts = %q", recs[0].Body.TS)
+	// The header has the time of the entry that made the store write it.
+	if recs[0].Body.TS != "2026-12-19T10:00:00.123456789Z" || all[0].Body.TS != recs[0].Body.TS {
+		t.Fatalf("first ts = %q, header ts = %q", recs[0].Body.TS, all[0].Body.TS)
 	}
 }
 
@@ -189,8 +208,8 @@ func TestLastReportsNewestEntry(t *testing.T) {
 	seq, hash, ts := s.Last()
 	mustClose(t, s)
 	recs := readAll(t, dir)
-	if seq != 2 || hash != recs[1].Line.Hash || !ts.Equal(clk.Now()) {
-		t.Fatalf("Last() = %d %q %v, want 2 %q %v", seq, hash, ts, recs[1].Line.Hash, clk.Now())
+	if seq != 3 || hash != recs[2].Line.Hash || !ts.Equal(clk.Now()) {
+		t.Fatalf("Last() = %d %q %v, want 3 %q %v", seq, hash, ts, recs[2].Line.Hash, clk.Now())
 	}
 }
 
@@ -204,7 +223,8 @@ func TestAppendAdvancesKeyFile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := (seal.State{Seq: uint64(i + 1), Key: seal.At(root, uint64(i+1))}); st != want {
+		// The header took seq 1.
+		if want := (seal.State{Seq: uint64(i + 2), Key: seal.At(root, uint64(i+2))}); st != want {
 			t.Fatalf("after %d appends key file = seq %d, want seq %d with At(root, %d)", i, st.Seq, want.Seq, want.Seq)
 		}
 	}
@@ -249,14 +269,14 @@ func TestReopenContinuesChain(t *testing.T) {
 		t.Fatalf("reopened Last() = %d %q %v, want %d %q %v", seq, hash, ts, lastSeq, lastHash, lastTS)
 	}
 	b := mustAppend(t, s, event(4))
-	if b.Seq != 4 || b.Prev != lastHash {
+	if b.Seq != 5 || b.Prev != lastHash {
 		t.Fatalf("first entry after reopen: seq %d prev %q", b.Seq, b.Prev)
 	}
 	mustAppend(t, s, event(5))
 	mustClose(t, s)
 	recs := readAll(t, dir)
-	if len(recs) != 5 {
-		t.Fatalf("got %d records, want 5", len(recs))
+	if len(afterHeader(t, recs)) != 5 {
+		t.Fatalf("got %d records, want the header and 5", len(recs))
 	}
 	checkChain(t, recs, root)
 	if names := segmentNames(t, dir); len(names) != 1 {
@@ -274,23 +294,24 @@ func TestRotationByDateAndSize(t *testing.T) {
 		clk.Advance(3 * time.Second)
 		b := mustAppend(t, s, event(3))
 		mustClose(t, s)
-		if b.Seq != 4 {
-			t.Fatalf("event after rotation has seq %d, want 4 (header takes 3)", b.Seq)
+		if b.Seq != 5 {
+			t.Fatalf("event after rotation has seq %d, want 5 (the headers take 1 and 4)", b.Seq)
 		}
-		want := []string{"20261219-000000000001.jsonl", "20261220-000000000003.jsonl"}
+		want := []string{"20261219-000000000001.jsonl", "20261220-000000000004.jsonl"}
 		if got := segmentNames(t, dir); !slices.Equal(got, want) {
 			t.Fatalf("segments = %v, want %v", got, want)
 		}
 		recs := readAll(t, dir)
 		checkChain(t, recs, root)
-		hdr := recs[2]
+		afterHeader(t, recs)
+		hdr := recs[3]
 		if hdr.Segment != want[1] || hdr.Body.Kind != entry.KindSegmentHeader {
 			t.Fatalf("first entry of the new segment = %+v in %s", hdr.Body, hdr.Segment)
 		}
-		if string(hdr.Body.Data) != `{"prev_segment":"20261219-000000000001.jsonl"}` {
+		if string(hdr.Body.Data) != `{"prev_segment":"20261219-000000000001.jsonl","chain":`+chain0(root)+`}` {
 			t.Fatalf("header data = %s", hdr.Body.Data)
 		}
-		if hdr.Body.Prev != recs[1].Line.Hash {
+		if hdr.Body.Prev != recs[2].Line.Hash {
 			t.Fatal("header does not carry the previous segment's last hash")
 		}
 	})
@@ -303,22 +324,25 @@ func TestRotationByDateAndSize(t *testing.T) {
 		mustClose(t, s)
 		want := []string{
 			"20261219-000000000001.jsonl",
-			"20261219-000000000002.jsonl",
-			"20261219-000000000004.jsonl",
+			"20261219-000000000003.jsonl",
+			"20261219-000000000005.jsonl",
 		}
 		if got := segmentNames(t, dir); !slices.Equal(got, want) {
 			t.Fatalf("segments = %v, want %v", got, want)
 		}
 		recs := readAll(t, dir)
 		checkChain(t, recs, root)
-		kinds := []entry.Kind{entry.KindEvent, entry.KindSegmentHeader, entry.KindEvent, entry.KindSegmentHeader, entry.KindEvent}
+		kinds := []entry.Kind{entry.KindSegmentHeader, entry.KindEvent, entry.KindSegmentHeader, entry.KindEvent, entry.KindSegmentHeader, entry.KindEvent}
+		if len(recs) != len(kinds) {
+			t.Fatalf("%d records, want %d", len(recs), len(kinds))
+		}
 		for i, r := range recs {
 			if r.Body.Kind != kinds[i] {
 				t.Fatalf("seq %d kind = %s, want %s", r.Body.Seq, r.Body.Kind, kinds[i])
 			}
 		}
-		if string(recs[3].Body.Data) != `{"prev_segment":"20261219-000000000002.jsonl"}` {
-			t.Fatalf("second header data = %s", recs[3].Body.Data)
+		if string(recs[4].Body.Data) != `{"prev_segment":"20261219-000000000003.jsonl","chain":`+chain0(root)+`}` {
+			t.Fatalf("third header data = %s", recs[4].Body.Data)
 		}
 	})
 	t.Run("size below limit does not rotate", func(t *testing.T) {
@@ -343,13 +367,13 @@ func TestClockGoingBackwardsKeepsSegmentOrder(t *testing.T) {
 	mustAppend(t, s, event(2))
 	mustAppend(t, s, event(3))
 	mustClose(t, s)
-	want := []string{"20261220-000000000001.jsonl", "20261219-000000000002.jsonl"}
+	want := []string{"20261220-000000000001.jsonl", "20261219-000000000003.jsonl"}
 	if got := segmentNames(t, dir); !slices.Equal(got, want) {
 		t.Fatalf("segments = %v, want %v", got, want)
 	}
 	recs := readAll(t, dir)
-	if len(recs) != 4 {
-		t.Fatalf("got %d records, want 4", len(recs))
+	if len(recs) != 5 {
+		t.Fatalf("got %d records, want two headers and three events", len(recs))
 	}
 	checkChain(t, recs, root)
 }
@@ -420,7 +444,8 @@ func TestReadReportsCorruptLineAndContinues(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := bytes.SplitAfter(raw, []byte("\n"))
-	corrupt := append(append(append([]byte(nil), lines[0]...), []byte("garbage\n")...), bytes.Join(lines[1:], nil)...)
+	// The garbage goes after the header and the first event.
+	corrupt := append(append(append([]byte(nil), bytes.Join(lines[:2], nil)...), []byte("garbage\n")...), bytes.Join(lines[2:], nil)...)
 	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -436,15 +461,15 @@ func TestReadReportsCorruptLineAndContinues(t *testing.T) {
 		}
 		seqs = append(seqs, rec.Body.Seq)
 	}
-	if len(errs) != 1 || !strings.Contains(errs[0].Error(), name+" line 2") {
-		t.Fatalf("errors = %v, want one naming %s line 2", errs, name)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), name+" line 3") {
+		t.Fatalf("errors = %v, want one naming %s line 3", errs, name)
 	}
 	var le *LineError
-	if !errors.As(errs[0], &le) || le.Segment != name || le.Line != 2 {
-		t.Fatalf("error %v is not a *LineError for %s line 2", errs[0], name)
+	if !errors.As(errs[0], &le) || le.Segment != name || le.Line != 3 {
+		t.Fatalf("error %v is not a *LineError for %s line 3", errs[0], name)
 	}
-	if len(seqs) != 3 || seqs[0] != 1 || seqs[2] != 3 {
-		t.Fatalf("seqs = %v, want 1 2 3", seqs)
+	if !slices.Equal(seqs, []uint64{1, 2, 3, 4}) {
+		t.Fatalf("seqs = %v, want 1 2 3 4", seqs)
 	}
 }
 
@@ -458,8 +483,8 @@ func TestReadIncompleteLastLine(t *testing.T) {
 	names := segmentNames(t, dir)
 	appendBytes(t, filepath.Join(dir, names[1]), `{"hash":"abc`)
 	recs := readAll(t, dir)
-	if len(recs) != 3 {
-		t.Fatalf("an incomplete line in the newest segment must be skipped; got %d records", len(recs))
+	if len(recs) != 4 {
+		t.Fatalf("an incomplete line in the newest segment must be skipped; got %d records, want two headers and two events", len(recs))
 	}
 
 	appendBytes(t, filepath.Join(dir, names[0]), `{"hash":"abc`)
@@ -548,37 +573,50 @@ func TestRekeySwitchesChain(t *testing.T) {
 	s := mustOpen(t, Options{Dir: dir, Now: newClock().Now})
 	mustAppend(t, s, event(1))
 	mustAppend(t, s, event(2))
-	if err := s.Rekey(next); err != nil {
+	if err := s.Rekey(OfferNext(s, next)); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := seal.LoadState(filepath.Join(dir, KeyFileName)); err != nil || st != (seal.State{Seq: 4, Key: next}) {
-		t.Fatalf("key file after rekey = %+v, %v; want seq 4 with the new root", st, err)
+	// The new chain's first entry, the header of a new segment, is written
+	// with the rekey: the key file is past the chain's seal start state.
+	if st, err := seal.LoadState(filepath.Join(dir, KeyFileName)); err != nil || st != (seal.State{Seq: 6, Key: seal.At(next, 2)}) {
+		t.Fatalf("key file after rekey = %+v, %v; want seq 6 with the second key of the new chain", st, err)
+	}
+	if st := loadKey(t, dir); st.Key == next || st.Key == seal.Start(next) {
+		t.Fatal("the key file holds the new root or its seal start state after the rekey")
 	}
 	mustAppend(t, s, event(3))
 	mustAppend(t, s, event(4))
 	mustClose(t, s)
 
 	recs := readAll(t, dir)
-	if len(recs) != 5 {
-		t.Fatalf("got %d records, want 5", len(recs))
+	if len(afterHeader(t, recs)) != 6 {
+		t.Fatalf("got %d records, want the header and 6", len(recs))
 	}
-	rk := recs[2]
-	if rk.Body.Kind != entry.KindRekey || rk.Body.Seq != 3 {
-		t.Fatalf("third entry = %+v, want the rekey entry", rk.Body)
+	if names := segmentNames(t, dir); !slices.Equal(names, []string{"20261219-000000000001.jsonl", "20261219-000000000005.jsonl"}) {
+		t.Fatalf("segments = %v, want the new chain in a segment of its own", names)
 	}
-	if string(rk.Body.Data) != `{"next_seq":4}` {
-		t.Fatalf("rekey data = %s", rk.Body.Data)
+	rk := recs[3]
+	if rk.Body.Kind != entry.KindRekey || rk.Body.Seq != 4 {
+		t.Fatalf("fourth entry = %+v, want the rekey entry", rk.Body)
 	}
-	if !rk.Line.MACOK(seal.At(root, 3)) {
+	if want := `{"next_seq":5,"chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1) + `"}}`; string(rk.Body.Data) != want {
+		t.Fatalf("rekey data = %s, want %s", rk.Body.Data, want)
+	}
+	if !rk.Line.MACOK(seal.At(root, 4)) {
 		t.Fatal("rekey entry is not signed by the old chain")
 	}
-	if !recs[3].Line.MACOK(next) {
-		t.Fatal("first entry after rekey is not signed by the new root")
+	hdr := recs[4]
+	wantHdr := `{"prev_segment":"20261219-000000000001.jsonl","chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1) + `"},"earlier":[` + chain0(root) + `]}`
+	if hdr.Body.Kind != entry.KindSegmentHeader || hdr.Segment != "20261219-000000000005.jsonl" || string(hdr.Body.Data) != wantHdr {
+		t.Fatalf("first entry of the new chain = %s %s in %s, want the header %s", hdr.Body.Kind, hdr.Body.Data, hdr.Segment, wantHdr)
 	}
-	if !recs[4].Line.MACOK(seal.Next(next)) {
-		t.Fatal("second entry after rekey is not signed by Next(new root)")
+	if !hdr.Line.MACOK(seal.Start(next)) || hdr.Line.MACOK(next) {
+		t.Fatal("first entry after rekey is not sealed by the seal start state of the new root")
 	}
-	if recs[3].Line.MACOK(seal.At(root, 4)) {
+	if !recs[5].Line.MACOK(seal.At(next, 2)) {
+		t.Fatal("second entry after rekey is not sealed by the next key of the new chain")
+	}
+	if hdr.Line.MACOK(seal.At(root, 5)) {
 		t.Fatal("entry after rekey still verifies under the old chain")
 	}
 	prev := ""
@@ -588,12 +626,12 @@ func TestRekeySwitchesChain(t *testing.T) {
 		}
 		prev = r.Line.Hash
 	}
-	if st, err := seal.LoadState(filepath.Join(dir, KeyFileName)); err != nil || st != (seal.State{Seq: 6, Key: seal.At(next, 3)}) {
-		t.Fatalf("key file = %+v, %v; want seq 6 with At(next, 3)", st, err)
+	if st, err := seal.LoadState(filepath.Join(dir, KeyFileName)); err != nil || st != (seal.State{Seq: 8, Key: seal.At(next, 4)}) {
+		t.Fatalf("key file = %+v, %v; want seq 8 with At(next, 4)", st, err)
 	}
 	s = mustOpen(t, Options{Dir: dir, Now: newClock().Now})
-	if b := mustAppend(t, s, event(5)); b.Seq != 6 {
-		t.Fatalf("seq after reopen = %d, want 6", b.Seq)
+	if b := mustAppend(t, s, event(5)); b.Seq != 8 {
+		t.Fatalf("seq after reopen = %d, want 8", b.Seq)
 	}
 	mustClose(t, s)
 }
@@ -605,8 +643,8 @@ func TestAppendRejectsInvalidJSONWithoutConsumingSeq(t *testing.T) {
 	if _, err := s.Append(Draft{Kind: entry.KindEvent, Raw: json.RawMessage(`{"broken":`)}); err == nil {
 		t.Fatal("expected an error for invalid JSON")
 	}
-	if b := mustAppend(t, s, event(2)); b.Seq != 2 {
-		t.Fatalf("seq after a rejected draft = %d, want 2", b.Seq)
+	if b := mustAppend(t, s, event(2)); b.Seq != 3 {
+		t.Fatalf("seq after a rejected draft = %d, want 3", b.Seq)
 	}
 	mustClose(t, s)
 	checkChain(t, readAll(t, dir), root)
@@ -619,7 +657,7 @@ func TestClosedStoreRefusesAppend(t *testing.T) {
 	if _, err := s.Append(event(1)); err == nil {
 		t.Fatal("Append after Close succeeded")
 	}
-	if err := s.Rekey(testRoot(3)); err == nil {
+	if err := s.Rekey(OfferNext(s, testRoot(3))); err == nil {
 		t.Fatal("Rekey after Close succeeded")
 	}
 	if err := s.Close(); err != nil {
@@ -691,7 +729,16 @@ func TestSyncErrorIsReported(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want the sync error", err)
 	}
-	if b.Seq != 1 {
+	// The header before it was written as well, and its sync error is the
+	// one reported: the entry is tried again.
+	if b.Seq != 0 {
+		t.Fatalf("body seq = %d with the header's sync failing", b.Seq)
+	}
+	b, err = s.Append(event(1))
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the sync error", err)
+	}
+	if b.Seq != 2 {
 		t.Fatalf("body seq = %d; a written but unsynced entry must still be returned", b.Seq)
 	}
 	if err := s.Close(); !errors.Is(err, boom) {
@@ -723,8 +770,8 @@ func TestReopenAfterEntryLargerThanScanChunk(t *testing.T) {
 	mustClose(t, s)
 
 	s = mustOpen(t, Options{Dir: dir, Now: newClock().Now})
-	if seq, hash, _ := s.Last(); seq != 2 || hash != wantHash {
-		t.Fatalf("Last() after reopen = %d %q, want 2 %q", seq, hash, wantHash)
+	if seq, hash, _ := s.Last(); seq != 3 || hash != wantHash {
+		t.Fatalf("Last() after reopen = %d %q, want 3 %q", seq, hash, wantHash)
 	}
 	mustAppend(t, s, event(3))
 	mustClose(t, s)
@@ -750,11 +797,11 @@ func TestFailedWriteLeavesSeqUnused(t *testing.T) {
 	if b.Seq != 0 {
 		t.Fatalf("failed Append returned seq %d, want a zero body", b.Seq)
 	}
-	if st := loadKey(t, dir); st.Seq != 2 {
+	if st := loadKey(t, dir); st.Seq != 3 {
 		t.Fatalf("key file advanced to seq %d after a failed write", st.Seq)
 	}
-	if b := mustAppend(t, s, event(2)); b.Seq != 2 {
-		t.Fatalf("seq after the failure = %d, want 2", b.Seq)
+	if b := mustAppend(t, s, event(2)); b.Seq != 3 {
+		t.Fatalf("seq after the failure = %d, want 3", b.Seq)
 	}
 	mustClose(t, s)
 	checkChain(t, readAll(t, dir), root)
@@ -767,22 +814,23 @@ func TestRekeyRightAfterDateRotation(t *testing.T) {
 	mustAppend(t, s, event(1))
 	clk.Advance(2 * time.Second)
 	next := testRoot(0x33)
-	if err := s.Rekey(next); err != nil {
+	if err := s.Rekey(OfferNext(s, next)); err != nil {
 		t.Fatal(err)
 	}
 	mustAppend(t, s, event(2))
 	mustClose(t, s)
 	recs := readAll(t, dir)
-	if len(recs) != 4 {
-		t.Fatalf("got %d records, want event, header, rekey, event", len(recs))
+	recs = afterHeader(t, recs)
+	if len(recs) != 5 {
+		t.Fatalf("got %d records after the first header, want event, header, rekey, header, event", len(recs))
 	}
-	if recs[1].Body.Kind != entry.KindSegmentHeader || recs[2].Body.Kind != entry.KindRekey {
-		t.Fatalf("kinds = %s %s", recs[1].Body.Kind, recs[2].Body.Kind)
+	if recs[1].Body.Kind != entry.KindSegmentHeader || recs[2].Body.Kind != entry.KindRekey || recs[3].Body.Kind != entry.KindSegmentHeader {
+		t.Fatalf("kinds = %s %s %s", recs[1].Body.Kind, recs[2].Body.Kind, recs[3].Body.Kind)
 	}
-	if string(recs[2].Body.Data) != `{"next_seq":4}` {
+	if want := `{"next_seq":5,"chain":{"ordinal":1,"start":5,"tag":"` + ChainTag(next, 1) + `"}}`; string(recs[2].Body.Data) != want {
 		t.Fatalf("rekey data = %s", recs[2].Body.Data)
 	}
-	if !recs[1].Line.MACOK(seal.At(root, 2)) || !recs[2].Line.MACOK(seal.At(root, 3)) || !recs[3].Line.MACOK(next) {
-		t.Fatal("MACs do not follow old chain then new root")
+	if !recs[1].Line.MACOK(seal.At(root, 3)) || !recs[2].Line.MACOK(seal.At(root, 4)) || !recs[3].Line.MACOK(seal.Start(next)) || !recs[4].Line.MACOK(seal.At(next, 2)) {
+		t.Fatal("MACs do not follow the old chain and then the new one")
 	}
 }

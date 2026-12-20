@@ -10,6 +10,8 @@ import (
 
 func SetRekeyStep(fn func(step int) error) { rekeyStep = fn }
 
+func SetRecoverFault(fn func() error) { recoverFault = fn }
+
 func SetProcessUID(fn func() int) { processUID = fn }
 
 func SetNextKeyOpenHook(fn func()) { nextKeyOpenHook = fn }

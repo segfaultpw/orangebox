@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -41,19 +43,17 @@ const (
 	// fork the chain.
 	LockFileName = "lock"
 	// RekeyPendingName is the file in the state directory where orangebox
-	// rekey leaves the next root key, in the key file format, for the
-	// daemon to take on SIGHUP.
+	// rekey leaves the next key chain for the daemon to take on SIGHUP: a
+	// store.ChainOffer, which holds the chain's seal start state and its
+	// tag. The chain's root key is not in it: the daemon never has one.
 	RekeyPendingName = "rekey.pending"
 	// RuleRekeyRejected is the critical finding recorded when the daemon
 	// does not use a pending key.
 	RuleRekeyRejected = "rekey-rejected"
-	// rekeyPendingMaxAge is far beyond the few seconds orangebox rekey waits
+	// RekeyPendingMaxAge is far beyond the few seconds orangebox rekey waits
 	// for the daemon to take a key. An older file was left by a rekey that
 	// died, so nobody was shown its key.
-	rekeyPendingMaxAge = 30 * time.Second
-	// pendingBytes is the size of the seal key file format of the pending
-	// key: a four byte magic, the seq and the key.
-	pendingBytes = 4 + 8 + int64(len(seal.Key{}))
+	RekeyPendingMaxAge = 30 * time.Second
 	// syncDelay matches the store's sync batching, so the newest entries
 	// reach the disk this soon after an append even when no more follow.
 	syncDelay = 100 * time.Millisecond
@@ -76,7 +76,8 @@ type Observer interface {
 // inject failures.
 type appender interface {
 	Append(store.Draft) (entry.Body, error)
-	Rekey(seal.Key) error
+	Rekey(store.ChainOffer) error
+	RecordPrune(store.PrunePlan) error
 	TakeNotes() []store.RecoveryNote
 	Sync() error
 	Close() error
@@ -107,8 +108,31 @@ type Daemon struct {
 	refusals throttle
 	syncErrs throttle
 
-	reqs  chan *request
-	conns sync.WaitGroup
+	// reqs carries the messages of at most smallMessage bytes to the
+	// pipeline and reqsLarge the larger ones; smallRun counts the small ones
+	// served since a large one, and ahead says the last was served ahead of
+	// the other sources, see serveAhead.
+	reqs, reqsLarge chan *request
+	smallRun        int
+	ahead           bool
+	conns           sync.WaitGroup
+	// readTimeout, when set, replaces the time a connection may take to
+	// send its message; tests set it. readErrs throttles the lines about
+	// connections that did not.
+	readTimeout time.Duration
+	readErrs    lockedThrottle
+	// ingest bounds the connections of each uid, whose cap is maxConns, and
+	// peerOf reads a connection's credentials; tests replace it. poke tells
+	// the pipeline that a connection was closed at the cap.
+	ingest   *connCap
+	inflight *byteBudget
+	maxConns atomic.Int64
+	peerOf   func(*net.UnixConn) (*entry.Peer, error)
+	poke     chan struct{}
+	// flood measures the event rate of each uid, and limitsDue says its
+	// findings or the connection cap's are to be looked at.
+	flood     *floodMeter
+	limitsDue bool
 	// obsQ holds the stored events waiting for the observers and obsOut
 	// carries their drafts back to the pipeline. drainLimit is how long a
 	// shutdown waits for them.
@@ -120,6 +144,7 @@ type Daemon struct {
 	skips map[string]*skips
 
 	alerting
+	upkeep
 }
 
 // throttle lets a repeated message through once per logEvery and counts
@@ -138,6 +163,18 @@ func (t *throttle) allow(now time.Time) (ok bool, held int) {
 	return true, held
 }
 
+// lockedThrottle is a throttle for more than one goroutine.
+type lockedThrottle struct {
+	mu sync.Mutex
+	t  throttle
+}
+
+func (l *lockedThrottle) allow(now time.Time) (ok bool, held int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.t.allow(now)
+}
+
 // New prepares a daemon; Run starts it.
 func New(cfg config.Config, configPath string) *Daemon {
 	d := &Daemon{
@@ -145,11 +182,18 @@ func New(cfg config.Config, configPath string) *Daemon {
 		configPath: configPath,
 		log:        log.New(os.Stderr, "orangeboxd: ", 0),
 		reqs:       make(chan *request),
+		reqsLarge:  make(chan *request),
+		ingest:     newConnCap(connsEvery),
+		inflight:   newByteBudget(inflightBytes),
+		peerOf:     peerCred,
+		poke:       make(chan struct{}, 1),
+		flood:      newFloodMeter(floodEvery),
 		obsQ:       newObsQueue(observeQueue, observeQueueBytes),
 		obsOut:     make(chan []store.Draft),
 		drainLimit: shutdownDrain,
 	}
 	d.msgMax.Store(int64(cfg.MessageMaxBytes))
+	d.maxConns.Store(int64(cfg.Flood.MaxConnsPerUID))
 	return d
 }
 
@@ -205,9 +249,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.wrap != nil {
 		d.st = d.wrap(st)
 	}
+	d.discardStalePending()
 	stopAlerts := d.startAlerts()
 	go d.runObservers()
 	d.startEntries(notes)
+	d.setMaxConns(d.cfg.Flood.MaxConnsPerUID)
+	stopUpkeep := d.startUpkeep()
 
 	d.conns.Add(2)
 	go d.serveIngest(ls.ingest)
@@ -216,8 +263,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	reason := d.loop(ctx, sigs)
 
 	ls.close()
+	stopUpkeep()
 	d.drain()
 	d.finishObservers(d.drainLimit)
+	d.limits(time.Now(), true)
 	stopAlerts()
 	d.appendData(entry.KindDaemonStop, struct {
 		Reason string `json:"reason"`
@@ -250,72 +299,185 @@ func lockState(dir string) (func(), error) {
 	return func() { _ = f.Close() }, nil
 }
 
+// pipeTimers are the timers of the pipeline's loop.
+type pipeTimers struct {
+	hb *time.Timer
+	// sync is armed, and armed set, while appended entries wait for a sync.
+	sync  *time.Timer
+	armed bool
+	// skip is armed, and telling set, while events that were not analysed
+	// wait to be told, see skipped.
+	skip    *time.Timer
+	telling bool
+	// lim is armed while a finding of the flood meter or the connection cap
+	// is held back for its minute.
+	lim *time.Timer
+}
+
+// neverWaits is closed: a receive from it returns at once.
+var neverWaits = func() <-chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}()
+
+func stopped(d time.Duration) *time.Timer {
+	t := time.NewTimer(d)
+	t.Stop()
+	return t
+}
+
 // loop serves requests, observer drafts, heartbeats, syncs and signals
 // until it is told to stop, and returns why.
+//
+// Each turn serves one thing. Small messages come first, see serveAhead;
+// every other turn goes to what else is waiting, so that a stream of
+// messages does not keep the findings of the observers, the syncs or a stop
+// signal from being served. A large message is written when nothing else
+// waits, or when its turn has come after smallPerLarge small ones.
 func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
-	hb := time.NewTimer(d.untilHeartbeat())
-	defer hb.Stop()
-	syncT := time.NewTimer(syncDelay)
-	syncT.Stop()
-	defer syncT.Stop()
-	armed := false
-	// skipT is armed while events that were not analysed wait to be told,
-	// see skipped.
-	skipT := time.NewTimer(skipEvery)
-	skipT.Stop()
-	defer skipT.Stop()
-	telling := false
+	t := &pipeTimers{hb: time.NewTimer(d.untilHeartbeat()), sync: stopped(syncDelay), skip: stopped(skipEvery), lim: stopped(time.Hour)}
+	defer func() {
+		for _, timer := range []*time.Timer{t.hb, t.sync, t.skip, t.lim} {
+			timer.Stop()
+		}
+	}()
 	for {
+		if !d.serveAhead() {
+			served, reason, stop := d.serveRest(ctx, sigs, t, false)
+			if !served && !stop && !d.serveSmall() {
+				_, reason, stop = d.serveRest(ctx, sigs, t, true)
+			}
+			if stop {
+				return reason
+			}
+		}
+		t.hb.Reset(d.untilHeartbeat())
+		if d.unsynced && !t.armed {
+			t.sync.Reset(syncDelay)
+			t.armed = true
+		}
+		if len(d.skips) > 0 && d.tellSkips(time.Now(), false) && !t.telling {
+			t.skip.Reset(skipEvery / 4)
+			t.telling = true
+		}
+		if d.limitsDue {
+			d.limitsDue = false
+			if next := d.limits(time.Now(), false); !next.IsZero() {
+				t.lim.Reset(time.Until(next))
+			}
+		}
+	}
+}
+
+// serveRest serves one of the sources other than the messages, if one is
+// ready, and reports whether it did. With wait set it waits for anything,
+// the messages included. stop says the daemon is to stop, for reason.
+func (d *Daemon) serveRest(ctx context.Context, sigs <-chan os.Signal, t *pipeTimers, wait bool) (served bool, reason string, stop bool) {
+	var (
+		small, large chan *request
+		idle         <-chan struct{}
+	)
+	if wait {
+		small, large = d.reqs, d.reqsLarge
+	} else {
+		// Nothing waits on a closed channel, so the select below returns
+		// at once when no other source is ready. When one is, the select
+		// may still take this case; the source is then served a turn later.
+		idle = neverWaits
+	}
+	select {
+	case <-idle:
+		return false, "", false
+	case r := <-small:
+		d.smallRun++
+		d.process(r)
+	case r := <-large:
+		d.smallRun = 0
+		d.process(r)
+	case drafts := <-d.obsOut:
+		d.appendAll(drafts)
+	case sd := <-d.side:
+		d.appendSide(sd)
+	case r := <-d.readings:
+		d.applySpace(r, 0)
+	case p := <-d.prunes:
+		d.recordPrune(p)
+	case <-d.poke:
+		d.limitsDue = true
+	case <-t.lim.C:
+		d.limitsDue = true
+	case <-t.skip.C:
+		t.telling = false
+	case <-t.hb.C:
+		if d.untilHeartbeat() <= 0 {
+			// The attempt counts even when the store refuses it, so a
+			// broken store gets one heartbeat attempt per interval and
+			// the timer never fires in a tight loop.
+			d.lastBeat = time.Now()
+			d.append(store.Draft{Kind: entry.KindHeartbeat})
+		}
+	case <-t.sync.C:
+		t.armed = false
+		d.unsynced = false
+		if err := d.st.Sync(); err != nil {
+			if ok, held := d.syncErrs.allow(time.Now()); ok {
+				d.log.Printf("sync log: %v%s", err, heldNote(held))
+			}
+		}
+		d.storeNotes()
+	case s := <-sigs:
+		if s != syscall.SIGHUP {
+			return true, s.String(), true
+		}
+		// The pending key is taken before the reload, so the config_load
+		// entries the reload writes are the first under the new key:
+		// orangebox rekey confirms the handover from one of them, and a
+		// configuration that fails to load cannot hold up the rekey.
+		d.takePendingKey()
+		d.reload()
+	case <-ctx.Done():
+		return true, ctx.Err().Error(), true
+	}
+	return true, "", false
+}
+
+// serveAhead serves one waiting message ahead of everything else the
+// pipeline waits on, and reports whether it did.
+//
+// Every other turn it takes a small message if one waits. A hook's event
+// that arrives while a large message is being written is therefore the
+// next message written: it waits behind one large append, not behind a
+// queue of them. Once smallPerLarge small messages have gone by, a large
+// one that waits is taken first, so a steady stream of small messages
+// cannot starve the large ones.
+func (d *Daemon) serveAhead() bool {
+	if d.smallRun >= smallPerLarge {
+		d.smallRun = 0
 		select {
-		case r := <-d.reqs:
+		case r := <-d.reqsLarge:
 			d.process(r)
-		case drafts := <-d.obsOut:
-			d.appendAll(drafts)
-		case sd := <-d.side:
-			d.appendSide(sd)
-		case <-skipT.C:
-			telling = false
-		case <-hb.C:
-			if d.untilHeartbeat() <= 0 {
-				// The attempt counts even when the store refuses it, so a
-				// broken store gets one heartbeat attempt per interval and
-				// the timer never fires in a tight loop.
-				d.lastBeat = time.Now()
-				d.append(store.Draft{Kind: entry.KindHeartbeat})
-			}
-		case <-syncT.C:
-			armed = false
-			d.unsynced = false
-			if err := d.st.Sync(); err != nil {
-				if ok, held := d.syncErrs.allow(time.Now()); ok {
-					d.log.Printf("sync log: %v%s", err, heldNote(held))
-				}
-			}
-			d.storeNotes()
-		case s := <-sigs:
-			if s == syscall.SIGHUP {
-				// The pending key is taken before the reload, so the
-				// config_load entries the reload writes are the first under
-				// the new key: orangebox rekey confirms the handover from
-				// one of them, and a configuration that fails to load cannot
-				// hold up the rekey.
-				d.takePendingKey()
-				d.reload()
-				break
-			}
-			return s.String()
-		case <-ctx.Done():
-			return ctx.Err().Error()
+			return true
+		default:
 		}
-		hb.Reset(d.untilHeartbeat())
-		if d.unsynced && !armed {
-			syncT.Reset(syncDelay)
-			armed = true
-		}
-		if len(d.skips) > 0 && d.tellSkips(time.Now(), false) && !telling {
-			skipT.Reset(skipEvery / 4)
-			telling = true
-		}
+	}
+	if d.ahead {
+		d.ahead = false
+		return false
+	}
+	d.ahead = d.serveSmall()
+	return d.ahead
+}
+
+// serveSmall serves a small message if one waits.
+func (d *Daemon) serveSmall() bool {
+	select {
+	case r := <-d.reqs:
+		d.smallRun++
+		d.process(r)
+		return true
+	default:
+		return false
 	}
 }
 
@@ -341,10 +503,13 @@ func (d *Daemon) drain() {
 		select {
 		case r := <-d.reqs:
 			d.process(r)
+		case r := <-d.reqsLarge:
+			d.process(r)
 		case drafts := <-d.obsOut:
 			d.appendAll(drafts)
 		case sd := <-d.side:
 			d.appendSide(sd)
+		case <-d.poke:
 		case <-done:
 			return
 		}
@@ -426,9 +591,9 @@ func (d *Daemon) takePendingKey() {
 		return
 	}
 	var fi fs.FileInfo
-	var st seal.State
+	var offer store.ChainOffer
 	if err == nil && li.Mode().IsRegular() {
-		fi, st, err = readPending(path)
+		fi, offer, err = readPending(path)
 	}
 	if pendingHook != nil {
 		pendingHook()
@@ -450,13 +615,14 @@ func (d *Daemon) takePendingKey() {
 		err = errors.New("it is not a regular file")
 	}
 	if err == nil {
-		err = checkPending(fi, st)
+		err = checkPending(fi)
 	}
 	if err != nil {
 		d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
 		return
 	}
-	err = d.st.Rekey(st.Key)
+	err = d.st.Rekey(offer)
+	offer.Start = seal.Key{}
 	switch {
 	case errors.Is(err, store.ErrRekeyNotStarted):
 		d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
@@ -513,37 +679,66 @@ func (d *Daemon) storeNotes() {
 	}
 }
 
+// pendingMax is the size of a pending key file.
+const pendingMax = int64(store.OfferSize)
+
+// discardStalePending removes, at start, a pending key file that is older
+// than orangebox rekey waits: the rekey that wrote it was killed before it
+// could withdraw it, nobody was shown its key, and left in place it would
+// hold the new chain's seal start state on disk until the next reload and
+// stand in the way of the next rekey. A younger file is left for the rekey
+// that may still be waiting on it.
+func (d *Daemon) discardStalePending() {
+	path := filepath.Join(d.cfg.StateDir, RekeyPendingName)
+	fi, err := os.Lstat(path)
+	if err != nil || fi.IsDir() {
+		return
+	}
+	age := time.Since(fi.ModTime())
+	if age <= RekeyPendingMaxAge {
+		return
+	}
+	if err := os.Remove(path); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			d.log.Printf("rekey: %s is left from a rekey that did not finish and could not be removed: %v", RekeyPendingName, err)
+		}
+		return
+	}
+	d.log.Printf("rekey: removed %s, left %s ago by an orangebox rekey that did not finish; its key was shown to nobody and was not used",
+		RekeyPendingName, age.Round(time.Second))
+}
+
 // readPending reads the pending key through one descriptor, opened without
 // following a link and without blocking on a FIFO, so what is checked is
 // what is read.
-func readPending(path string) (fs.FileInfo, seal.State, error) {
+func readPending(path string) (fs.FileInfo, store.ChainOffer, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // the pending key in the configured state directory
 	if err != nil {
-		return nil, seal.State{}, fmt.Errorf("it could not be opened: %w", err)
+		return nil, store.ChainOffer{}, fmt.Errorf("it could not be opened: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, seal.State{}, err
+		return nil, store.ChainOffer{}, err
 	}
 	if !fi.Mode().IsRegular() {
-		return fi, seal.State{}, errors.New("it is not a regular file")
+		return fi, store.ChainOffer{}, errors.New("it is not a regular file")
 	}
-	if fi.Size() != pendingBytes {
-		return fi, seal.State{}, fmt.Errorf("it is %d bytes, not %d", fi.Size(), pendingBytes)
+	if fi.Size() > pendingMax {
+		return fi, store.ChainOffer{}, fmt.Errorf("it is %d bytes, more than a key file of orangebox rekey has", fi.Size())
 	}
-	// The descriptor's own link in /proc reopens the same file whatever
-	// happens to its name.
-	st, err := seal.LoadState("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))) //nolint:gosec // descriptors fit in an int
+	data, err := io.ReadAll(io.LimitReader(f, pendingMax+1))
 	if err != nil {
-		return fi, seal.State{}, errors.New("it is not a valid key file")
+		return fi, store.ChainOffer{}, errors.New("it could not be read")
 	}
-	return fi, st, nil
+	offer, err := store.DecodeOffer(data)
+	clear(data)
+	return fi, offer, err
 }
 
-// checkPending confirms that the pending key is what orangebox rekey
-// writes: mode 0600, owned by the daemon's uid, recent, at seq 1.
-func checkPending(fi fs.FileInfo, st seal.State) error {
+// checkPending confirms that the pending key is a file orangebox rekey
+// writes: mode 0600, owned by the daemon's uid, recent.
+func checkPending(fi fs.FileInfo) error {
 	sys, ok := fi.Sys().(*syscall.Stat_t)
 	switch {
 	case fi.Mode().Perm() != 0o600:
@@ -554,11 +749,9 @@ func checkPending(fi fs.FileInfo, st seal.State) error {
 			owner = strconv.FormatUint(uint64(sys.Uid), 10)
 		}
 		return fmt.Errorf("it is owned by uid %s, not the daemon's uid %d", owner, processUID())
-	case time.Since(fi.ModTime()) > rekeyPendingMaxAge:
+	case time.Since(fi.ModTime()) > RekeyPendingMaxAge:
 		return fmt.Errorf("it was written %s ago, longer than orangebox rekey waits, so nobody was shown its key",
 			time.Since(fi.ModTime()).Round(time.Second))
-	case st.Seq != 1:
-		return fmt.Errorf("it does not hold a root key: it is at seq %d, not 1", st.Seq)
 	}
 	return nil
 }
@@ -582,6 +775,13 @@ func (d *Daemon) reloadConfig() {
 	next.StateDir, next.RunDir, next.RulesDir, next.SegmentMaxBytes = d.cfg.StateDir, d.cfg.RunDir, d.cfg.RulesDir, d.cfg.SegmentMaxBytes
 	d.cfg = next
 	d.msgMax.Store(int64(next.MessageMaxBytes))
+	d.setMaxConns(next.Flood.MaxConnsPerUID)
+	if d.retention.Swap(int64(next.RetentionDays)) != int64(next.RetentionDays) {
+		select {
+		case d.pruneNow <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // append stores dr. Failures are logged and never stop the daemon.
@@ -593,6 +793,7 @@ func (d *Daemon) append(dr store.Draft) (entry.Body, bool) {
 	}
 	d.lastAppend = time.Now()
 	d.unsynced = true
+	d.wrote(dr)
 	if dr.Kind == entry.KindFinding {
 		d.alert(b, dr.Data)
 	}
@@ -602,6 +803,7 @@ func (d *Daemon) append(dr store.Draft) (entry.Body, bool) {
 		}
 	}
 	d.storeNotes()
+	d.tellLost()
 	return b, true
 }
 
@@ -620,9 +822,15 @@ func (d *Daemon) appendData(k entry.Kind, v any) (entry.Body, bool) {
 	return d.append(store.Draft{Kind: k, Data: data})
 }
 
-// refused handles a draft the store could not write.
+// refused handles a draft the store could not write: it is counted, and
+// the count is recorded with the next entry the store takes, see tellLost.
+// The refused entry that tells the count is not counted itself.
 func (d *Daemon) refused(dr store.Draft, err error) {
-	if ok, held := d.refusals.allow(time.Now()); ok {
+	now := time.Now()
+	if dr.Kind != entry.KindRefused {
+		d.lost.add(dr.Kind, now)
+	}
+	if ok, held := d.refusals.allow(now); ok {
 		d.log.Printf("%s entry not stored: %v%s", dr.Kind, err, heldNote(held))
 	}
 }

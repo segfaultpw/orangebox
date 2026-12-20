@@ -39,23 +39,29 @@ type testLog struct {
 
 func newLog(t *testing.T, segmentMaxBytes int64) *testLog {
 	t.Helper()
-	return newLogAt(t, segmentMaxBytes, 1)
-}
-
-func newLogAt(t *testing.T, segmentMaxBytes int64, firstSeq uint64) *testLog {
-	t.Helper()
 	l := &testLog{
 		t:    t,
 		dir:  t.TempDir(),
 		root: testRoot(0x11),
 		clk:  &clock{t: time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)},
 	}
-	st := seal.State{Seq: firstSeq, Key: seal.At(l.root, firstSeq)}
-	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), st); err != nil {
+	if err := store.Seed(l.dir, l.root); err != nil {
 		t.Fatal(err)
 	}
 	l.open(segmentMaxBytes)
 	return l
+}
+
+// prunedAt is a log pruned up to first: its first entry is a segment
+// header at first, in the chain of root, and four more entries follow.
+func prunedAt(t *testing.T, root seal.Key, first uint64) *forged {
+	t.Helper()
+	f := forgeLog(t, first, seal.At(root, first))
+	f.add(entry.KindSegmentHeader, headerData(t, ref(root, 0, 1)))
+	for range 4 {
+		f.add(entry.KindHeartbeat, "")
+	}
+	return f
 }
 
 func (l *testLog) open(segmentMaxBytes int64) []store.RecoveryNote {
@@ -95,7 +101,7 @@ func (l *testLog) events(n int) []entry.Body {
 
 func (l *testLog) rekey(next seal.Key) {
 	l.t.Helper()
-	if err := l.s.Rekey(next); err != nil {
+	if err := l.s.Rekey(store.OfferNext(l.s, next)); err != nil {
 		l.t.Fatal(err)
 	}
 	l.clk.Advance(time.Second)
@@ -185,7 +191,7 @@ func TestCleanLogVerifies(t *testing.T) {
 
 func TestWithoutRootsSkipsMACs(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(5)
+	l.events(4)
 	l.close()
 	r := l.verify()
 	if r.MACChecked {
@@ -310,7 +316,9 @@ func TestPrunedPrefixVerifiesFromFirstPresentSeq(t *testing.T) {
 func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 	l := newLog(t, 0)
 	r2, r3 := testRoot(0x22), testRoot(0x33)
-	l.events(2)
+	// With the first segment's header and the header each new chain starts
+	// with, the rekey entries are at seq 3 and 7.
+	l.events(1)
 	l.rekey(r2)
 	l.events(2)
 	l.rekey(r3)
@@ -322,8 +330,8 @@ func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 		t.Fatalf("rekeyed log does not verify with every root: %+v", all)
 	}
 	assertMACsOK(t, all)
-	if !slices.Equal(all.Rekeys, []uint64{3, 6}) {
-		t.Fatalf("rekeys = %v, want [3 6]", all.Rekeys)
+	if !slices.Equal(all.Rekeys, []uint64{3, 7}) {
+		t.Fatalf("rekeys = %v, want [3 7]", all.Rekeys)
 	}
 
 	for _, tc := range []struct {
@@ -332,7 +340,7 @@ func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 		unchecked uint64
 	}{
 		{"first root only", []seal.Key{l.root}, 4},
-		{"first two roots", []seal.Key{l.root, r2}, 7},
+		{"first two roots", []seal.Key{l.root, r2}, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := l.verify(tc.roots...)
@@ -354,9 +362,9 @@ func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 			t.Fatalf("OK %v MACOK %v bad MACs %v unchecked from %d unused roots %v, want a failure with the middle chain unchecked from 4, nothing bad and the second root unused",
 				r.OK(), r.MACOK, r.BadMACs, r.MACUncheckedFrom, r.UnusedRoots)
 		}
-		want := []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 6, State: ChainUnchecked}, {Start: 7, End: 8, State: ChainVerified}}
+		want := []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 7, State: ChainUnchecked}, {Start: 8, End: 10, State: ChainVerified}}
 		if !slices.Equal(r.KeyChains, want) {
-			t.Fatalf("key chains = %+v, want %+v: the third root still checks 7 and 8", r.KeyChains, want)
+			t.Fatalf("key chains = %+v, want %+v: the third root still checks 8 to 10", r.KeyChains, want)
 		}
 		assertChainOK(t, r)
 	})
@@ -364,7 +372,7 @@ func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 
 func TestWrongRootLeavesTheChainUnchecked(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(4)
+	l.events(3)
 	l.close()
 	r := l.verify(testRoot(0x99))
 	if r.OK() || !r.MACChecked || !r.MACOK || r.BadMACCount != 0 || r.MACUncheckedFrom != 1 || !slices.Equal(r.UnusedRoots, []int{0}) {
@@ -421,7 +429,7 @@ func TestDefaultsApply(t *testing.T) {
 
 func TestKeyAheadRecoveryIsABreak(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(3)
+	l.events(2)
 	l.close()
 	if err := seal.SaveState(filepath.Join(l.dir, store.KeyFileName), seal.State{Seq: 7, Key: seal.At(l.root, 7)}); err != nil {
 		t.Fatal(err)
@@ -442,7 +450,7 @@ func TestKeyAheadRecoveryIsABreak(t *testing.T) {
 
 func TestDamagedTailIsReportedAsBreak(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(2)
+	l.events(1)
 	l.close()
 	segs, err := filepath.Glob(filepath.Join(l.dir, "*.jsonl"))
 	if err != nil || len(segs) != 1 {
@@ -493,11 +501,10 @@ func gapsEqual(a, b []Gap) bool {
 
 func TestHonestLogStartingAtLargeSeqVerifiesWithinBudget(t *testing.T) {
 	const first = 50001
-	l := newLogAt(t, 0, first)
-	l.events(5)
-	l.close()
+	l := prunedAt(t, testRoot(0x11), first)
+	root := testRoot(0x11)
 	for _, budget := range []uint64{first - 1, 0} {
-		r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: budget})
+		r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{root}, MaxRatchet: budget})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -506,7 +513,7 @@ func TestHonestLogStartingAtLargeSeqVerifiesWithinBudget(t *testing.T) {
 		}
 		assertMACsOK(t, r)
 	}
-	r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: first - 2})
+	r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{root}, MaxRatchet: first - 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -556,7 +563,7 @@ func TestMissingEntriesBehindUnreadableLineAreCounted(t *testing.T) {
 
 func TestSeqZeroEntryIsABreakNotABadMAC(t *testing.T) {
 	l := newLog(t, 0)
-	l.events(6)
+	l.events(5)
 	l.close()
 	path := filepath.Join(l.dir, "20261219-000000000001.jsonl")
 	raw, err := os.ReadFile(path)
@@ -679,7 +686,8 @@ func TestClockStepsAreListedUpToALimit(t *testing.T) {
 	if r.ClockStepCount != maxListed+5 || len(r.ClockSteps) != maxListed {
 		t.Fatalf("clock step count %d listed %d, want %d and %d", r.ClockStepCount, len(r.ClockSteps), maxListed+5, maxListed)
 	}
-	if r.ClockSteps[0].AfterSeq != 1 || r.ClockSteps[maxListed-1].AfterSeq != 2*maxListed-1 || len(r.Gaps) != 0 {
+	// The first segment's header is seq 1 and the first event seq 2.
+	if r.ClockSteps[0].AfterSeq != 2 || r.ClockSteps[maxListed-1].AfterSeq != 2*maxListed || len(r.Gaps) != 0 {
 		t.Fatalf("listed steps run from seq %d to %d with gaps %+v, want the first %d steps and no gaps",
 			r.ClockSteps[0].AfterSeq, r.ClockSteps[maxListed-1].AfterSeq, r.Gaps, maxListed)
 	}

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 func socketPath(t *testing.T) string {
@@ -136,8 +138,8 @@ func TestSendTimesOutWithinBudget(t *testing.T) {
 	if err == nil {
 		t.Fatal("Send succeeded without an ack")
 	}
-	if took > 600*time.Millisecond {
-		t.Fatalf("Send took %v, want under 600ms", took)
+	if bound := timingtest.Plus(t, 500*time.Millisecond, 100*time.Millisecond); took > bound {
+		t.Fatalf("Send took %v, want under %v", took, bound)
 	}
 	var ne net.Error
 	if !errors.As(err, &ne) || !ne.Timeout() {
@@ -152,8 +154,8 @@ func TestSendTimesOutWhenNothingAccepts(t *testing.T) {
 	if err := Send(path, "claude-code", []byte(strings.Repeat("x", 1<<20)), 300*time.Millisecond); err == nil {
 		t.Fatal("Send succeeded with no reader")
 	}
-	if took := time.Since(start); took > 400*time.Millisecond {
-		t.Fatalf("Send took %v with a 300ms budget", took)
+	if took, bound := time.Since(start), timingtest.Plus(t, 300*time.Millisecond, 100*time.Millisecond); took > bound {
+		t.Fatalf("Send took %v with a 300ms budget, bound %v", took, bound)
 	}
 }
 
@@ -163,8 +165,10 @@ func TestSendNoSocketReturnsErrorFast(t *testing.T) {
 	if err == nil {
 		t.Fatal("Send to a missing socket succeeded")
 	}
-	if took := time.Since(start); took > 50*time.Millisecond {
-		t.Fatalf("Send took %v to fail on a missing socket", took)
+	// Under the budget of 500ms, or the test cannot tell failing fast from
+	// waiting the budget out.
+	if took, bound := time.Since(start), timingtest.Below(t, 50*time.Millisecond, 500*time.Millisecond); took > bound {
+		t.Fatalf("Send took %v to fail on a missing socket, bound %v", took, bound)
 	}
 }
 
@@ -173,5 +177,106 @@ func TestSendZeroBudgetFails(t *testing.T) {
 	listen(t, path)
 	if err := Send(path, "claude-code", []byte(`{}`), 0); err == nil {
 		t.Fatal("Send with no budget succeeded")
+	}
+}
+
+// replies accepts len(replies) connections one after the other, reads each
+// to EOF, or not at all when its reply is "drop", and answers with its
+// reply; nil closes without an answer. It returns what each sent.
+func replies(t *testing.T, l *net.UnixListener, each ...[]byte) <-chan [][]byte {
+	t.Helper()
+	out := make(chan [][]byte, 1)
+	go func() {
+		var got [][]byte
+		for _, reply := range each {
+			c, err := l.Accept()
+			if err != nil {
+				break
+			}
+			if string(reply) == "drop" {
+				// Closed before anything is read, as the daemon closes a
+				// connection it has no place for.
+				_ = c.Close()
+				got = append(got, nil)
+				continue
+			}
+			msg, _ := io.ReadAll(c)
+			got = append(got, msg)
+			if reply != nil {
+				_, _ = c.Write(reply)
+			}
+			_ = c.Close()
+		}
+		out <- got
+	}()
+	return out
+}
+
+// TestSendTriesAgainOnceWhenClosedWithoutAnAck: the daemon closes a
+// connection it evicts or has no place for without an answer. The event is
+// then sent once more, within the same budget.
+func TestSendTriesAgainOnceWhenClosedWithoutAnAck(t *testing.T) {
+	raw := []byte(`{"hook_event_name":"Stop"}`)
+	want := string(Envelope("claude-code", raw))
+
+	for name, first := range map[string][]byte{"after it was read": nil, "before it was read": []byte("drop")} {
+		path := socketPath(t)
+		got := replies(t, listen(t, path), first, []byte{Ack})
+		if err := Send(path, "claude-code", raw, 2*time.Second); err != nil {
+			t.Fatalf("closed %s, then acked: %v", name, err)
+		}
+		if msgs := <-got; len(msgs) != 2 || string(msgs[1]) != want {
+			t.Fatalf("closed %s: the daemon got %q", name, msgs)
+		}
+	}
+
+	// A second close is the end of it.
+	path := socketPath(t)
+	got := replies(t, listen(t, path), nil, nil, []byte{Ack})
+	err := Send(path, "claude-code", raw, 2*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "closed the connection without an ack") {
+		t.Fatalf("closed twice: %v", err)
+	}
+	// The third connection is never made.
+	select {
+	case msgs := <-got:
+		t.Fatalf("a third try was made: %q", msgs)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// A wrong reply is not tried again: something else answers there.
+	path = socketPath(t)
+	got = replies(t, listen(t, path), []byte{0x15}, []byte{Ack})
+	if err := Send(path, "claude-code", raw, 2*time.Second); err == nil || !strings.Contains(err.Error(), "unexpected reply byte") {
+		t.Fatalf("wrong reply: %v", err)
+	}
+	select {
+	case msgs := <-got:
+		t.Fatalf("tried again after a wrong reply: %q", msgs)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// The second try has what is left of the budget, not a new one.
+	path = socketPath(t)
+	l := listen(t, path)
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = io.ReadAll(c)
+		time.Sleep(150 * time.Millisecond)
+		_ = c.Close()
+		// The second connection is accepted and never answered.
+		if c, err = l.Accept(); err == nil {
+			_, _ = io.ReadAll(c)
+			time.Sleep(2 * time.Second)
+			_ = c.Close()
+		}
+	}()
+	start := time.Now()
+	err = Send(path, "claude-code", raw, 300*time.Millisecond)
+	if took := time.Since(start); err == nil || took < 250*time.Millisecond || took > 600*time.Millisecond {
+		t.Fatalf("two tries in a budget of 300ms took %v: %v", took, err)
 	}
 }

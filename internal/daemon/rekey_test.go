@@ -16,6 +16,7 @@ import (
 
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/leaktest"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
 	"github.com/segfaultpw/orangebox/internal/verify"
@@ -23,18 +24,29 @@ import (
 
 func (e *env) pendingPath() string { return filepath.Join(e.cfg.StateDir, RekeyPendingName) }
 
-// writePending leaves a next root key for the daemon, as orangebox rekey
-// does, and returns it.
+// writePending leaves a next key chain for the daemon, as orangebox rekey
+// does, and returns its root key, which is in no file.
 func (e *env) writePending() seal.Key {
 	e.t.Helper()
 	k, err := seal.NewRoot()
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if err := seal.SaveState(e.pendingPath(), seal.State{Seq: 1, Key: k}); err != nil {
+	if err := os.WriteFile(e.pendingPath(), e.offer(k).Encode(), 0o600); err != nil {
 		e.t.Fatal(err)
 	}
 	return k
+}
+
+// offer is the offer orangebox rekey makes for the root key k, from the
+// log as it is now.
+func (e *env) offer(k seal.Key) store.ChainOffer {
+	e.t.Helper()
+	chains, _, err := store.Chains(e.cfg.StateDir)
+	if err != nil || len(chains) == 0 {
+		e.t.Fatalf("chains of the log: %v %v", chains, err)
+	}
+	return store.OfferChain(k, chains[len(chains)-1].Ordinal+1)
 }
 
 func (e *env) assertNoPending() {
@@ -74,14 +86,21 @@ func TestSIGHUPTakesPendingKeyBeforeReloading(t *testing.T) {
 	if data.NextSeq != rk.Body.Seq+1 {
 		t.Fatalf("rekey %d names next_seq %d", rk.Body.Seq, data.NextSeq)
 	}
-	// Both config_load entries of the reload follow the rekey, so the first
-	// of them is the first entry under the new key.
+	// The new chain starts at once with the header of a segment of its
+	// own, sealed with the chain's seal start state, and both config_load
+	// entries of the reload follow it.
 	first := recs[rk.Body.Seq]
-	if first.Body.Seq != data.NextSeq || first.Body.Kind != entry.KindConfigLoad || load.Body.Seq != data.NextSeq+1 {
+	if first.Body.Seq != data.NextSeq || first.Body.Kind != entry.KindSegmentHeader || first.Segment == rk.Segment ||
+		recs[rk.Body.Seq+1].Body.Kind != entry.KindConfigLoad || load.Body.Seq != data.NextSeq+2 {
 		t.Fatalf("entries after the rekey at %d: %v", rk.Body.Seq, kinds(recs[rk.Body.Seq:]))
 	}
-	if !first.Line.MACOK(next) {
-		t.Fatal("the first entry after the rekey is not sealed with the pending key")
+	if !first.Line.MACOK(seal.Start(next)) || first.Line.MACOK(next) {
+		t.Fatal("the first entry after the rekey is not sealed with the seal start state of the pending chain")
+	}
+	// With that entry written the key file is past the start state, and
+	// the daemon never had the root.
+	if st, err := seal.LoadState(filepath.Join(e.cfg.StateDir, store.KeyFileName)); err != nil || st.Key == seal.Start(next) || st.Key == next {
+		t.Fatalf("key file after the rekey: seq %d, %v", st.Seq, err)
 	}
 
 	r.sendEvent(bashHook(t, "pwd"))
@@ -122,7 +141,7 @@ func TestSIGHUPRejectsBadPendingKey(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			message: "it is 9 bytes, not 44",
+			message: "it is not a key file of orangebox rekey",
 		},
 		"wrong size": {
 			prepare: func(e *env) {
@@ -138,7 +157,7 @@ func TestSIGHUPRejectsBadPendingKey(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			message: "it is 45 bytes, not 44",
+			message: fmt.Sprintf("it is %d bytes, more than a key file of orangebox rekey has", store.OfferSize+1),
 		},
 		"bad magic": {
 			prepare: func(e *env) {
@@ -146,7 +165,7 @@ func TestSIGHUPRejectsBadPendingKey(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			message: "it is not a valid key file",
+			message: "it is not a key file of orangebox rekey",
 		},
 		"wrong mode": {
 			prepare: func(e *env) {
@@ -163,22 +182,41 @@ func TestSIGHUPRejectsBadPendingKey(t *testing.T) {
 			},
 			message: fmt.Sprintf("it is owned by uid %d, not the daemon's uid %d", os.Geteuid(), os.Geteuid()+1),
 		},
-		"not a root key": {
+		"a key state": {
 			prepare: func(e *env) {
 				k, err := seal.NewRoot()
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := seal.SaveState(e.pendingPath(), seal.State{Seq: 7, Key: k}); err != nil {
+				if err := seal.SaveState(e.pendingPath(), seal.State{Seq: 1, Key: k}); err != nil {
 					t.Fatal(err)
 				}
 			},
-			message: "it does not hold a root key: it is at seq 7, not 1",
+			message: "it is not a key file of orangebox rekey",
+		},
+		"a tag cut short": {
+			prepare: func(e *env) {
+				enc := e.offer(testKey(t)).Encode()
+				if err := os.WriteFile(e.pendingPath(), enc[:len(enc)-1], 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			message: fmt.Sprintf("it is %d bytes, and a key file of orangebox rekey is %d", store.OfferSize-1, store.OfferSize),
+		},
+		"for another chain": {
+			prepare: func(e *env) {
+				o := e.offer(testKey(t))
+				o.Ordinal++
+				if err := os.WriteFile(e.pendingPath(), o.Encode(), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			message: "the rekey was not started: the key was prepared for chain 2, and the next chain of this log is chain 1",
 		},
 		"left behind": {
 			prepare: func(e *env) {
 				e.writePending()
-				old := time.Now().Add(-2 * rekeyPendingMaxAge)
+				old := time.Now().Add(-2 * RekeyPendingMaxAge)
 				if err := os.Chtimes(e.pendingPath(), old, old); err != nil {
 					t.Fatal(err)
 				}
@@ -354,7 +392,7 @@ func TestRekeyTheStoreDidNotStartIsRejected(t *testing.T) {
 
 // Rekey fails without writing anything in the mode "refuse-rekey", as a
 // store does that cannot append.
-func (f *faultyStore) Rekey(k seal.Key) error {
+func (f *faultyStore) Rekey(k store.ChainOffer) error {
 	f.mu.Lock()
 	mode := f.mode
 	f.mu.Unlock()
@@ -462,6 +500,21 @@ func TestRekeyCrashOrders(t *testing.T) {
 			r.reload()
 			s := lastOfKind(t, r.records(), entry.KindRekey).Body.Seq
 			r.stop()
+			// The daemon was handed the seal start state and the tag, and
+			// neither its files nor its log hold a root key or a tag key,
+			// now or at the later steps.
+			secrets := append(leaktest.Of("first", e.root), leaktest.Of("new", next)...)
+			noLeak := func(when string, r *running) {
+				t.Helper()
+				found, err := leaktest.InDir(e.cfg.StateDir, secrets...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if found = append(found, leaktest.In("the daemon's log", []byte(r.logs.String()), secrets...)...); len(found) > 0 {
+					t.Fatalf("%s:\n%s", when, strings.Join(found, "\n"))
+				}
+			}
+			noLeak("after the rekey", r)
 
 			last := s
 			if !c.keepEntry {
@@ -471,13 +524,15 @@ func TestRekeyCrashOrders(t *testing.T) {
 			if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: s, Key: seal.At(e.root, s)}); err != nil {
 				t.Fatal(err)
 			}
-			if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.NextKeyFileName), seal.State{Seq: s + 1, Key: next}); err != nil {
+			if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.NextKeyFileName), seal.State{Seq: s + 1, Key: seal.Start(next)}); err != nil {
 				t.Fatal(err)
 			}
 
+			noLeak("in the state the crash left", r)
 			r = e.startDetecting()
 			r.sendEvent(bashHook(t, "pwd"))
 			r.stop()
+			noLeak("after the start that followed the crash", r)
 			var notes []detect.Finding
 			for _, f := range findings(t, r.records()) {
 				switch f.Rule {
@@ -514,23 +569,105 @@ func TestRekeyCrashOrders(t *testing.T) {
 	}
 }
 
-// keepThrough cuts the only segment after the entry with seq last.
+// keepThrough cuts the log after the entry with seq last: the lines after
+// it go, and a segment that held only such lines goes whole.
 func keepThrough(t *testing.T, e *env, last uint64) {
 	t.Helper()
-	seg := onlySegment(t, e.cfg.StateDir)
-	data, err := os.ReadFile(seg)
+	segs, err := store.ListSegments(e.cfg.StateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.SplitAfter(string(data), "\n")
-	var keep strings.Builder
-	for _, rec := range e.records() {
-		if rec.Body.Seq > last {
-			break
+	for _, sg := range segs {
+		path := filepath.Join(e.cfg.StateDir, sg.Name)
+		if sg.First > last {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			continue
 		}
-		keep.WriteString(lines[rec.Body.Seq-1])
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.SplitAfter(string(data), "\n")
+		keep := min(uint64(len(lines)), last-sg.First+1)
+		if err := os.WriteFile(path, []byte(strings.Join(lines[:keep], "")), 0o640); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.WriteFile(seg, []byte(keep.String()), 0o640); err != nil {
+}
+
+func testKey(t *testing.T) seal.Key {
+	t.Helper()
+	k, err := seal.NewRoot()
+	if err != nil {
 		t.Fatal(err)
 	}
+	return k
+}
+
+// TestStalePendingKeyIsDiscardedAtStart: a rekey that was killed leaves its
+// pending file, with the seal start state of a chain nobody was shown the
+// key of. The daemon removes it when it starts, without waiting for a
+// reload, and uses none of it. A file young enough to belong to a rekey
+// that is still waiting is left alone.
+func TestStalePendingKeyIsDiscardedAtStart(t *testing.T) {
+	t.Run("older than a rekey waits", func(t *testing.T) {
+		e := newEnv(t)
+		r := e.start()
+		r.send("claude-code", fixture(t, "stop"))
+		r.stop()
+		e.writePending()
+		old := time.Now().Add(-RekeyPendingMaxAge - 15*time.Second)
+		if err := os.Chtimes(e.pendingPath(), old, old); err != nil {
+			t.Fatal(err)
+		}
+		r = e.start()
+		e.assertNoPending()
+		r.send("claude-code", fixture(t, "stop"))
+		r.stop()
+		if !strings.Contains(r.logs.String(), "rekey: removed rekey.pending, left 45s ago by an orangebox rekey that did not finish; its key was shown to nobody and was not used") {
+			t.Fatalf("log: %s", r.logs.String())
+		}
+		recs := r.records()
+		if n := len(ofKind(recs, entry.KindRekey)); n != 0 {
+			t.Fatalf("%d rekey entries: the stale key was used", n)
+		}
+		if got := findingsOf(t, recs, RuleRekeyRejected); len(got) != 0 {
+			t.Fatalf("findings %+v", got)
+		}
+		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+		if err != nil || !rep.OK() {
+			t.Fatalf("verify: %+v %v", rep, err)
+		}
+	})
+	t.Run("of a rekey that may still wait", func(t *testing.T) {
+		e := newEnv(t)
+		r := e.start()
+		r.stop()
+		next := e.writePending()
+		r = e.startDetecting()
+		if _, err := os.Lstat(e.pendingPath()); err != nil {
+			t.Fatalf("the young pending file: %v", err)
+		}
+		r.reload()
+		r.stop()
+		if n := len(ofKind(r.records(), entry.KindRekey)); n != 1 {
+			t.Fatalf("%d rekey entries, want the one of the reload", n)
+		}
+		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root, next}})
+		if err != nil || !rep.OK() || len(rep.UnusedRoots) != 0 {
+			t.Fatalf("verify: %+v %v", rep, err)
+		}
+	})
+}
+
+func ofKind(recs []store.Record, k entry.Kind) []store.Record {
+	var out []store.Record
+	for _, r := range recs {
+		if r.Body.Kind == k {
+			out = append(out, r)
+		}
+	}
+	return out
 }

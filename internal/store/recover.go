@@ -3,7 +3,6 @@ package store
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -41,6 +40,9 @@ const (
 	// RuleRekeyAbandoned: a rekey stopped before its entry was written; the
 	// old chain stays in force.
 	RuleRekeyAbandoned = "rekey-abandoned"
+	// RuleChainsLost: the log no longer names its key chains, at every
+	// start in that state. Such a log does not verify.
+	RuleChainsLost = "log-chains-lost"
 	// RuleRekeyIncomplete: NextKeyFileName is not a file Rekey wrote and
 	// was neither used nor removed, or it could not be removed, or the key
 	// of a rekey entry is missing.
@@ -59,12 +61,11 @@ var processUID = os.Geteuid
 // report. A key ahead of the log is kept, leaving a visible seq gap. An
 // unusable last entry leaves its segment untouched and the log continues in a
 // new segment whose first entry has an empty prev.
-func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
+func (s *Store) recover(st seal.State) (notes []RecoveryNote, err error) {
 	segs, err := listSegments(s.dir)
 	if err != nil {
 		return nil, err
 	}
-	var notes []RecoveryNote
 	for len(segs) > 0 {
 		last := segs[len(segs)-1]
 		cut, size, err := s.trimTornTail(last.name)
@@ -89,11 +90,26 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 		segs = segs[:len(segs)-1]
 	}
 
-	st, rekeyNotes, err := s.recoverRekey(segs, st)
+	st, lost, rekeyNotes, err := s.recoverRekey(segs, st)
 	if err != nil {
 		return nil, err
 	}
 	notes = append(notes, rekeyNotes...)
+	var lastRekey uint64
+	if s.chains, lastRekey, err = chainsOf(s.dir, segs, st.Seq == 1, lost); err != nil {
+		return nil, err
+	}
+	s.accountRekey = lost != 0
+	if s.chains == nil {
+		notes = append(notes, RecoveryNote{Rule: RuleChainsLost, Message: s.chainsLost(len(segs) == 0, st.Seq)})
+	}
+	// Only a start that succeeds writes the header: a failing Open leaves
+	// the log as it found it.
+	defer func() {
+		if err == nil {
+			s.startChain(lastRekey)
+		}
+	}()
 
 	s.state = st
 	if len(segs) == 0 {
@@ -138,7 +154,7 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 			return nil, err
 		}
 		if problem != "" {
-			if err := s.setState(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
+			if err := s.advance(seal.State{Seq: next, Key: seal.Advance(st.Key, next-st.Seq)}); err != nil {
 				return nil, err
 			}
 			notes = append(notes, RecoveryNote{
@@ -148,7 +164,7 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 			})
 			break
 		}
-		if err := s.setState(seal.State{Seq: next, Key: key}); err != nil {
+		if err := s.advance(seal.State{Seq: next, Key: key}); err != nil {
 			return nil, err
 		}
 		notes = append(notes, RecoveryNote{
@@ -157,8 +173,17 @@ func (s *Store) recover(st seal.State) ([]RecoveryNote, error) {
 				entries(next-st.Seq), st.Seq, s.lastSeq, next),
 		})
 	}
+	if recoverFault != nil {
+		if err := recoverFault(); err != nil {
+			return nil, err
+		}
+	}
 	return notes, nil
 }
+
+// recoverFault is nil except in tests, which return an error from it to
+// make a start fail after the log was read.
+var recoverFault func() error
 
 // recoverCorrupt continues after an unusable last entry. The newest segment
 // is left as it is and the next Append starts a new segment, whose header
@@ -179,7 +204,7 @@ func (s *Store) recoverCorrupt(segs []segment, st seal.State, problem string, no
 		return notes, nil
 	}
 	next := known + 1
-	if err := s.setState(seal.State{Seq: next, Key: seal.At(st.Key, next-st.Seq+1)}); err != nil {
+	if err := s.advance(seal.State{Seq: next, Key: seal.Advance(st.Key, next-st.Seq)}); err != nil {
 		return nil, err
 	}
 	return append(notes, RecoveryNote{
@@ -233,9 +258,8 @@ func highestKnownSeq(dir string, segs []segment) (uint64, error) {
 // recording goes on with the current key, and what needs a person is a
 // critical note. That holds for a side file that cannot be removed too: the
 // store then retries on later appends, as it does after a Rekey whose
-// removal failed.
-func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []RecoveryNote, error) {
-	var notes []RecoveryNote
+// removal failed. lost is the seq of a rekey entry whose key is gone, or 0.
+func (s *Store) recoverRekey(segs []segment, st seal.State) (_ seal.State, lost uint64, notes []RecoveryNote, _ error) {
 	incomplete := func(format string, args ...any) {
 		notes = append(notes, RecoveryNote{Rule: RuleRekeyIncomplete, Message: fmt.Sprintf(format, args...)})
 	}
@@ -258,7 +282,7 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []Recov
 	// chain the key file does not hold yet.
 	pending, havePending, err := newestRekeyFrom(s.dir, segs, st.Seq)
 	if err != nil {
-		return st, nil, err
+		return st, 0, nil, err
 	}
 	side := s.inspectNextKey()
 	switch side.kind {
@@ -278,7 +302,7 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []Recov
 		found := false
 		if side.st.Seq >= 2 {
 			if found, err = hasRekeyAt(s.dir, segs, side.st.Seq-1); err != nil {
-				return st, nil, err
+				return st, 0, nil, err
 			}
 		}
 		switch {
@@ -287,7 +311,7 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []Recov
 			// is: only the removal was missing.
 			if !onChain(s.dir, segs, st, side.st) {
 				if err := s.setState(side.st); err != nil {
-					return st, nil, err
+					return st, 0, nil, err
 				}
 				st = side.st
 			}
@@ -320,8 +344,9 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (seal.State, []Recov
 			Message: fmt.Sprintf("a rekey entry is on record at seq %d but its key file is missing: the rekey did not take effect and the previous key seals the entries after it; a key orangebox rekey printed for it verifies nothing, so run orangebox rekey again",
 				pending),
 		})
+		lost = pending
 	}
-	return st, notes, nil
+	return st, lost, notes, nil
 }
 
 // retryRemoval puts the store into the state Rekey leaves after a failed
@@ -344,7 +369,7 @@ func onChain(dir string, segs []segment, st, first seal.State) bool {
 	if !ok || st.Seq > last+1 {
 		return false
 	}
-	return st.Key == seal.At(first.Key, st.Seq-first.Seq+1)
+	return st.Key == seal.Advance(first.Key, st.Seq-first.Seq)
 }
 
 // nextKeyOpenHook is nil except in tests, which set it to act between the
@@ -480,10 +505,8 @@ func isHandover(rec Record) bool {
 	if rec.Body.Kind != entry.KindRekey || !rec.Line.HashOK() {
 		return false
 	}
-	var data struct {
-		NextSeq uint64 `json:"next_seq"`
-	}
-	return json.Unmarshal(rec.Body.Data, &data) == nil && data.NextSeq == rec.Body.Seq+1
+	data, err := ParseRekey(rec.Body.Data)
+	return err == nil && data.NextSeq == rec.Body.Seq+1
 }
 
 // hasRekeyAt reports whether the log holds a rekey entry at seq that hands
@@ -664,4 +687,33 @@ func entries(n uint64) string {
 		return "1 entry"
 	}
 	return fmt.Sprintf("%d entries", n)
+}
+
+// chainsLost is the message of the note for a log that does not name its
+// key chains.
+func (s *Store) chainsLost(empty bool, seq uint64) string {
+	why := "no segment header that names a key chain is left in the log"
+	switch {
+	case empty && seq == 1:
+		why = ChainFileName + ", in which orangebox init names the first key chain, is missing or is not what init writes"
+	case empty:
+		why = fmt.Sprintf("the key file is at seq %d and the log has no entries", seq)
+	}
+	return why + ", so the log does not name its key chains: its segment headers from here on name none, and orangebox verify fails on it whatever is recorded. " +
+		"Recording goes on. The way out is a new log: move this state directory aside and run orangebox init"
+}
+
+// startChain writes the header of a new segment when the log ends with a
+// rekey entry that took effect: the rekey was interrupted before the new
+// chain's first entry, and until that entry is written the key file holds
+// the chain's seal start state. A failure leaves the rotation owed to the
+// next entry.
+func (s *Store) startChain(lastRekey uint64) {
+	if s.seg == nil || lastRekey == 0 || lastRekey != s.lastSeq || s.accountRekey || s.state.Seq != s.lastSeq+1 {
+		return
+	}
+	s.rotate = true
+	if s.prepare(s.now()) == nil {
+		_ = s.Sync()
+	}
 }

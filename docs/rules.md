@@ -158,8 +158,15 @@ described above. Rules marked "Cannot be suppressed" ignore suppressions.
 | `rekey-rejected` | critical | A key left by orangebox rekey was not a file rekey writes, or could not be taken, so it was not used; the current key stays in force. |
 | `rekey-completed` | low | A rekey whose entry was written but whose last steps were interrupted or failed was finished, at start or by the running daemon's retry; the new key seals the entries after it. |
 | `rekey-abandoned` | low | A rekey interrupted before its entry was written was undone at start, or its temporary key file, which could not be removed then, was removed later; the old key stays in force. |
+| `log-chains-lost` | critical | At start the log does not name its key chains, because its segments or its first header are gone; it cannot verify, and the way out is a new log. |
 | `rekey-incomplete` | critical | A rekey did not finish: at start its temporary key file could not be used or removed, or a rekey entry's key is missing; while running its entry could not be synced, the key file could not be switched or the temporary key file could not be removed. The message says what needs a person. |
 | `alert-subscribers-full` | high | A subscriber to the alert stream was refused because its uid, or the stream, had no slot left; the desktop notifier may be shut out. |
+| `intake-flood` | critical | One uid kept sending events faster than flood.events_per_second for flood.sustain_seconds; every event is still recorded. |
+| `intake-conns-full` | high | One uid had flood.max_conns_per_uid connections open to the ingest socket, and its oldest silent ones, or new ones, were closed; an event on a closed connection is not recorded unless it is sent again. |
+| `intake-bytes-full` | high | One uid had its budget of large message bytes in memory, and connections of it with a large message were closed unread; their messages were not recorded. |
+| `storage-low` | critical | Free space fell below the storage floor; until it is back, event entries are stored without their raw event. |
+| `storage-recovered` | info | Free space is back above the storage floor and event entries store their raw event again. |
+| `retention-stalled` | medium | Retention stopped at a segment whose age cannot be told; segments older than retention_days stay until it has been looked at. |
 <!-- end of rule table -->
 
 ## Your own rules
