@@ -1,7 +1,6 @@
 package detect
 
 import (
-	"encoding/json"
 	"path"
 	"sort"
 	"strings"
@@ -52,22 +51,38 @@ func (w *walk) runs(cs *catState, v *view) {
 		switch {
 		case checksOnly(v, b):
 		case runsStdin(v.c):
-			w.ran(cs, v, cs.expandWord(stdinFile(v.c)), "runs, from its standard input,", lang, false)
+			file := cs.expandWord(stdinFile(v.c))
+			if srcs := catFiles(file); srcs != nil {
+				for _, src := range srcs {
+					w.ran(cs, v, src, "runs, through a substitution,", lang, false)
+				}
+				break
+			}
+			w.ran(cs, v, file, "runs, from its standard input,", lang, false)
 		default:
+			// sh -c "$(cat a.sh)" runs a.sh, as bash <(cat a.sh) does.
+			if x, ok, _ := shellScript(words(v.args)); ok && shells[b] {
+				for _, src := range catFiles(x.val) {
+					w.ran(cs, v, src, "runs, through a substitution,", lang, false)
+				}
+			}
 			refs := interpreterRefs(v, b)
 			if len(refs) == 0 {
 				break
 			}
-			// bash <(cat a.sh) runs a.sh.
-			if inner, ok := strings.CutPrefix(refs[0].path, "<("); ok {
-				if f := strings.Fields(strings.TrimSuffix(inner, ")")); len(f) > 1 && f[0] == "cat" {
-					for _, src := range f[1:min(len(f), 1+maxWriters)] {
-						w.ran(cs, v, src, "runs, through a substitution,", lang, false)
-					}
+			if srcs := catFiles(refs[0].path); srcs != nil {
+				for _, src := range srcs {
+					w.ran(cs, v, src, "runs, through a substitution,", lang, false)
 				}
 				break
 			}
 			w.ran(cs, v, refs[0].path, "runs", lang, false)
+		}
+	case b == "eval":
+		for _, a := range v.args {
+			for _, src := range catFiles(a) {
+				w.ran(cs, v, src, "runs, through a substitution,", LangShell, false)
+			}
 		}
 	case b == "make" || b == "gmake":
 		opts, _ := scanArgs(v.args, makeSpec)
@@ -103,12 +118,22 @@ func (w *walk) runs(cs *catState, v *view) {
 				w.ran(cs, v, o.val, b+" build runs the steps of", langDocker, false)
 			}
 		}
-		// Without -f the Dockerfile of the context directory is built.
-		if ctx := ops[len(ops)-1]; !named && len(ops) > at+1 && len(ss.names["Dockerfile"]) > 0 {
+		// Without -f the Dockerfile of the context directory is built;
+		// compose names services, and builds in the working directory.
+		ctx := "."
+		if len(ops) > at+1 && ops[0] != "compose" {
+			ctx = ops[len(ops)-1]
+		}
+		if (len(ops) > at+1 || ops[0] == "compose") && !named && len(ss.names["Dockerfile"]) > 0 {
 			w.ran(cs, v, joinDir(ctx, "Dockerfile"), b+" build runs the steps of", langDocker, false)
 		}
-	case b == "ssh":
-		w.ran(cs, v, sshConfigFile(v.args), "ssh runs the commands configured in", langSSH, false)
+	case b == "ssh" || b == "scp" || b == "sftp":
+		file := sshConfigFile(v.args)
+		// Without -F the user's own configuration is read.
+		if file == "" && len(ss.names["config"]) > 0 {
+			file = "~/.ssh/config"
+		}
+		w.ran(cs, v, file, b+" runs the commands configured in", langSSH, false)
 	case b == "crontab":
 		opts, ops := scanArgs(v.args, optSpec{short: "u", long: set("--user")})
 		if len(ops) > 0 && ops[0] != "-" && !hasOpt(opts, "-l", "-r", "-e", "-V", "--help") {
@@ -133,6 +158,14 @@ func (w *walk) runs(cs *catState, v *view) {
 				}
 			}
 			break
+		}
+	}
+	// GIT_SSH_COMMAND='ssh -F file' has git run ssh so.
+	for _, a := range v.c.Assigns {
+		if val, ok := strings.CutPrefix(a, "GIT_SSH_COMMAND="); ok {
+			if f := strings.Fields(val); len(f) > 1 {
+				w.ran(cs, v, sshConfigFile(f[1:]), "ssh runs the commands configured in", langSSH, false)
+			}
 		}
 	}
 	if strings.IndexByte(v.name, '/') >= 0 {
@@ -355,7 +388,7 @@ var gitRunsHooks = set("commit", "merge", "push", "pull", "checkout", "switch", 
 // core.hooksPath names, and for a command that runs hooks those of
 // .git/hooks or of the directory its -c core.hooksPath= names.
 func (w *walk) hooks(cs *catState, v *view, ss *session) {
-	if len(ss.hooks) == 0 && ss.dirs == 0 {
+	if len(ss.hooks) == 0 {
 		return
 	}
 	dir, how := hooksPath(v.args), "git is told to run the hook"
@@ -371,24 +404,11 @@ func (w *walk) hooks(cs *catState, v *view, ss *session) {
 			}
 		}
 	}
-	key := fileKey(cs.cwd, dir)
-	switch {
-	case key == "":
-	case ss.hooks[key] > 0:
-		for _, name := range gitHooks {
-			if t := ss.get(key + "/" + name); t != nil && t.alias == "" {
-				w.raise(t, v, joinDir(dir, name), how, "", false)
-			}
-		}
-	case !fullKey(key):
-		for _, name := range gitHooks {
-			w.ran(cs, v, joinDir(dir, name), how, "", false)
-		}
-	case ss.dirs > 0:
-		// No hook was written there; the directory may be another name of
-		// one that has them, or lie in a download.
-		for _, name := range gitHooks[:4] {
-			w.ran(cs, v, joinDir(dir, name), how, "", false)
+	// Only a hook that was written counts: a file tracked for itself,
+	// not one that would lie in a downloaded directory.
+	for _, name := range gitHooks {
+		if t := w.lookup(fileKey(cs.cwd, joinDir(dir, name))); t != nil && !t.dir {
+			w.raise(t, v, joinDir(dir, name), how, "", false)
 		}
 	}
 }
@@ -450,14 +470,17 @@ var unitDirs = func() []string {
 	return out
 }()
 
-// units raises the session rules for the units systemctl enables, starts
-// or links: a unit file given by path, or one written this session to a
-// directory systemd loads units from, with or without --user.
+// units raises the session rules for the units systemctl enables, starts,
+// restarts or links: a unit file given by path, or one written this
+// session to a directory systemd loads units from, with or without
+// --user, together with its drop-in files and the service a timer,
+// socket or path unit starts.
 func (w *walk) units(cs *catState, v *view) {
 	_, ops := scanArgs(v.args, systemctlSpec)
-	if len(ops) < 2 || ops[0] != "enable" && ops[0] != "start" && ops[0] != "link" {
+	if len(ops) < 2 || !unitVerbs[ops[0]] {
 		return
 	}
+	ss := w.session()
 	how := "systemctl " + ops[0] + " puts into effect the unit"
 	for _, u := range ops[1:] {
 		if strings.IndexByte(u, '/') >= 0 {
@@ -471,21 +494,55 @@ func (w *walk) units(cs *catState, v *view) {
 			u += ".service"
 		}
 		names := []string{u}
+		dot := strings.LastIndexByte(u, '.')
+		// A timer, socket or path unit starts the service of its name.
+		if suffix := u[dot:]; suffix == ".timer" || suffix == ".socket" || suffix == ".path" {
+			names = append(names, u[:dot]+".service")
+		}
 		// An instance such as backup@home.service is run from the template
 		// backup@.service.
-		if at := strings.IndexByte(u, '@'); at >= 0 {
-			if dot := strings.LastIndexByte(u, '.'); dot > at+1 {
-				names = append(names, u[:at+1]+u[dot:])
-			}
+		if at := strings.IndexByte(u, '@'); at >= 0 && dot > at+1 {
+			names = append(names, u[:at+1]+u[dot:])
 		}
 		for _, name := range names {
 			for _, dir := range unitDirs {
 				if t := w.lookup(dir + "/" + name); t != nil {
 					w.raise(t, v, dir+"/"+name, how, langUnit, true)
 				}
+				// The files of NAME.d change what the unit runs.
+				for _, t := range ss.dropins[dir+"/"+name+".d"] {
+					w.raise(t, v, t.key, how, langUnit, true)
+				}
 			}
 		}
 	}
+}
+
+// unitVerbs are the systemctl commands that put a unit into effect.
+var unitVerbs = set("enable", "start", "link", "restart", "reload-or-restart", "try-restart", "reenable")
+
+// catFiles is the files whose text a word stands for: <(cat FILE...),
+// $(cat FILE...), the same in backticks, and $(< FILE).
+func catFiles(word string) []string {
+	var inner string
+	switch {
+	case strings.HasPrefix(word, "<(") && strings.HasSuffix(word, ")"), strings.HasPrefix(word, "$(") && strings.HasSuffix(word, ")"):
+		inner = word[2 : len(word)-1]
+	case len(word) > 1 && word[0] == '`' && word[len(word)-1] == '`':
+		inner = word[1 : len(word)-1]
+	default:
+		return nil
+	}
+	f := strings.Fields(inner)
+	switch {
+	case len(f) > 1 && f[0] == "cat":
+		return f[1:min(len(f), 1+maxWriters)]
+	case len(f) == 2 && f[0] == "<":
+		return f[1:]
+	case len(f) == 1 && len(f[0]) > 1 && f[0][0] == '<':
+		return []string{f[0][1:]}
+	}
+	return nil
 }
 
 // ran raises the session rules when the file p, read in cs.cwd, is one
@@ -517,7 +574,7 @@ func (w *walk) resolve(k string, hops int) *tracked {
 		t = w.byName(ss, k, false)
 	}
 	switch {
-	case t == nil:
+	case t == nil, t.made:
 	case t.alias != "":
 		return w.resolve(t.alias, hops+1)
 	default:
@@ -536,7 +593,7 @@ func (w *walk) resolve(k string, hops int) *tracked {
 			t = w.byName(ss, k[:i], true)
 		}
 		switch {
-		case t == nil:
+		case t == nil, t.made:
 		case t.alias != "":
 			if r := w.resolve(t.alias+k[i:], hops+1); r != nil {
 				return r
@@ -556,12 +613,12 @@ func (w *walk) byName(ss *session, k string, dirs bool) *tracked {
 	var best *tracked
 	rank := Info
 	for _, c := range ss.names[baseName(k)] {
-		if !nameMatch(c.key, k) || dirs && !c.dir && c.alias == "" {
+		if c.made || !nameMatch(c.key, k) || dirs && !c.dir && c.alias == "" {
 			continue
 		}
 		r := Info
 		if c.alias == "" && !c.dir {
-			found, gaps := w.read(c, "")
+			found, gaps := w.read(c, "", 0)
 			r = severityOf(found, c.gaps|gaps, c.decoded)
 		}
 		if c.downloaded {
@@ -592,11 +649,8 @@ func (w *walk) raise(t *tracked, v *view, p, how, lang string, unit bool) {
 	}
 	if t.downloaded && (!t.reported || w.inspect) {
 		from := ", which an earlier command of the session downloaded; its content is not known"
-		switch {
-		case t.dir && t.dlSev == Low:
-			from = ", in a repository that an earlier command of the session cloned; told once for the clone"
-		case t.dir:
-			from = ", in a directory that an earlier command of the session downloaded; its content is not known"
+		if t.dir {
+			from = ", in a directory that an earlier command of the session cloned or downloaded; told once for the directory"
 		}
 		w.hit(ruleExecutesDownloadedFile, t.dlSev, how+" "+p+from, t, v)
 		t.reported = t.reported || !w.inspect
@@ -604,7 +658,7 @@ func (w *walk) raise(t *tracked, v *view, p, how, lang string, unit bool) {
 	if t.dir {
 		return
 	}
-	found, gaps := w.read(t, lang)
+	found, gaps := w.read(t, lang, 0)
 	gaps |= t.gaps
 	switch sev := severityOf(found, gaps, t.decoded); {
 	case sev >= Medium:
@@ -650,6 +704,9 @@ func describe(found []stored, gaps gap, decoded bool) string {
 	if gaps&gapEvicted != 0 {
 		sb.WriteString("; the content was only partly analysed, its text is no longer kept")
 	}
+	if gaps&gapLong != 0 {
+		sb.WriteString("; the content was only partly analysed, its text was too long to keep and was read as shell text")
+	}
 	return sb.String()
 }
 
@@ -687,59 +744,117 @@ func (w *walk) hit(rule string, sev Severity, msg string, t *tracked, v *view) {
 	}
 }
 
-// contentKey names one analysis: a text read as a language, with or
-// without the tracked files it runs followed.
+// contentKey names one analysis: a text read as a language.
 type contentKey struct {
 	lang, text string
-	deep       bool
+}
+
+// analysed is the result of one analysis.
+type analysed struct {
+	found    []stored
+	includes []string
 }
 
 // read is the findings of t read as lang, empty for what its path and
-// first line say, and what could not be read of it now. A reading is
-// made once and kept with the file. Without its text a file has only the
-// findings of the reading made when the text was dropped.
-func (w *walk) read(t *tracked, lang string) ([]stored, gap) {
-	if lang == "" || lang == t.lang || !t.hasText {
-		if t.done || !t.hasText {
-			return t.found, 0
-		}
+// first line say, and what of it could not be read that way now.
+//
+// The reading a file's path and first line call for is made when the
+// file is written, and is never less than what running it as a program
+// raises. A reading by another consumer is made when the file is first
+// used so, from its text; a file whose text is not kept is then read by
+// the reading of its whole text as shell text made when the text was
+// dropped, and marked. The files a consumer's file includes are read
+// with it, as the same consumer's, to maxIncludeDepth.
+func (w *walk) read(t *tracked, lang string, depth int) ([]stored, gap) {
+	if lang == "" {
 		lang = t.lang
-	} else {
-		for _, r := range t.readings {
-			if r.lang == lang {
-				return r.found, 0
-			}
-		}
 	}
-	// A file that runs itself is read once.
-	if t.busy {
+	own := lang == t.lang
+	if t.alias != "" || t.dir || t.busy {
 		return nil, 0
 	}
+	var found []stored
+	var includes []string
+	var gaps gap
+	switch {
+	case own && (t.done || !t.hasText):
+		found, includes = t.found, t.includes
+	case !t.hasText && consumed(lang):
+		// Its text is gone: the reading of the whole as shell text stands
+		// for every consumer's.
+		found, gaps = t.found, gapLong
+		if t.hasWhole {
+			found = t.whole
+		}
+		if t.gaps&gapEvicted != 0 {
+			gaps = 0
+		}
+	case !t.hasText:
+		found = t.found
+	default:
+		cached := false
+		for _, r := range t.readings {
+			if !own && r.lang == lang {
+				found, includes, cached = r.found, r.includes, true
+			}
+		}
+		if cached {
+			break
+		}
+		kind := capUse
+		switch {
+		case own && t.always:
+			kind = capAlways
+		case own && len(t.seqs) > 0 && t.seqs[len(t.seqs)-1] == w.seq:
+			kind = capWrite
+		}
+		t.busy = true
+		a, g := w.analyse(lang, t.text, kind, true)
+		t.busy = false
+		if g&gapUnread != 0 {
+			// Nothing less than what the file was found to hold when it
+			// was written; another event may have the room to read it.
+			if t.done {
+				return t.found, g
+			}
+			return nil, g
+		}
+		before := t.size()
+		if own {
+			t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|g
+		} else if len(t.readings) < maxNames {
+			t.readings = append(t.readings, reading{lang, a.found, a.includes})
+		}
+		found, includes, gaps = a.found, a.includes, g
+		if t.el != nil && w.ss != nil && w.ss.files[t.key] == t {
+			w.s.resize(w.ss, t.size()-before)
+			w.fit()
+		}
+	}
+	if len(includes) == 0 || depth >= maxIncludeDepth {
+		return found, gaps
+	}
+	// An included file may have changed since: it is read each time.
 	t.busy = true
-	found, gaps := w.analyse(lang, t.text, false, true)
+	for _, inc := range includes {
+		dir := parentKey(t.key)
+		if lang == langSSH {
+			dir = "~/.ssh"
+		}
+		if it := w.lookup(fileKey(dir, inc)); it != nil && it != t {
+			more, g := w.read(it, lang, depth+1)
+			found, gaps = addStored(append([]stored(nil), found...), more), gaps|g|it.gaps
+		}
+	}
 	t.busy = false
-	if gaps&gapUnread != 0 {
-		// Another event may have the room to read it.
-		return nil, gaps
-	}
-	before := t.size()
-	if lang == t.lang {
-		t.found, t.done, t.gaps = found, true, t.gaps|gaps
-	} else if len(t.readings) < maxNames {
-		t.readings = append(t.readings, reading{lang, found})
-	}
-	if t.el != nil && w.ss != nil && w.ss.files[t.key] == t {
-		w.s.resize(w.ss, t.size()-before)
-		w.fit()
-	}
 	return found, gaps
 }
 
 // analyse returns the findings of text read as lang, and what of it was
 // not read: text past maxContentBytes is read at its two ends, and past
-// the event's allowance not at all unless always is set. deep follows the
-// tracked files the text runs.
-func (w *walk) analyse(lang, text string, always, deep bool) ([]stored, gap) {
+// the event's allowance of kind not at all. deep follows the tracked
+// files the text runs.
+func (w *walk) analyse(lang, text string, kind capKind, deep bool) (analysed, gap) {
 	var gaps gap
 	if len(text) > maxContentBytes {
 		head, tail := headBytes, len(text)-tailBytes
@@ -752,75 +867,80 @@ func (w *walk) analyse(lang, text string, always, deep bool) ([]stored, gap) {
 		text, gaps = text[:head]+"\n"+text[tail:], gapCut
 	}
 	if strings.TrimSpace(text) == "" {
-		return nil, gaps
+		return analysed{}, gaps
 	}
-	k := contentKey{lang, text, deep}
+	k := contentKey{lang, text}
 	if got, ok := w.caps.contents[k]; ok {
 		return got, gaps
 	}
-	if !always && (len(w.caps.contents) >= maxEventContents || w.caps.read+len(text) > maxContentBytes) {
-		return nil, gaps | gapUnread
+	c := w.caps
+	switch kind {
+	case capWrite:
+		if c.written >= maxEventContents || c.read+len(text) > maxContentBytes {
+			return analysed{}, gaps | gapUnread
+		}
+		c.written, c.read = c.written+1, c.read+len(text)
+	case capUse:
+		if c.used >= maxEventContents || c.usedBytes+len(text) > maxContentBytes {
+			return analysed{}, gaps | gapUnread
+		}
+		c.used, c.usedBytes = c.used+1, c.usedBytes+len(text)
 	}
-	w.caps.read += len(text)
-	fs, shell := w.analysis(lang, text)
-	found := keepFindings(fs)
-	if deep {
-		found = addStored(found, w.calls(shell))
+	a := w.analysis(lang, text, deep)
+	if c.contents == nil {
+		c.contents = map[contentKey]analysed{}
 	}
-	if w.caps.contents == nil {
-		w.caps.contents = map[contentKey][]stored{}
-	}
-	w.caps.contents[k] = found
-	return found, gaps
+	c.contents[k] = a
+	return a, gaps
 }
 
-// analysis runs the analysis of one text as lang, and returns with the
-// findings the shell commands found in it. A panic in it is the event's
-// analysis-error, and is kept for the file too: content that cannot be
-// analysed is not content that was found clean.
-func (w *walk) analysis(lang, text string) (out []Finding, shell string) {
+// shellFound is the findings of text analysed as a shell script, with,
+// when deep is set, what running the tracked files it runs would raise.
+func (w *walk) shellFound(text string, deep bool) []stored {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	found := keepFindings(w.analyze(text))
+	if deep {
+		found = addStored(found, w.calls(text))
+	}
+	return found
+}
+
+// analysis runs the analysis of one text as lang. A panic in it is the
+// event's analysis-error, and is kept for the file too: content that
+// cannot be analysed is not content that was found clean.
+func (w *walk) analysis(lang, text string, deep bool) (a analysed) {
 	if !w.raw {
 		defer func() {
 			if p := recover(); p != nil {
 				w.fail("written content", p)
-				out = []Finding{*w.caps.failed}
+				a = analysed{found: keepFindings([]Finding{*w.caps.failed})}
 			}
 		}()
 	}
-	switch lang {
-	case LangShell:
-		return w.analyze(text), text
-	case langCron:
-		shell = strings.Join(cronCommands(text), "\n")
-	case langSSH:
-		shell = strings.Join(sshCommands(text), "\n")
-	case langUnit:
-		shell = strings.Join(unitCommands(text), "\n")
-	case langMake:
-		shell = strings.Join(makeCommands(text), "\n")
-	case langDocker:
-		shell = strings.Join(dockerCommands(text), "\n")
+	switch {
+	case lang == LangShell:
+		a.found = w.shellFound(text, deep)
+	case consumed(lang):
+		c := commandsOf(lang, text)
+		a.includes = c.includes
+		a.found = addStored(w.shellFound(strings.Join(c.cmds, "\n"), deep), wholeOf(w.shellFound(text, false)))
 	default:
-		out = programText(text, lang, w.s.ind, w.raw)
-		shell = strings.Join(shellOuts(text, lang), "\n")
+		a.found = addStored(keepFindings(programText(text, lang, w.s.ind, w.raw)), w.shellFound(strings.Join(shellOuts(text, lang), "\n"), deep))
 	}
-	if strings.TrimSpace(shell) == "" {
-		return out, ""
-	}
-	return append(out, w.analyze(shell)...), shell
+	return a
 }
 
-// programText applies the rules that read text in any language to
-// content that is no shell script: the indicator, path, hook setting and
-// reverse shell text rules, and the hidden character and random token
-// rules.
-func programText(text, lang string, ind *indicators, raw bool) []Finding {
-	l := Layer{Via: ViaOriginal, Text: text, Parent: -1, Lang: lang}
-	out := structural(l, Script{})
-	if raw {
-		return append(out, categoryRaw(l, Script{})...)
+// whole is the reading of the text of t as shell text, for when the
+// text is dropped: the one already made, if the file is read as shell or
+// as a consumer's file, and otherwise one made now.
+func (w *walk) whole(lang, text string, found []stored, kind capKind) ([]stored, gap) {
+	if lang == LangShell || consumed(lang) {
+		return wholeOf(found), 0
 	}
-	return append(out, categoryWith(l, Script{}, ind)...)
+	a, gaps := w.analyse(LangShell, text, kind, false)
+	return wholeOf(a.found), gaps &^ gapCut
 }
 
 // calls reads shell text of a file for the tracked files it runs, and
@@ -841,303 +961,4 @@ func (w *walk) calls(shell string) []stored {
 		}
 	}
 	return out
-}
-
-// lines calls fn with each line of text, a line ending in a backslash
-// taken together with the next when joined is set.
-func lines(text string, joined bool, fn func(line string)) {
-	for len(text) > 0 {
-		end := 0
-		for {
-			nl := strings.IndexByte(text[end:], '\n')
-			if nl < 0 {
-				end = len(text)
-				break
-			}
-			end += nl + 1
-			if !joined || end < 2 || text[end-2] != '\\' {
-				break
-			}
-		}
-		fn(strings.TrimRight(text[:end], "\n"))
-		text = text[end:]
-	}
-}
-
-// cutFields is s without its first n blank-separated fields.
-func cutFields(s string, n int) string {
-	for ; n > 0; n-- {
-		s = strings.TrimLeft(s, " \t")
-		i := strings.IndexAny(s, " \t")
-		if i < 0 {
-			return ""
-		}
-		s = s[i:]
-	}
-	return strings.TrimLeft(s, " \t")
-}
-
-// cronCommands is the commands of a crontab: each line without its five
-// schedule fields, or without its @reboot kind of word. Comments and
-// variable assignments are no commands.
-func cronCommands(text string) []string {
-	var out []string
-	lines(text, false, func(l string) {
-		l = strings.TrimSpace(l)
-		if l == "" || l[0] == '#' {
-			return
-		}
-		if eq := strings.IndexByte(l, '='); eq > 0 && l[0] != '@' && isAssignment(strings.TrimSpace(l[:eq])+"=") {
-			return
-		}
-		n := 5
-		if l[0] == '@' {
-			n = 1
-		}
-		if cmd := cutFields(l, n); cmd != "" {
-			out = append(out, cmd)
-		}
-	})
-	return out
-}
-
-// sshCommands is the commands an ssh configuration has ssh run on this
-// machine: the values of ProxyCommand, LocalCommand and KnownHostsCommand
-// and the command of Match exec. Every other line names no command.
-func sshCommands(text string) []string {
-	var out []string
-	lines(text, false, func(l string) {
-		l = strings.TrimSpace(l)
-		n := 0
-		for n < len(l) && isAlnum(l[n]) {
-			n++
-		}
-		val := strings.TrimSpace(strings.TrimPrefix(strings.TrimLeft(l[n:], " \t"), "="))
-		switch strings.ToLower(l[:n]) {
-		case "proxycommand", "localcommand", "knownhostscommand":
-			if len(val) > 1 && val[0] == '"' && val[len(val)-1] == '"' {
-				val = val[1 : len(val)-1]
-			}
-			if val != "" && !strings.EqualFold(val, "none") {
-				out = append(out, val)
-			}
-		case "match":
-			for rest := val; rest != ""; {
-				var word string
-				word, rest, _ = strings.Cut(strings.TrimLeft(rest, " \t"), " ")
-				if !strings.EqualFold(word, "exec") {
-					continue
-				}
-				rest = strings.TrimLeft(rest, " \t")
-				if cmd, _, ok := stringLiteral(rest, 0); ok {
-					out = append(out, cmd)
-				} else if cmd, _, _ := strings.Cut(rest, " "); cmd != "" {
-					out = append(out, cmd)
-				}
-				return
-			}
-		}
-	})
-	return out
-}
-
-// unitCommands is the commands of a systemd unit: the values of its Exec
-// lines, without the prefixes that change how the command is run.
-func unitCommands(text string) []string {
-	var out []string
-	lines(text, true, func(l string) {
-		key, val, ok := strings.Cut(l, "=")
-		if !ok || !strings.HasPrefix(strings.TrimSpace(key), "Exec") {
-			return
-		}
-		if cmd := strings.TrimLeft(val, " \t-@+!:"); cmd != "" {
-			out = append(out, cmd)
-		}
-	})
-	return out
-}
-
-// makeVars turns what make expands before the shell sees a recipe into
-// something the shell can read: $$ is the shell's $, and an automatic
-// variable is a word.
-var makeVars = strings.NewReplacer("$$", "$", "$@", "_", "$<", "_", "$^", "_", "$?", "_", "$*", "_", "$+", "_", "$|", "_", "$%", "_")
-
-// makeCommands is the recipe lines of a Makefile, without the prefixes
-// that change how make runs them.
-func makeCommands(text string) []string {
-	var out []string
-	lines(text, true, func(l string) {
-		if l == "" || l[0] != '\t' {
-			return
-		}
-		if cmd := strings.TrimLeft(l, "\t @-+"); cmd != "" {
-			out = append(out, makeVars.Replace(cmd))
-		}
-	})
-	return out
-}
-
-// dockerCommands is the commands of a Dockerfile's RUN steps: the text of
-// the shell form, and the words of the exec form.
-func dockerCommands(text string) []string {
-	var out []string
-	lines(text, true, func(l string) {
-		l = strings.TrimSpace(l)
-		if len(l) < 4 || !strings.EqualFold(l[:3], "RUN") || !isSpace(l[3]) {
-			return
-		}
-		cmd := strings.TrimSpace(l[4:])
-		for strings.HasPrefix(cmd, "--") {
-			cmd = cutFields(cmd, 1)
-		}
-		var argv []string
-		if strings.HasPrefix(cmd, "[") && json.Unmarshal([]byte(cmd), &argv) == nil {
-			for i, a := range argv {
-				argv[i] = requote(a)
-			}
-			cmd = strings.Join(argv, " ")
-		}
-		if cmd != "" {
-			out = append(out, cmd)
-		}
-	})
-	return out
-}
-
-// shellCalls are the functions that hand their argument to a shell, or
-// run it as a command, in python, node, perl, ruby and php.
-var shellCalls = set(
-	"system", "popen", "exec", "execSync", "spawn", "spawnSync", "execFile", "execFileSync", "shell_exec", "passthru",
-	"proc_open", "Popen", "check_call", "check_output", "getoutput", "getstatusoutput", "run", "call",
-)
-
-// maxShellOuts bounds the commands read out of one program text.
-const maxShellOuts = 64
-
-// shellOuts is the commands a program in lang hands to a shell, as far
-// as they are strings written out: the argument of a call such as
-// os.system, subprocess.run or execSync, as one string or as a list of
-// words, of which the one after -c is the command; and in perl, ruby and
-// php what stands between backticks or after system and exec.
-func shellOuts(text, lang string) []string {
-	var out []string
-	add := func(cmd string) {
-		if strings.TrimSpace(cmd) != "" && len(cmd) <= maxFileText && len(out) < maxShellOuts {
-			out = append(out, cmd)
-		}
-	}
-	subprocess := strings.Contains(text, "subprocess")
-	for i := 0; i < len(text) && len(out) < maxShellOuts; i++ {
-		switch text[i] {
-		case '\'', '"':
-			// A string that is no argument of such a call is passed over,
-			// so that a call named inside it is not read as one. A quote
-			// whose string would run over a line is no string.
-			if _, next, ok := stringLiteral(text, i); ok && (strings.IndexByte(text[i:next], '\n') < 0 || strings.HasPrefix(text[i:], text[i:i+1]+text[i:i+1])) {
-				i = next - 1
-			}
-			continue
-		case '(':
-		default:
-			continue
-		}
-		start := i
-		for start > 0 && i-start < 24 && isWordByte(text[start-1]) {
-			start--
-		}
-		name := text[start:i]
-		if !shellCalls[name] || (name == "run" || name == "call") && !subprocess {
-			continue
-		}
-		first, next, ok := stringLiteral(text, i+1)
-		words, after := literalList(text, i+1)
-		switch {
-		case ok:
-			// spawn('sh', ['-c', 'the command']).
-			if k := skipBlanks(text, next); k < len(text) && text[k] == ',' {
-				if rest, end := literalList(text, k+1); len(rest) > 0 {
-					add(commandOf(append([]string{first}, rest...)))
-					i = max(i, end-1)
-					continue
-				}
-			}
-			add(first)
-			i = max(i, next-1)
-		case len(words) > 0:
-			add(commandOf(words))
-			i = max(i, after-1)
-		}
-	}
-	if lang != LangPerl && lang != langRuby && lang != langPHP {
-		return out
-	}
-	for i := 0; i < len(text) && len(out) < maxShellOuts; {
-		open := strings.IndexByte(text[i:], '`')
-		if open < 0 {
-			break
-		}
-		i += open + 1
-		end := strings.IndexAny(text[i:], "`\n")
-		if end < 0 {
-			break
-		}
-		if text[i+end] == '`' {
-			add(text[i : i+end])
-		}
-		i += end + 1
-	}
-	for _, name := range []string{"system", "exec"} {
-		for i := 0; i < len(text) && len(out) < maxShellOuts; {
-			at := strings.Index(text[i:], name+" ")
-			if at < 0 {
-				break
-			}
-			i += at + len(name) + 1
-			if cmd, next, ok := stringLiteral(text, i); ok {
-				add(cmd)
-				i = next
-			}
-		}
-	}
-	return out
-}
-
-// literalList reads a list of quoted strings in brackets that starts at
-// s[i], after blanks, and returns them with the index past the last one
-// read. It stops at the first element that is no string.
-func literalList(s string, i int) ([]string, int) {
-	i = skipBlanks(s, i)
-	if i >= len(s) || s[i] != '[' {
-		return nil, i
-	}
-	i++
-	var out []string
-	for len(out) < maxShellOuts {
-		lit, next, ok := stringLiteral(s, i)
-		if !ok {
-			break
-		}
-		out = append(out, lit)
-		i = skipBlanks(s, next)
-		if i >= len(s) || s[i] != ',' {
-			break
-		}
-		i++
-	}
-	return out, i
-}
-
-// commandOf is the command a list of words runs: the word after -c when
-// a shell is given one, and otherwise the words as a command line.
-func commandOf(words []string) string {
-	for i, w := range words[:len(words)-1] {
-		if w == "-c" {
-			return words[i+1]
-		}
-	}
-	quoted := make([]string, len(words))
-	for i, w := range words {
-		quoted[i] = requote(w)
-	}
-	return strings.Join(quoted, " ")
 }

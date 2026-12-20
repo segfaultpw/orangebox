@@ -6,24 +6,6 @@ import (
 	"github.com/segfaultpw/orangebox/internal/event"
 )
 
-// Readings of a file's text beyond the languages of a Layer: programs in
-// a language Unwrap has no layer kind for, and the formats whose commands
-// another program runs.
-const (
-	langRuby = "ruby"
-	langPHP  = "php"
-	// langOther is any other text: it gets the text rules only.
-	langOther = "other"
-	// The commands of a crontab, of an ssh configuration, of a systemd
-	// unit's Exec lines, of a Makefile's recipes and of a Dockerfile's RUN
-	// steps, each read as shell.
-	langCron   = "crontab"
-	langSSH    = "ssh config"
-	langUnit   = "unit"
-	langMake   = "makefile"
-	langDocker = "dockerfile"
-)
-
 // unitSuffixes are the file name endings of systemd units that run
 // commands.
 var unitSuffixes = set(".service", ".socket", ".timer", ".mount", ".path", ".swap")
@@ -299,22 +281,35 @@ func joinLines(text, more string) string {
 }
 
 // setText records that the file t, written as the path p, now holds
-// text, all of it known. Text that fits is kept and read when the file is
-// used; longer text is analysed now and not kept. always is set for the
-// one content of a Write or Edit, see maxEventContents; stamp says the
-// event wrote the text, and did not only put known texts together.
+// text, all of it known. Its reading as what the path and first line say
+// is made when the event has been read, or at once for text too long to
+// keep, which is then read as shell text as well, see whole. always is
+// set for the one content of a Write or Edit, see maxEventContents; stamp
+// says the event wrote the text, and did not only put known texts
+// together. The text kept is a copy: it is often part of a command.
 func (w *walk) setText(t *tracked, p, text string, always, stamp bool) {
 	if w.inspect {
 		return
 	}
 	t.lang = scriptLanguage(p, text)
-	t.text, t.hasText, t.found, t.done, t.readings = "", false, nil, false, nil
+	t.text, t.hasText, t.found, t.includes, t.done, t.readings, t.whole, t.hasWhole = "", false, nil, nil, false, nil, nil, false
 	t.gaps &^= gapUnread | gapCut
+	t.always = always
+	kind := capWrite
+	if always {
+		kind = capAlways
+	}
 	if len(text) <= maxFileText {
-		t.text, t.hasText = text, true
+		t.text, t.hasText = strings.Clone(text), true
+		w.caps.dirty = append(w.caps.dirty, t)
 	} else {
-		found, gaps := w.analyse(t.lang, text, always, true)
-		t.found, t.done, t.gaps = found, true, t.gaps|gaps
+		a, gaps := w.analyse(t.lang, text, kind, true)
+		t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|gaps
+		if gaps&gapUnread == 0 {
+			var g gap
+			t.whole, g = w.whole(t.lang, text, a.found, kind)
+			t.hasWhole = g&gapUnread == 0
+		}
 	}
 	if stamp {
 		t.wrote(w.seq)
@@ -329,21 +324,37 @@ func (w *walk) addChunk(old *tracked, p, chunk string, always bool) {
 	if w.inspect {
 		return
 	}
+	kind := capWrite
+	if always {
+		kind = capAlways
+	}
 	t := old.copyTo(old.key)
-	found, gaps := w.analyse(scriptLanguage(p, chunk), chunk, always, true)
-	t.found, t.done, t.gaps = addStored(t.found, found), true, t.gaps|gaps|gapChanged
+	lang := scriptLanguage(p, chunk)
+	a, gaps := w.analyse(lang, chunk, kind, true)
+	t.found, t.done, t.gaps = addStored(t.found, a.found), true, t.gaps|gaps|gapChanged
+	if t.hasWhole && gaps&gapUnread == 0 {
+		more, g := w.whole(lang, chunk, a.found, kind)
+		t.whole, t.hasWhole = addStored(t.whole, more), g&gapUnread == 0
+	}
 	t.wrote(w.seq)
 	w.record(t)
 }
 
 // settle drops the text of t, a file of ss, keeping the findings of its
-// reading, made now if it was not made yet, and marks t with g.
+// readings, made now where they were not made yet: as what its path and
+// first line say, and as shell text, for the programs that may use it.
+// It marks t with g.
 func (w *walk) settle(ss *session, t *tracked, g gap) {
 	before := t.size()
 	if t.hasText {
 		if !t.done {
-			found, gaps := w.analyse(t.lang, t.text, false, false)
-			t.found, t.done, t.gaps = found, true, t.gaps|gaps
+			a, gaps := w.analyse(t.lang, t.text, capWrite, false)
+			t.found, t.includes, t.done, t.gaps = a.found, a.includes, true, t.gaps|gaps
+		}
+		if t.gaps&gapUnread == 0 {
+			var gaps gap
+			t.whole, gaps = w.whole(t.lang, t.text, t.found, capWrite)
+			t.hasWhole = gaps&gapUnread == 0
 		}
 		if t.textEl != nil {
 			ss.texts.Remove(t.textEl)
@@ -487,10 +498,10 @@ func (w *walk) join(k, p string, parts []*tracked) {
 	}
 	found := []stored(nil)
 	for _, part := range parts {
-		got, gaps := w.read(part, "")
+		got, gaps := w.read(part, "", 0)
 		found, t.gaps = addStored(found, got), t.gaps|gaps
 	}
-	t.text, t.hasText, t.readings = "", false, nil
+	t.text, t.hasText, t.readings, t.whole, t.hasWhole = "", false, nil, nil, false
 	t.found, t.done, t.gaps = found, true, t.gaps|gapChanged
 	w.record(t)
 }
@@ -539,17 +550,24 @@ func (w *walk) sources(cs *catState, v *view) {
 			if !remote || isLoopbackHost(host) {
 				continue
 			}
-			sev := hostSeverity(cs, host)
-			// What arrives is the last name of the remote path inside the
+			// A path that ends in a slash gives the content of a directory:
+			// the destination is then a downloaded directory, if it was made
+			// for that. Any other path gives one name inside the
 			// destination, or the destination itself.
 			name := strings.TrimRight(src[strings.LastIndexByte(src, ':')+1:], "/")
 			name = name[strings.LastIndexByte(name, '/')+1:]
-			if name != "" && !strings.HasSuffix(src, "/") {
-				w.download(cs.cwd, joinDir(dst, name), sev, true)
+			if name == "" || strings.HasSuffix(src, "/") {
+				w.downloadDir(cs.cwd, dst, hostSeverity(cs, host), nil)
+				continue
 			}
-			if !isDirLike(dst) || strings.HasSuffix(src, "/") {
-				w.download(cs.cwd, dst, sev, true)
+			w.download(cs.cwd, joinDir(dst, name), hostSeverity(cs, host), false)
+			if !isDirLike(dst) {
+				w.download(cs.cwd, dst, hostSeverity(cs, host), false)
 			}
+		}
+	case "mkdir":
+		for _, o := range operands0(v.args) {
+			w.mkdir(cs.cwd, o)
 		}
 	case "gh":
 		w.gh(cs, v)
@@ -574,178 +592,6 @@ func (w *walk) sources(cs *catState, v *view) {
 		for _, o := range ops {
 			w.changed(cs.cwd, o)
 		}
-	}
-}
-
-// hostSeverity is the severity of running what was fetched from host:
-// critical for a raw IP address, a paste site or a listed host.
-func hostSeverity(cs *catState, host string) Severity {
-	if k := hostIP(host); k == publicIP || k == oddIP || cs.ind.listed(cs.ind.bad, host) || cs.ind.listed(cs.ind.paste, host) {
-		return Critical
-	}
-	return High
-}
-
-// download records the file p, read in dir, as written by a download, and
-// the severity of running it. dir says p may be a directory the download
-// filled.
-func (w *walk) download(dir, p string, sev Severity, isDir bool) {
-	k := fileKey(dir, p)
-	if k == "" || devicePath(k) || w.inspect {
-		return
-	}
-	t := &tracked{key: k, downloaded: true, dlSev: sev, dir: isDir}
-	t.wrote(w.seq)
-	w.record(t)
-}
-
-// wrote records a file the category rules' tracker saw written: by a
-// download, at the severity of running it, or with decoder output.
-func (w *walk) wrote(cs *catState, p string, sev Severity, decoded bool) {
-	if !decoded {
-		w.download(cs.cwd, p, sev, false)
-		return
-	}
-	k := fileKey(cs.cwd, p)
-	if k == "" || devicePath(k) || w.inspect {
-		return
-	}
-	t := &tracked{key: k, decoded: true}
-	t.wrote(w.seq)
-	w.record(t)
-}
-
-var (
-	gitCloneSpec = optSpec{short: "boucj", long: set(
-		"--branch", "--origin", "--upload-pack", "--config", "--jobs", "--depth", "--reference", "--reference-if-able",
-		"--separate-git-dir", "--template", "--filter", "--shallow-since", "--shallow-exclude", "--server-option",
-		"--bundle-uri", "--revision", "--ref-format",
-	)}
-	hgCloneSpec = optSpec{short: "ubre", long: set("--updaterev", "--rev", "--branch", "--ssh", "--remotecmd", "--config")}
-	svnSpec     = optSpec{short: "r", long: set("--revision", "--depth", "--username", "--password", "--config-dir", "--config-option")}
-)
-
-// clone records the directory a clone of another machine's repository
-// fills: git clone, hg clone, svn checkout. Running something under it is
-// told once, at low: it is what a clone is for.
-func (w *walk) clone(cs *catState, v *view) {
-	var ops []string
-	switch v.base {
-	case "git":
-		sub, rest := gitSub(v.args)
-		if sub != "clone" {
-			return
-		}
-		_, ops = scanArgs(rest, gitCloneSpec)
-	case "hg":
-		if _, ops = scanArgs(v.args, hgCloneSpec); len(ops) == 0 || ops[0] != "clone" {
-			return
-		}
-		ops = ops[1:]
-	case "svn":
-		if _, ops = scanArgs(v.args, svnSpec); len(ops) == 0 || ops[0] != "checkout" && ops[0] != "co" {
-			return
-		}
-		ops = ops[1:]
-	}
-	if len(ops) == 0 {
-		return
-	}
-	host := ""
-	if strings.Contains(ops[0], "://") {
-		host = userHost(ops[0])
-	} else {
-		host, _ = remoteHost(ops[0])
-	}
-	if host == "" || isLoopbackHost(host) {
-		return
-	}
-	w.cloned(cs.cwd, ops)
-}
-
-// cloned records the clone of ops[0] into ops[1], or into the directory
-// named after the repository.
-func (w *walk) cloned(dir string, ops []string) {
-	into := ""
-	if len(ops) > 1 {
-		into = ops[1]
-	} else {
-		into = strings.TrimSuffix(strings.TrimRight(ops[0], "/"), ".git")
-		into = into[strings.LastIndexAny(into, "/:")+1:]
-	}
-	w.download(dir, into, Low, true)
-}
-
-// gh records gh repo clone as a clone, and the file or directory that gh
-// release download is told to write as a download.
-func (w *walk) gh(cs *catState, v *view) {
-	opts, ops := scanArgs(v.args, optSpec{short: "RpODAu", long: set("--repo", "--pattern", "--output", "--dir", "--archive", "--upstream-remote-name")})
-	switch {
-	case len(ops) > 2 && ops[0] == "repo" && ops[1] == "clone":
-		w.cloned(cs.cwd, ops[2:min(len(ops), 4)])
-	case len(ops) > 1 && ops[0] == "release" && ops[1] == "download":
-		for _, o := range opts {
-			switch o.name {
-			case "-O", "--output":
-				w.download(cs.cwd, o.val, High, false)
-			case "-D", "--dir":
-				w.download(cs.cwd, o.val, High, true)
-			}
-		}
-	}
-}
-
-// archiveSuffixes are cut from an archive's name to guess the directory
-// it unpacks into.
-var archiveSuffixes = []string{".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tar", ".zip"}
-
-// extract records what unpacking a downloaded archive gives as a
-// download: the directory named with -C or -d, or, since the names in
-// the archive are not known, the one named as the archive is.
-func (w *walk) extract(cs *catState, v *view) {
-	if w.session() == nil {
-		return
-	}
-	archive, into := "", ""
-	if v.base == "unzip" {
-		opts, ops := scanArgs(v.args, optSpec{short: "dxP"})
-		if len(ops) > 0 {
-			archive = ops[0]
-		}
-		for _, o := range opts {
-			if o.name == "-d" && o.hasVal {
-				into = o.val
-			}
-		}
-	} else {
-		for _, ref := range tarRefs(v.args) {
-			switch {
-			case ref.role&roleRead != 0 && archive == "":
-				archive = ref.path
-			case ref.role&roleWrite != 0:
-				into = ref.path
-			}
-		}
-	}
-	from := w.lookup(fileKey(cs.cwd, archive))
-	if from == nil || !from.downloaded || from.dir {
-		return
-	}
-	if into == "" {
-		into = archive
-		for _, suf := range archiveSuffixes {
-			if stem, ok := strings.CutSuffix(into, suf); ok {
-				into = stem
-				break
-			}
-		}
-		if into == archive {
-			return
-		}
-	}
-	if k := fileKey(cs.cwd, into); k != "" && !w.inspect {
-		t := &tracked{key: k, downloaded: true, dlSev: from.dlSev, dir: true, seqs: append([]uint64(nil), from.seqs...)}
-		w.record(t)
 	}
 }
 
@@ -989,57 +835,4 @@ func (w *walk) pythonWrites(dir, text string) {
 			i, n = after, n+1
 		}
 	}
-}
-
-func skipBlanks(s string, i int) int {
-	for i < len(s) && isSpace(s[i]) {
-		i++
-	}
-	return i
-}
-
-// stringLiteral reads a quoted string that starts at s[i], after blanks
-// and a prefix letter or two such as the f of an f-string: in single,
-// double or triple quotes, with the common backslash escapes. It returns
-// the string and the index past its closing quote.
-func stringLiteral(s string, i int) (string, int, bool) {
-	i = skipBlanks(s, i)
-	for n := 0; n < 2 && i < len(s) && strings.IndexByte("rbfuRBFU", s[i]) >= 0; n++ {
-		i++
-	}
-	if i >= len(s) || s[i] != '\'' && s[i] != '"' {
-		return "", i, false
-	}
-	q := s[i : i+1]
-	if strings.HasPrefix(s[i:], q+q+q) {
-		q = q + q + q
-	}
-	i += len(q)
-	var sb strings.Builder
-	for i < len(s) {
-		switch {
-		case strings.HasPrefix(s[i:], q):
-			return sb.String(), i + len(q), true
-		case s[i] == '\\' && i+1 < len(s):
-			i++
-			switch s[i] {
-			case 'n':
-				sb.WriteByte('\n')
-			case 't':
-				sb.WriteByte('\t')
-			case 'r':
-				sb.WriteByte('\r')
-			case '\n':
-			case '\\', '\'', '"', '`', '$':
-				sb.WriteByte(s[i])
-			default:
-				sb.WriteByte('\\')
-				sb.WriteByte(s[i])
-			}
-		default:
-			sb.WriteByte(s[i])
-		}
-		i++
-	}
-	return "", i, false
 }

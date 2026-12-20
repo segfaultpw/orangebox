@@ -104,15 +104,20 @@ const (
 	// the parts were analysed apart.
 	gapChanged
 	// gapEvicted: the text was dropped to make room; the findings are
-	// those of the reading made then.
+	// those of the readings made then.
 	gapEvicted
+	// gapLong: the text was too long to keep, and the file is used by a
+	// program other than the one its name says: it is read by the reading
+	// of its whole text as shell text made when it was written.
+	gapLong
 )
 
 // reading is the findings of a file's text read as one language or by
-// one consumer.
+// one consumer, and the files the text has that consumer include.
 type reading struct {
-	lang  string
-	found []stored
+	lang     string
+	found    []stored
+	includes []string
 }
 
 // tracked is a file, or a directory, written during a session.
@@ -125,13 +130,23 @@ type tracked struct {
 	// path and first line, see scriptLanguage.
 	lang string
 	// text is the known content, kept while hasText is set. found are the
-	// findings of its reading as lang, computed once done is set; without
-	// text they are all that is known. readings are its other readings.
+	// findings of its reading as lang, made when the file is written and
+	// there once done is set, and includes the files that reading
+	// includes. readings are its other readings, made when the file is
+	// used. whole, there once hasWhole is set, is the reading of the text
+	// as shell text, see wholeOf: it is made when the text is dropped, and
+	// is then what any other program that uses the file reads.
 	text     string
 	hasText  bool
 	found    []stored
+	includes []string
 	done     bool
 	readings []reading
+	whole    []stored
+	hasWhole bool
+	// always marks the one content of a Write or Edit, which is analysed
+	// whatever else the event analyses.
+	always bool
 	// busy marks a file whose text is being read, to stop a file that
 	// runs itself.
 	busy bool
@@ -145,6 +160,9 @@ type tracked struct {
 	reported   bool
 	// decoded: decoder output was written to it.
 	decoded bool
+	// made marks a directory a command of the session created, and
+	// nothing else: a download into it is a download of the directory.
+	made bool
 	// alias, when set, is the key of the directory or file this path is a
 	// link to or a copy of: what is tracked under it is found through
 	// this path too.
@@ -154,9 +172,15 @@ type tracked struct {
 }
 
 func (t *tracked) size() int {
-	n := len(t.key) + len(t.alias) + 24*len(t.found) + fileOverhead
+	n := len(t.key) + len(t.alias) + 24*(len(t.found)+len(t.whole)) + fileOverhead
+	for _, inc := range t.includes {
+		n += len(inc) + 16
+	}
 	for _, r := range t.readings {
-		n += 24*len(r.found) + 48
+		n += 24*len(r.found) + 64
+		for _, inc := range r.includes {
+			n += len(inc) + 16
+		}
 	}
 	if t.hasText {
 		n += len(t.text)
@@ -232,11 +256,29 @@ func (t *tracked) wrote(seqs ...uint64) {
 	}
 }
 
+// rank is how severe running t is known to be, for the choice among
+// files of one name: unknown, for a file not read yet, ranks above all.
+func (t *tracked) rank() Severity {
+	r := Info
+	switch {
+	case t.alias != "" || t.dir:
+	case !t.done && t.hasText:
+		return Critical + 1
+	default:
+		r = severityOf(t.found, t.gaps, t.decoded)
+	}
+	if t.downloaded {
+		r = max(r, t.dlSev)
+	}
+	return r
+}
+
 // copyTo is what is known about t, at another key.
 func (t *tracked) copyTo(key string) *tracked {
 	return &tracked{
 		key: key, seqs: append([]uint64(nil), t.seqs...), lang: t.lang, text: t.text, hasText: t.hasText,
-		found: append([]stored(nil), t.found...), done: t.done, readings: append([]reading(nil), t.readings...),
+		found: append([]stored(nil), t.found...), includes: t.includes, done: t.done, readings: append([]reading(nil), t.readings...),
+		whole: append([]stored(nil), t.whole...), hasWhole: t.hasWhole,
 		gaps: t.gaps, downloaded: t.downloaded, dlSev: t.dlSev, dir: t.dir, decoded: t.decoded, alias: t.alias,
 	}
 }
@@ -252,7 +294,10 @@ type session struct {
 	// most maxNames, for the match by name when a directory is not known.
 	names map[string][]*tracked
 	// hooks counts, per directory, the files named as git hooks are.
-	hooks map[string]int
+	// dropins holds, per directory named NAME.d, its files, at most
+	// maxNames: the drop-ins of the unit NAME.
+	hooks   map[string]int
+	dropins map[string][]*tracked
 	// dirs counts the directories and aliases among the files; bytes sums
 	// the sizes of the files and text those of their texts.
 	dirs, bytes, text int
@@ -288,9 +333,12 @@ func parentKey(k string) string {
 // maxSessionBytes and all of them together by maxTotalBytes, 40 MiB as
 // the files' sizes are accounted, which TestSessionMemoryBound measures
 // as under 64 MiB of live heap. When the total is passed, the least
-// recently used session gives up its texts, then its files. A file whose
-// text is dropped keeps the findings of the reading made then, and is
-// marked so that running it raises medium at least.
+// recently used session gives up its texts, then its files, and is then
+// removed, and so on with the next: with sessions that each hold several
+// megabytes, about seven of them fit, and an older one is gone whole. A
+// file whose text is dropped keeps the findings of the readings made
+// then, and is marked so that running it raises medium at least. The
+// strings kept are copies, never parts of an event's text.
 //
 // A sessions is used from one goroutine, the daemon's observer goroutine,
 // and has no lock.
@@ -335,7 +383,7 @@ func (s *sessions) open(id string) *session {
 	}
 	ss := &session{
 		id: id, files: map[string]*tracked{}, order: list.New(), texts: list.New(),
-		names: map[string][]*tracked{}, hooks: map[string]int{},
+		names: map[string][]*tracked{}, hooks: map[string]int{}, dropins: map[string][]*tracked{},
 	}
 	s.byID[id] = s.order.PushFront(ss)
 	for s.order.Len() > s.maxSessions {
@@ -372,18 +420,9 @@ func (s *sessions) drop(ss *session, k string) {
 	t.el, t.textEl = nil, nil
 	delete(ss.files, k)
 	base := baseName(k)
-	if list := ss.names[base]; len(list) > 0 {
-		kept := list[:0]
-		for _, o := range list {
-			if o != t {
-				kept = append(kept, o)
-			}
-		}
-		if len(kept) == 0 {
-			delete(ss.names, base)
-		} else {
-			ss.names[base] = kept
-		}
+	without(ss.names, base, t)
+	if dir := parentKey(k); strings.HasSuffix(dir, ".d") {
+		without(ss.dropins, dir, t)
 	}
 	if gitHookNames[base] {
 		if dir := parentKey(k); ss.hooks[dir] <= 1 {
@@ -400,9 +439,31 @@ func (s *sessions) drop(ss *session, k string) {
 	s.total -= n
 }
 
-// put records t in ss in place of any file with its key.
+// without takes t out of the list of m at k.
+func without(m map[string][]*tracked, k string, t *tracked) {
+	list := m[k]
+	if len(list) == 0 {
+		return
+	}
+	kept := list[:0]
+	for _, o := range list {
+		if o != t {
+			kept = append(kept, o)
+		}
+	}
+	if len(kept) == 0 {
+		delete(m, k)
+	} else {
+		m[k] = kept
+	}
+}
+
+// put records t in ss in place of any file with its key. The key and
+// the other names t holds are copied: they are often parts of a command,
+// which they would keep in memory whole.
 func (s *sessions) put(ss *session, t *tracked) {
 	s.drop(ss, t.key)
+	t.key, t.alias = strings.Clone(t.key), strings.Clone(t.alias)
 	ss.files[t.key] = t
 	t.el = ss.order.PushFront(t)
 	if t.hasText {
@@ -410,11 +471,27 @@ func (s *sessions) put(ss *session, t *tracked) {
 		ss.text += len(t.text)
 	}
 	base := baseName(t.key)
-	list := append(ss.names[base], t)
-	if len(list) > maxNames {
-		list = append(list[:0], list[1:]...)
+	// Of the files of one name the least severe gives way when there are
+	// too many, the oldest of several, and never one more severe than
+	// the newcomer.
+	list := ss.names[base]
+	if len(list) >= maxNames {
+		at := 0
+		for i, o := range list {
+			if o.rank() < list[at].rank() {
+				at = i
+			}
+		}
+		if list[at].rank() <= t.rank() {
+			list = append(append(list[:at:at], list[at+1:]...), t)
+		}
+	} else {
+		list = append(list, t)
 	}
 	ss.names[base] = list
+	if dir := parentKey(t.key); strings.HasSuffix(dir, ".d") && len(ss.dropins[dir]) < maxNames {
+		ss.dropins[dir] = append(ss.dropins[dir], t)
+	}
 	if gitHookNames[base] {
 		ss.hooks[parentKey(t.key)]++
 	}
@@ -447,19 +524,26 @@ func (s *sessions) resize(ss *session, delta int) {
 // what is known to the new name.
 //
 // A shell command that runs a file an earlier entry of the session wrote
-// gives the findings. The text is read as what runs it reads it: a shell
-// script by a shell, source or a shell first line; the commands of a
-// crontab, of an ssh config, of a unit's Exec lines, of a Makefile's
-// recipes, of a Dockerfile's RUN steps; any other program by the text
-// rules, with the commands it hands to a shell read as shell. A shell
-// script is analysed with analyze. executes-flagged-file is raised at the
-// most severe finding of that reading, when it is medium or more, and at
-// medium at least when part of the content is not known.
-// executes-downloaded-file is raised once for a download, at high, or
-// critical when it came from a raw IP address, a paste site or a listed
-// host, and once at low for a cloned repository. A unit systemctl
-// enables, starts or links, written this session with nothing found, is
-// persistence-systemd at high. Related holds the writing entries.
+// gives the findings. A file is read, when it is written, as what its
+// path and first line say it is: a shell script, analysed with analyze; a
+// program in another language, by the text rules, with the commands it
+// hands to a shell read as shell; or the file of a program that runs
+// commands from it. When it is used by another program it is read as
+// that program reads it. The file of crontab, ssh, systemd, make or
+// docker build is read twice and the findings joined: for the commands
+// its program is known to take from it, and as a whole as shell text,
+// without the rules that would then take any word for a file read; the
+// files it includes are read with it.
+//
+// executes-flagged-file is raised at the most severe finding of the
+// reading, when it is medium or more, and at medium at least when part
+// of the content is not known. executes-downloaded-file is raised once
+// for a downloaded file, at high, and once at low for a cloned
+// repository or a directory made for a download; either is critical when
+// it came from a raw IP address, a paste site or a listed host. A unit
+// systemctl enables, starts, restarts or links, written this session
+// with nothing found, is persistence-systemd at high. Related holds the
+// writing entries.
 //
 // A file written and run by the same command is the category rules' to
 // report, and gives nothing here. Only tool_pre events are read;
@@ -475,6 +559,7 @@ func (s *sessions) observe(seq uint64, ev event.Event, analyze func(text string)
 		}
 	}()
 	w.event(ev)
+	w.flush()
 	return w.findings()
 }
 
@@ -483,6 +568,7 @@ func (s *sessions) observe(seq uint64, ev event.Event, analyze func(text string)
 func (s *sessions) observeRaw(seq uint64, ev event.Event, analyze func(text string) []Finding) []Finding {
 	w := &walk{s: s, seq: seq, analyze: analyze, raw: true, caps: &eventCaps{}}
 	w.event(ev)
+	w.flush()
 	return w.findings()
 }
 
@@ -490,12 +576,29 @@ func (s *sessions) observeRaw(seq uint64, ev event.Event, analyze func(text stri
 type eventCaps struct {
 	// contents holds the findings of the contents analysed so far, so
 	// that a content is analysed once however many files hold it.
-	contents map[contentKey][]stored
-	// read is the size of the contents analysed, and scans the number of
-	// searches of the session's file names made for find.
-	read, scans int
-	failed      *Finding
+	contents map[contentKey]analysed
+	// written counts the analyses made for what the event writes, and
+	// read their size; used and usedBytes the same for the readings made
+	// when a file is used. scans is the number of searches of the
+	// session's file names made for find.
+	written, read, used, usedBytes, scans int
+	failed                                *Finding
+	// dirty holds the files the event wrote whose reading is still to be
+	// made: once, when the event has been read, or before if one is used.
+	dirty []*tracked
 }
+
+// capKind says which of an event's allowances an analysis draws on.
+type capKind uint8
+
+const (
+	// capAlways is the one content of a Write or Edit.
+	capAlways capKind = iota
+	// capWrite is what a command writes, and capUse the readings made
+	// when a file is used.
+	capWrite
+	capUse
+)
 
 // walk is the reading of one event, or of the text of one file for the
 // tracked files it runs.
@@ -625,6 +728,18 @@ func (w *walk) fit() {
 			return
 		}
 	}
+}
+
+// flush makes the reading of every file the event wrote, as what its
+// path and first line say it is: what is found then is what running the
+// file raises, whatever else a later command runs first.
+func (w *walk) flush() {
+	for i := 0; i < len(w.caps.dirty); i++ {
+		if t := w.caps.dirty[i]; w.ss != nil && w.ss.files[t.key] == t && !t.done && t.hasText {
+			w.read(t, "", 0)
+		}
+	}
+	w.caps.dirty = nil
 }
 
 // begin starts the reading of a pipeline that is tried in n directories.
