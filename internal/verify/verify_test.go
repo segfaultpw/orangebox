@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/keytest"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
 )
@@ -116,7 +117,7 @@ func (l *testLog) close() {
 
 func (l *testLog) verify(roots ...seal.Key) Report {
 	l.t.Helper()
-	r, err := Run(Options{Dir: l.dir, Roots: roots, Now: l.clk.Now})
+	r, err := Run(Options{Dir: l.dir, Roots: keytest.Held(l.dir, roots...), Now: l.clk.Now})
 	if err != nil {
 		l.t.Fatal(err)
 	}
@@ -473,7 +474,7 @@ func TestDamagedTailIsReportedAsBreak(t *testing.T) {
 	after := l.events(2)
 	l.close()
 
-	r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{l.root}, Now: l.clk.Now})
+	r, err := Run(Options{Dir: l.dir, Roots: seal.Roots(l.root), Now: l.clk.Now})
 	if err != nil {
 		t.Fatalf("a damaged line must be reported, not returned as an error: %v", err)
 	}
@@ -504,7 +505,7 @@ func TestHonestLogStartingAtLargeSeqVerifiesWithinBudget(t *testing.T) {
 	l := prunedAt(t, testRoot(0x11), first)
 	root := testRoot(0x11)
 	for _, budget := range []uint64{first - 1, 0} {
-		r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{root}, MaxRatchet: budget})
+		r, err := Run(Options{Dir: l.dir, Roots: seal.Roots(root), MaxRatchet: budget})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -513,7 +514,7 @@ func TestHonestLogStartingAtLargeSeqVerifiesWithinBudget(t *testing.T) {
 		}
 		assertMACsOK(t, r)
 	}
-	r, err := Run(Options{Dir: l.dir, Roots: []seal.Key{root}, MaxRatchet: first - 2})
+	r, err := Run(Options{Dir: l.dir, Roots: seal.Roots(root), MaxRatchet: first - 2})
 	if err != nil {
 		t.Fatal(err)
 	}

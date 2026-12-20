@@ -159,7 +159,7 @@ func TestFloodRaisesCriticalFindingOnce(t *testing.T) {
 		if n := countKind(recs, entry.KindEvent); n != sent {
 			t.Fatalf("%d events stored of %d sent", n, sent)
 		}
-		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 		if err != nil || !rep.OK() || len(rep.UnusedRoots) != 0 {
 			t.Fatalf("verify: %+v %v", rep, err)
 		}

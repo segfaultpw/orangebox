@@ -192,7 +192,7 @@ func TestStorageLowEntersDegradedMode(t *testing.T) {
 	if n := len(findingsOf(t, r.records(), ruleStorageLow)); n != 1 {
 		t.Fatalf("%d storage-low findings, want one", n)
 	}
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 	if err != nil || !rep.OK() {
 		t.Fatalf("verify: %+v %v", rep, err)
 	}
@@ -393,7 +393,7 @@ func TestRefusedCountRecordedAfterWriteFailure(t *testing.T) {
 	if n := countKind(e.records(), entry.KindRefused); n != 1 {
 		t.Fatalf("%d refused entries, want one", n)
 	}
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 	if err != nil || !rep.OK() {
 		t.Fatalf("verify: %+v %v", rep, err)
 	}
@@ -487,7 +487,7 @@ func TestRetentionPrunesAtStart(t *testing.T) {
 	if !strings.Contains(r.logs.String(), "pruned 3 segments older than ") {
 		t.Fatalf("log = %q", r.logs.String())
 	}
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 	if err != nil || !rep.OK() || rep.FirstSeq != data.Segments[2].LastSeq+1 {
 		t.Fatalf("verify: %+v %v", rep, err)
 	}

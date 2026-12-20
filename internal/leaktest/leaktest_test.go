@@ -48,7 +48,7 @@ func TestFindsEveryForm(t *testing.T) {
 	if found, err := InDir(dir, secrets...); err != nil || len(found) != 0 {
 		t.Fatalf("a clean directory: %v %v", found, err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "sub", "leak"), []byte(seal.EncodeRoot(root)), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "sub", "leak"), []byte(seal.EncodeRoot(root, 7)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	found, err := InDir(dir, secrets...)

@@ -33,29 +33,29 @@ func Of(name string, root seal.Key) []Secret {
 // in base32 as the recovery code spells it and as the standard alphabet
 // does, and in base64, each in the cases and with or without the padding
 // and the separators a writer might choose.
+//
+// A recovery code ends in the chain's ordinal and a checksum, which the key
+// alone does not give: the forms taken from it are the digits that come
+// from the key only, in whole groups where the dashes are kept.
 func forms(k seal.Key) map[string][]byte {
-	code := seal.EncodeRoot(k)
-	plain := strings.ReplaceAll(strings.TrimPrefix(code, "obx1-"), "-", "")
+	code := strings.TrimPrefix(seal.EncodeRoot(k, 0), "obx1-")
+	digits := len(k) * 8 / 5
+	dashed := code[:digits/4*5-1]
+	plain := strings.ReplaceAll(code, "-", "")[:digits]
 	std := base32.StdEncoding.EncodeToString(k[:])
-	out := map[string][]byte{
-		"raw":                       k[:],
-		"hex":                       []byte(hex.EncodeToString(k[:])),
-		"upper-case hex":            []byte(strings.ToUpper(hex.EncodeToString(k[:]))),
-		"recovery code":             []byte(code),
-		"recovery code, lower case": []byte(strings.ToLower(code)),
-		"recovery code, no dashes":  []byte(plain),
-		"base32":                    []byte(strings.TrimRight(std, "=")),
-		"base32, lower case":        []byte(strings.ToLower(strings.TrimRight(std, "="))),
-		"base64":                    []byte(base64.RawStdEncoding.EncodeToString(k[:])),
-		"url base64":                []byte(base64.RawURLEncoding.EncodeToString(k[:])),
+	return map[string][]byte{
+		"raw":                                   k[:],
+		"hex":                                   []byte(hex.EncodeToString(k[:])),
+		"upper-case hex":                        []byte(strings.ToUpper(hex.EncodeToString(k[:]))),
+		"recovery code":                         []byte(dashed),
+		"recovery code, lower case":             []byte(strings.ToLower(dashed)),
+		"recovery code, key digits":             []byte(plain),
+		"recovery code, key digits, lower case": []byte(strings.ToLower(plain)),
+		"base32":                                []byte(strings.TrimRight(std, "=")),
+		"base32, lower case":                    []byte(strings.ToLower(strings.TrimRight(std, "="))),
+		"base64":                                []byte(base64.RawStdEncoding.EncodeToString(k[:])),
+		"url base64":                            []byte(base64.RawURLEncoding.EncodeToString(k[:])),
 	}
-	// The recovery code ends in a checksum; the digits of the key alone
-	// come first.
-	if n := (len(k)*8 + 4) / 5; len(plain) > n {
-		out["recovery code, key digits"] = []byte(plain[:n])
-		out["recovery code, key digits, lower case"] = []byte(strings.ToLower(plain[:n]))
-	}
-	return out
 }
 
 // In returns one line for each form of one of the secrets found in data,

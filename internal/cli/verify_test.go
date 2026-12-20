@@ -68,7 +68,7 @@ func rekeyedLog(t *testing.T) (*testLog, seal.Key, uint64) {
 
 func TestVerifyRekeyedLogWithMissingKeyFails(t *testing.T) {
 	l, next, from := rekeyedLog(t)
-	code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root))}, nil)
+	code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root, 0))}, nil)
 	if code != 1 || errs != "" {
 		t.Fatalf("one key for a rekeyed log: %d %q %q", code, out, errs)
 	}
@@ -82,7 +82,7 @@ func TestVerifyRekeyedLogWithMissingKeyFails(t *testing.T) {
 		}
 	}
 
-	code, out, _ = runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root), "", seal.EncodeRoot(next), "")}, nil)
+	code, out, _ = runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root, 0), "", seal.EncodeRoot(next, 1), "")}, nil)
 	if code != 0 || !strings.Contains(out, "Signatures:  OK (5 entries) using 2 keys from ") {
 		t.Fatalf("both keys: %d\n%s", code, out)
 	}
@@ -93,7 +93,7 @@ func TestVerifyPromptsForKeys(t *testing.T) {
 	const intro = "Enter every key you hold for this log, one per line; press Enter on an empty line to finish.\n"
 	// Every key is asked for before anything is verified, and the empty
 	// line ends the list.
-	asked := fakeTerminal(t, seal.EncodeRoot(l.root), " "+strings.ToLower(seal.EncodeRoot(next))+" ", "")
+	asked := fakeTerminal(t, seal.EncodeRoot(l.root, 0), " "+strings.ToLower(seal.EncodeRoot(next, 1))+" ", "")
 	code, out, errs := runMain([]string{"verify", "--dir", l.dir}, nil)
 	if code != 0 || *asked != 3 || !strings.Contains(out, "Signatures:  OK (5 entries) using 2 keys from prompt\n") {
 		t.Fatalf("two keys and an empty line: %d asked %d\n%s\n%s", code, *asked, out, errs)
@@ -102,7 +102,7 @@ func TestVerifyPromptsForKeys(t *testing.T) {
 		t.Fatalf("prompts %q", errs)
 	}
 
-	asked = fakeTerminal(t, seal.EncodeRoot(l.root), "")
+	asked = fakeTerminal(t, seal.EncodeRoot(l.root, 0), "")
 	code, out, _ = runMain([]string{"verify", "--dir", l.dir}, nil)
 	seq := strconv.FormatUint(from, 10)
 	if code != 1 || *asked != 2 || !strings.Contains(out, "entries 4 to "+seq+" do not verify with any key given: either their key is missing, or they were altered.") {
@@ -111,7 +111,7 @@ func TestVerifyPromptsForKeys(t *testing.T) {
 
 	// A code that cannot be read is said and asked for again, under the
 	// same number.
-	asked = fakeTerminal(t, "obx1-AAAA", seal.EncodeRoot(l.root), "not a code", seal.EncodeRoot(next), "")
+	asked = fakeTerminal(t, "obx1-AAAA", seal.EncodeRoot(l.root, 0), "not a code", seal.EncodeRoot(next, 1), "")
 	code, out, errs = runMain([]string{"verify", "--dir", l.dir}, nil)
 	if code != 0 || *asked != 5 || !strings.Contains(out, "Signatures:  OK (5 entries) using 2 keys from prompt\n") {
 		t.Fatalf("two malformed codes among two keys: %d asked %d\n%s\n%s", code, *asked, out, errs)
@@ -150,7 +150,7 @@ func TestVerifyKeyFileErrors(t *testing.T) {
 	}{
 		{filepath.Join(t.TempDir(), "absent"), "cannot read key file "},
 		{keyFile(t, "", "  "), " holds no recovery code"},
-		{keyFile(t, seal.EncodeRoot(l.root), "obx1-zzzz-zzzz"), " line 2: recovery code "},
+		{keyFile(t, seal.EncodeRoot(l.root, 0), "obx1-zzzz-zzzz"), " line 2: recovery code "},
 	} {
 		code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", tc.path}, nil)
 		if code != 1 || out != "" || !strings.Contains(errs, tc.want) || strings.Count(errs, "\n") != 1 {
@@ -186,7 +186,7 @@ func TestVerifyNoticeAndMaxRatchet(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("20261219-%012d.jsonl", first)), lines, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	keys := keyFile(t, seal.EncodeRoot(root))
+	keys := keyFile(t, seal.EncodeRoot(root, 0))
 	code, out, errs := runMain([]string{"verify", "--dir", dir, "--key-file", keys, "--max-ratchet", "5"}, nil)
 	if code != 1 || !strings.Contains(errs, "the log starts at seq 10,000,001") || strings.Count(errs, "\n") != 1 {
 		t.Fatalf("notice: %d %q", code, errs)
@@ -352,8 +352,8 @@ func cutBackLog(t *testing.T) (*testLog, seal.Key) {
 func TestVerifyPromptTakesEveryKeyBeforeVerifying(t *testing.T) {
 	l, next := cutBackLog(t)
 	for name, answers := range map[string][]string{
-		"oldest first": {seal.EncodeRoot(l.root), seal.EncodeRoot(next), ""},
-		"newest first": {seal.EncodeRoot(next), seal.EncodeRoot(l.root), ""},
+		"oldest first": {seal.EncodeRoot(l.root, 0), seal.EncodeRoot(next, 1), ""},
+		"newest first": {seal.EncodeRoot(next, 1), seal.EncodeRoot(l.root, 0), ""},
 	} {
 		asked := fakeTerminal(t, answers...)
 		code, out, errs := runMain([]string{"verify", "--dir", l.dir}, nil)
@@ -365,7 +365,7 @@ func TestVerifyPromptTakesEveryKeyBeforeVerifying(t *testing.T) {
 		}
 	}
 	// The same from a key file.
-	code, out, _ := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root), seal.EncodeRoot(next))}, nil)
+	code, out, _ := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root, 0), seal.EncodeRoot(next, 1))}, nil)
 	if code != 1 || !strings.Contains(out, "key number 2 matches nothing in this log") {
 		t.Fatalf("key file: %d\n%s", code, out)
 	}
@@ -400,7 +400,7 @@ func TestVerifyPrunedLog(t *testing.T) {
 		t.Fatalf("Prune removed %v: %v", removed, err)
 	}
 	l.close()
-	old, cur := seal.EncodeRoot(l.root), seal.EncodeRoot(next)
+	old, cur := seal.EncodeRoot(l.root, 0), seal.EncodeRoot(next, 1)
 
 	code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, old, cur)}, nil)
 	if code != 0 || errs != "" {
@@ -432,7 +432,7 @@ func TestVerifyPrunedLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, out, _ = runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, old, cur, seal.EncodeRoot(other))}, nil)
+	code, out, _ = runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, old, cur, seal.EncodeRoot(other, 0))}, nil)
 	if code != 1 || !strings.Contains(out, "key number 1 is the key of chain 0, which was pruned") || !strings.Contains(out, "key number 3 matches nothing in this log") || strings.Count(out, "matches nothing in this log") != 1 {
 		t.Fatalf("a key of another log beside the pruned chain's: %d\n%s", code, out)
 	}

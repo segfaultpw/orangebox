@@ -128,7 +128,7 @@ func initArgs(dir, cfg string, extra ...string) []string {
 func wantInitBlock(k seal.Key) string {
 	return "orangebox verification key (shown once, never stored on this machine):\n" +
 		"\n" +
-		"  " + seal.EncodeRoot(k) + "\n" +
+		"  " + seal.EncodeRoot(k, 0) + "\n" +
 		"\n" +
 		"Store it somewhere off this machine: a password manager or your phone.\n" +
 		"You need it for \"orangebox verify\". Without it, tampering by a process\n" +
@@ -158,10 +158,11 @@ func printedKey(t *testing.T, dir, out string) seal.Key {
 	if len(codes) != 1 {
 		t.Fatalf("the key is printed %d times:\n%s", len(codes), out)
 	}
-	root, err := seal.DecodeRoot(codes[0])
-	if err != nil {
-		t.Fatalf("printed key %q: %v", codes[0], err)
+	held, err := seal.DecodeRoot(codes[0])
+	if err != nil || held.Chain != 0 {
+		t.Fatalf("printed key %q is of chain %d: %v", codes[0], held.Chain, err)
 	}
+	root := held.Key
 	if st := loadKey(t, dir); st != (seal.State{Seq: 1, Key: seal.Start(root)}) || st.Key == root {
 		t.Fatalf("key file holds seq %d and %x; want seq 1 and the seal start state of the printed key, never the key itself", st.Seq, st.Key)
 	}
@@ -238,7 +239,7 @@ func TestInitCreatesKeyAndPrintsItOnce(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if rep, err := verify.Run(verify.Options{Dir: dir, Roots: []seal.Key{printed}}); err != nil || !rep.OK() || len(rep.UnusedRoots) != 0 ||
+	if rep, err := verify.Run(verify.Options{Dir: dir, Roots: seal.Roots(printed)}); err != nil || !rep.OK() || len(rep.UnusedRoots) != 0 ||
 		rep.FirstChain != store.InitialChain(printed) {
 		t.Fatalf("verify with the printed key: %+v %v", rep, err)
 	}

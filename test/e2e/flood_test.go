@@ -72,7 +72,7 @@ func TestFloodIsLoudAndNothingIsDropped(t *testing.T) {
 	}
 	assertSeqsContinuous(t, recs)
 	assertVerified(t, i, len(recs))
-	v := i.CLI("verify", "--key-file", writeKeyFile(t, i.Root))
+	v := i.CLI("verify", "--key-file", writeKeyFile(t, i.StateDir, i.Root))
 	if v.Code != 0 || !strings.Contains(v.Stdout, fmt.Sprintf("Signatures:  OK (%s) using key from ", entriesText(len(recs)))) {
 		t.Fatalf("orangebox verify after the flood: exit %d\n%s%s", v.Code, v.Stdout, v.Stderr)
 	}
@@ -172,7 +172,7 @@ func TestPruneThenVerify(t *testing.T) {
 	}
 	i.Stop()
 
-	all := i.CLI("verify", "--key-file", writeKeyFile(t, i.Root, second))
+	all := i.CLI("verify", "--key-file", writeKeyFile(t, i.StateDir, i.Root, second))
 	if all.Code != 0 || all.Stderr != "" {
 		t.Fatalf("verify with every key: exit %d\n%s%s", all.Code, all.Stdout, all.Stderr)
 	}
@@ -188,11 +188,11 @@ func TestPruneThenVerify(t *testing.T) {
 			t.Fatalf("verify with every key lacks %q:\n%s", want, all.Stdout)
 		}
 	}
-	left := i.CLI("verify", "--key-file", writeKeyFile(t, second))
+	left := i.CLI("verify", "--key-file", writeKeyFile(t, i.StateDir, second))
 	if left.Code != 0 || strings.Contains(left.Stdout, ", which was pruned") || !strings.Contains(left.Stdout, " using key from ") {
 		t.Fatalf("verify with the key of what is left: exit %d\n%s%s", left.Code, left.Stdout, left.Stderr)
 	}
-	gone := i.CLI("verify", "--key-file", writeKeyFile(t, i.Root))
+	gone := i.CLI("verify", "--key-file", writeKeyFile(t, i.StateDir, i.Root))
 	if gone.Code != 1 || !strings.Contains(gone.Stdout, "do not verify with any key given") {
 		t.Fatalf("verify with only the pruned chain's key: exit %d\n%s", gone.Code, gone.Stdout)
 	}
@@ -201,7 +201,7 @@ func TestPruneThenVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreign := i.CLI("verify", "--key-file", writeKeyFile(t, other, second))
+	foreign := i.CLI("verify", "--key-file", writeKeyFile(t, i.StateDir, other, second))
 	if foreign.Code != 1 || !strings.Contains(foreign.Stdout, "key number 1 matches nothing in this log") || strings.Contains(foreign.Stdout, ", which was pruned") {
 		t.Fatalf("verify with a key of another log in place of the pruned chain's: exit %d\n%s", foreign.Code, foreign.Stdout)
 	}

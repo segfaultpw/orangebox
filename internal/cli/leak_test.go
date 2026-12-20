@@ -104,10 +104,11 @@ func TestRootKeysNeverReachTheDisk(t *testing.T) {
 	if len(codes) != 1 {
 		t.Fatalf("rekey printed %d keys", len(codes))
 	}
-	next, err := seal.DecodeRoot(codes[0])
-	if err != nil {
-		t.Fatal(err)
+	held, err := seal.DecodeRoot(codes[0])
+	if err != nil || held.Chain != 1 {
+		t.Fatalf("the printed key is of chain %d: %v", held.Chain, err)
 	}
+	next := held.Key
 	secrets = append(secrets, leaktest.Of("second", next)...)
 	if found := leaktest.In("the pending key file", pendingAtReload, secrets...); len(found) > 0 {
 		t.Fatalf("while the key waited for the daemon:\n%s", strings.Join(found, "\n"))
@@ -132,7 +133,7 @@ func TestRootKeysNeverReachTheDisk(t *testing.T) {
 	l.kind(entry.KindHeartbeat, "")
 	l.close()
 	assertNoLeak(t, "after the daemon stopped", dir, secrets, nil)
-	rep, err := verify.Run(verify.Options{Dir: dir, Roots: []seal.Key{root, next}})
+	rep, err := verify.Run(verify.Options{Dir: dir, Roots: seal.Roots(root, next)})
 	if err != nil || !rep.OK() || len(rep.UnusedRoots) != 0 {
 		t.Fatalf("verify with the two printed keys: %+v %v", rep, err)
 	}

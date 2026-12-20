@@ -327,9 +327,11 @@ cannot read the log or subscribe to the alert stream.
   kill); and every time the clock stepped back.
 - With your keys: every signature, from the start state of each chain,
   derived from its key. The key that seals a chain must reproduce the tag
-  the log gives that chain. A key that seals no chain present is accepted
-  only if it reproduces the tag of a chain the first header lists as
-  earlier, which retention pruned; `verify` then prints "key number N is
+  the log gives that chain, and must be the key of that chain's number: a
+  recovery code names the chain it was printed for. A key that seals no
+  chain present is accepted only if it reproduces the tag of the chain of
+  its number among those the first header lists as earlier, which
+  retention pruned; `verify` then prints "key number N is
   the key of chain K, which was pruned". Any other key fails the run: the
   log may have been cut back to before that key's rekey, or replaced, or
   the key belongs to another log. The keys may be given in any order.
@@ -375,6 +377,14 @@ exits 1, because it cannot tell a missing key from a chain rewritten from
 its first entry. Rekey does not help while an attacker still has root or
 the daemon's account: the new chain's start state passes through the
 daemon.
+
+A key that someone has seen stays the key of its own chain and nothing
+else. Whoever learned an earlier key can still rewrite that chain, which
+`verify` with every key shows once a later chain exists, but cannot seal
+new entries with it as a chain after your newest and list your real later
+chains as pruned: the key's code says which chain it is the key of, and
+`verify` reports "key number N verifies the entries from seq S on, which
+the log says are in chain K, but it is the key of chain J".
 
 Keep every key. The old key verifies the entries before the rekey and the
 new key those after it. Always give `verify` every key you hold for the

@@ -127,12 +127,16 @@ your desktop notifier. It prints the root key once, in this form:
 ```text
 orangebox verification key (shown once, never stored on this machine):
 
-  obx1-NJB4-UIU6-SYRB-USPE-GKFG-5NLM-SDOW-4XYS-ZYHX-WRCZ-EUAB-6RF6-SQ44-2EVP
+  obx1-H6KJ-TXJP-Y24W-ZN5H-7YO7-YBBT-6VYB-P7VT-SZXM-R5QP-XZWK-PRHD-HCWA-AAAA-ABUH-D7F5
 
 Store it somewhere off this machine: a password manager or your phone.
 You need it for "orangebox verify". Without it, tampering by a process
 with root cannot be detected. If you lose it, run "sudo orangebox rekey".
 ```
+
+The code also carries the number of the key chain it belongs to: 0 for the
+key from `init`, and the next number for each `rekey`. `verify` accepts a
+key only for the chain of that number.
 
 Store the key off the machine now. It is never written to disk and the
 daemon never sees it: `init` derives from it the state that seals the first

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/keytest"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
 )
@@ -139,11 +140,7 @@ func verifyKeys(t *testing.T, dir string, keys ...seal.Key) (int, string) {
 	t.Helper()
 	args := []string{"verify", "--dir", dir, "--no-key"}
 	if len(keys) > 0 {
-		lines := make([]string, len(keys))
-		for i, k := range keys {
-			lines[i] = seal.EncodeRoot(k)
-		}
-		args = []string{"verify", "--dir", dir, "--key-file", keyFile(t, lines...)}
+		args = []string{"verify", "--dir", dir, "--key-file", keyFile(t, keytest.Codes(dir, keys...)...)}
 	}
 	code, out, errs := runMain(args, nil)
 	if errs != "" {

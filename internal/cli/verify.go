@@ -44,7 +44,7 @@ var (
 
 // keySet is the root keys verify checks signatures with.
 type keySet struct {
-	roots  []seal.Key
+	roots  []seal.Root
 	source string // where they came from, for the Signatures line
 }
 

@@ -361,8 +361,12 @@ chain, of the 32 raw bytes of the hash: the entry with seq q in a chain
 that starts at seq s is sealed with K_(q-s+1).
 
 The recovery code is `obx1` followed, in groups of four separated by
-dashes, by the unpadded base32 (standard alphabet) of R and the first 3
-bytes of SHA-256(R). Case, spaces and dashes are ignored when it is read.
+dashes, by the unpadded base32 (standard alphabet) of 40 bytes: R, the
+ordinal of R's chain as 4 bytes big endian, and the first 4 bytes of the
+SHA-256 of those 36 bytes. Case, spaces and dashes are ignored when it is
+read. The ordinal is part of what the owner holds because R computes its
+own tag for any ordinal: `verify` takes a key only as the key of the chain
+its code names.
 
 ### Chains
 

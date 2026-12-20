@@ -54,11 +54,13 @@ const (
 type Options struct {
 	Dir string
 	// Roots are the chain roots, the one from init and one for each rekey,
-	// in any order: each chain is matched to the root that verifies it. A
-	// root that matches no chain is listed in Report.UnusedRoots, or in
-	// Report.PrunedRoots when it is the root of a chain the log's first
-	// segment header lists as pruned. With none, MACs are not checked.
-	Roots     []seal.Key
+	// in any order, each with the ordinal of its chain: a chain is matched
+	// to the root that verifies it, and that root must be the one of the
+	// ordinal the log gives the chain. A root that matches no chain is
+	// listed in Report.UnusedRoots, or in Report.PrunedRoots when it is the
+	// root of a chain the log's first segment header lists as pruned. With
+	// none, MACs are not checked.
+	Roots     []seal.Root
 	Heartbeat time.Duration    // DefaultHeartbeat when zero or negative
 	Now       func() time.Time // time.Now when nil
 	// MaxRatchet caps the ratchet steps spent on seqs the log does not hold
@@ -288,7 +290,7 @@ type verifier struct {
 	// mac is made at the first usable entry, which tells where the first
 	// chain starts.
 	mac    *keyChains
-	roots  []seal.Key
+	roots  []seal.Root
 	budget uint64
 	hdr    headerCheck
 
@@ -607,7 +609,7 @@ func (v *verifier) observeTime(b entry.Body, ts time.Time) {
 // tried as well: when it verifies, the rekey did not take effect.
 type keyChains struct {
 	r     *Report
-	roots []seal.Key
+	roots []seal.Root
 	// same[i] is the first root equal to roots[i]; a root is tried and
 	// marked used under that index only.
 	same   []int
@@ -682,7 +684,7 @@ func (p *pendingSeqs) add(seq uint64) {
 // newKeyChains checks with roots a log whose first segment header names
 // first as its chain, or nil when it names none, and earlier as the chains
 // that were pruned.
-func newKeyChains(roots []seal.Key, first *store.ChainRef, earlier []store.ChainRef, budget uint64, r *Report) *keyChains {
+func newKeyChains(roots []seal.Root, first *store.ChainRef, earlier []store.ChainRef, budget uint64, r *Report) *keyChains {
 	k := &keyChains{
 		r:        r,
 		roots:    roots,
@@ -777,7 +779,7 @@ func (k *keyChains) open(seq uint64) {
 	}
 	for i, root := range k.roots {
 		if k.same[i] == i && !k.used[i] {
-			c.cands = append(c.cands, candidate{root: i, m: newRatchet(root, k.nextBase, !first, k.budget)})
+			c.cands = append(c.cands, candidate{root: i, m: newRatchet(root.Key, k.nextBase, !first, k.budget)})
 		}
 	}
 	if k.prev != nil {
@@ -845,6 +847,12 @@ func (k *keyChains) check(c *keyChain, rec store.Record) bool {
 // is the one computed from that root. A chain sealed by a key state that
 // was copied before a later rekey verifies entry by entry, and this is
 // where it fails once its header claims to be another chain.
+//
+// The root must be the root of that ordinal as its owner holds it, too. A
+// root computes its own tag for any ordinal, so without this a root that
+// leaked could seal a new log as a chain after the newest, with the real
+// later chains listed as pruned, and every key given would be accounted
+// for.
 func (k *keyChains) matched(c *keyChain, cand candidate, seq uint64) {
 	c.m, c.cands = cand.m, nil
 	switch {
@@ -856,10 +864,13 @@ func (k *keyChains) matched(c *keyChain, cand candidate, seq uint64) {
 		k.eff = nil
 	default:
 		k.used[cand.root] = true
-		switch claim := *c.claim; {
-		case store.ChainTag(k.roots[cand.root], claim.Ordinal) != claim.Tag:
+		switch claim, root := *c.claim, k.roots[cand.root]; {
+		case store.ChainTag(root.Key, claim.Ordinal) != claim.Tag:
 			k.problem(seq, fmt.Sprintf("key number %d verifies the entries from seq %d on, but it is not the key of chain %d, which the log says they are in: the chain's tag does not come from that key",
 				cand.root+1, c.Start, claim.Ordinal))
+		case uint64(root.Chain) != claim.Ordinal:
+			k.problem(seq, fmt.Sprintf("key number %d verifies the entries from seq %d on, which the log says are in chain %d, but it is the key of chain %d: a key seals its own chain only, so these entries were not written by orangeboxd under the key it was given for chain %d",
+				cand.root+1, c.Start, claim.Ordinal, root.Chain, claim.Ordinal))
 		case k.eff != nil && claim.Ordinal != k.eff.Ordinal+1:
 			k.problem(seq, fmt.Sprintf("the rekey entry at seq %d names key chain %d, but the keys make the chain it starts chain %d", c.rekey, claim.Ordinal, k.eff.Ordinal+1))
 		}
@@ -973,9 +984,9 @@ func (k *keyChains) settle(c *keyChain) {
 //
 // Such a root is a failure unless it is the root of a chain that was
 // pruned: the first segment header lists those chains with their tags, and
-// the root reproduces one of them. A count would not do: a root carries no
-// mark of its own, so the root of a chain that was cut off the end of the
-// log, or of another log, could pass for a pruned one.
+// the root reproduces the tag of the one with its own ordinal. A count
+// would not do: the root of a chain that was cut off the end of the log, or
+// of another log, could pass for a pruned one.
 func (k *keyChains) finish() {
 	k.close()
 	k.windows = nil
@@ -984,9 +995,11 @@ func (k *keyChains) finish() {
 
 // sortUnused splits the roots that verified no chain into those that are
 // the root of one of the pruned chains and the rest.
-func sortUnused(roots []seal.Key, used []bool, pruned []store.ChainRef) (unused []int, of []PrunedRoot) {
+func sortUnused(roots []seal.Root, used []bool, pruned []store.ChainRef) (unused []int, of []PrunedRoot) {
 	for _, i := range unusedRoots(roots, used) {
-		at := slices.IndexFunc(pruned, func(e store.ChainRef) bool { return store.ChainTag(roots[i], e.Ordinal) == e.Tag })
+		at := slices.IndexFunc(pruned, func(e store.ChainRef) bool {
+			return e.Ordinal == uint64(roots[i].Chain) && store.ChainTag(roots[i].Key, e.Ordinal) == e.Tag
+		})
 		if at < 0 {
 			unused = append(unused, i)
 		} else {
@@ -998,7 +1011,7 @@ func sortUnused(roots []seal.Key, used []bool, pruned []store.ChainRef) (unused 
 
 // unusedRoots are the indexes of the roots that verified no chain; used is
 // by the index of the first copy of each root, and nil when none was used.
-func unusedRoots(roots []seal.Key, used []bool) []int {
+func unusedRoots(roots []seal.Root, used []bool) []int {
 	var out []int
 	for i, root := range roots {
 		if first := slices.Index(roots, root); used == nil || !used[first] {

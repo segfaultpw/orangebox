@@ -321,7 +321,7 @@ func TestRekeyAsLastEntryOpensNoChain(t *testing.T) {
 func TestEveryRootTriedPaysForThePrunedStart(t *testing.T) {
 	const first = 50001
 	l := prunedAt(t, testRoot(0x11), first)
-	roots := []seal.Key{testRoot(0x99), testRoot(0x11)}
+	roots := []seal.Root{{Key: testRoot(0x99), Chain: 1}, {Key: testRoot(0x11)}}
 	r, err := Run(Options{Dir: l.dir, Roots: roots, MaxRatchet: 2 * (first - 1)})
 	if err != nil {
 		t.Fatal(err)

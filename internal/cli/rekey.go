@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -117,6 +118,11 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 		return fail(stderr, "the log in %s does not name its key chains, so it cannot verify and a new key would not change that; "+
 			"move the state directory aside and run orangebox init for a new log", dir)
 	}
+	ordinal := chains[len(chains)-1].Ordinal + 1
+	if ordinal > math.MaxUint32 {
+		return fail(stderr, "the log in %s is in key chain %d, and a recovery code cannot name a chain past %d; "+
+			"move the state directory aside and run orangebox init for a new log", dir, ordinal-1, uint32(math.MaxUint32))
+	}
 	// The new root key stays in this process: the daemon gets the seal
 	// start state and the tag, the owner is shown the root once.
 	next, err := seal.NewRoot()
@@ -124,7 +130,7 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 		return fail(stderr, "cannot generate a key: %s", rootCause(err))
 	}
 	defer seal.Wipe(&next)
-	want := store.OfferChain(next, chains[len(chains)-1].Ordinal+1)
+	want := store.OfferChain(next, ordinal)
 	offer := want.Encode()
 	want.Start = seal.Key{}
 	sigs := make(chan os.Signal, 1)
@@ -271,7 +277,8 @@ func confirmRekey(fl *follower, lastSeq uint64, next seal.Key, want store.ChainO
 		first = fmt.Sprintf("New verification key. Keep the old key too: it verifies entries before seq %d.", h.nextSeq)
 	}
 	first += "\nGive verify every key you hold for this log, in any order."
-	code := printKey(first+"\n\n"+keyBlock(next), stdout, stderr)
+	chain := uint32(want.Ordinal) //nolint:gosec // runRekey refuses an ordinal past 32 bits
+	code := printKey(first+"\n\n"+keyBlock(next, chain), stdout, stderr)
 	var warning string
 	switch {
 	case h.readErr != nil:

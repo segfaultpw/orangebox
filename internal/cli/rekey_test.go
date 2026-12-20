@@ -118,7 +118,7 @@ func assertGone(t *testing.T, path string) {
 
 func wantRekeyBlock(k seal.Key, before uint64) string {
 	return fmt.Sprintf("New verification key. Keep the old key too: it verifies entries before seq %d.\n", before) +
-		"Give verify every key you hold for this log, in any order.\n\n" + keyBlock(k)
+		"Give verify every key you hold for this log, in any order.\n\n" + keyBlock(k, 1)
 }
 
 func TestRekeyRefusesWithoutRoot(t *testing.T) {
@@ -201,10 +201,11 @@ func TestRekeyThroughSystemd(t *testing.T) {
 	if len(codes) != 1 {
 		t.Fatalf("stdout holds %d keys:\n%s", len(codes), out)
 	}
-	next, err := seal.DecodeRoot(codes[0])
-	if err != nil {
-		t.Fatal(err)
+	held, err := seal.DecodeRoot(codes[0])
+	if err != nil || held.Chain != 1 {
+		t.Fatalf("the printed key is of chain %d: %v", held.Chain, err)
 	}
+	next := held.Key
 	// The header and an event, then the rekey at 3; the new chain starts
 	// at 4.
 	if out != wantRekeyBlock(next, 4) {
@@ -216,7 +217,7 @@ func TestRekeyThroughSystemd(t *testing.T) {
 		t.Fatalf("calls %q, want %q", calls, want)
 	}
 	r.event(bash("id", "s"), "")
-	rep, err := verify.Run(verify.Options{Dir: r.dir, Roots: []seal.Key{r.root, next}})
+	rep, err := verify.Run(verify.Options{Dir: r.dir, Roots: seal.Roots(r.root, next)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,8 +437,9 @@ func TestRekeyUnconfirmedHandoverStillPrintsKey(t *testing.T) {
 	if code != 1 || len(codes) != 1 {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
 	}
-	next, err := seal.DecodeRoot(codes[0])
-	if err != nil || out != wantRekeyBlock(next, 4) {
+	held, err := seal.DecodeRoot(codes[0])
+	next := held.Key
+	if err != nil || held.Chain != 1 || out != wantRekeyBlock(next, 4) {
 		t.Fatalf("stdout %q, %v", out, err)
 	}
 	want := "orangebox: warning: orangeboxd recorded the rekey at seq 3, but no entry under the new key appeared within 300ms to confirm it. " +
@@ -603,10 +605,11 @@ func TestRekeyReplacesAPendingFileLeftBehind(t *testing.T) {
 	if len(codes) != 1 {
 		t.Fatalf("rekey printed %d keys:\n%s", len(codes), out)
 	}
-	next, err := seal.DecodeRoot(codes[0])
-	if err != nil {
-		t.Fatal(err)
+	held, err := seal.DecodeRoot(codes[0])
+	if err != nil || held.Chain != 1 {
+		t.Fatalf("the printed key is of chain %d: %v", held.Chain, err)
 	}
+	next := held.Key
 	// What the daemon took is the new offer, not the one left behind.
 	if taken.Start != seal.Start(next) || taken.Start == seal.Start(seal.Key{9}) {
 		t.Fatal("the daemon was handed the file that was left behind")

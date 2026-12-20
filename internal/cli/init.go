@@ -43,8 +43,9 @@ Log out and back in so your user picks up the "orangebox" group, then run:
   orangebox status
 `
 
-func keyBlock(k seal.Key) string {
-	return fmt.Sprintf(keyBlockText, seal.EncodeRoot(k))
+// keyBlock shows the root key k of the chain with ordinal chain.
+func keyBlock(k seal.Key, chain uint32) string {
+	return fmt.Sprintf(keyBlockText, seal.EncodeRoot(k, chain))
 }
 
 // adminFlags are the flags init and rekey take.
@@ -146,7 +147,7 @@ func runInit(args []string, sys System, stdout, stderr io.Writer) int {
 	// The key is printed before any step that depends on the rest of the
 	// system, so a failure there cannot lose it. No daemon has read the key
 	// file yet, so when the key cannot be printed it is withdrawn instead.
-	if _, err := io.WriteString(stdout, keyBlock(root)+initNextSteps); err != nil {
+	if _, err := io.WriteString(stdout, keyBlock(root, 0)+initNextSteps); err != nil {
 		_, _ = d.removeIfHeld(store.KeyFileName, created)
 		_, _ = d.removeIfHeld(store.ChainFileName, named)
 		return fail(stderr, "cannot print the key: %s; the key file was removed, run init again", rootCause(err))

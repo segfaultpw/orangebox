@@ -88,7 +88,7 @@ func TestUnremovableSideFileDoesNotStopTheDaemon(t *testing.T) {
 		t.Fatalf("finding of the removal: %+v", done)
 	}
 	r.stop()
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestSquattedSegmentNameIsAFinding(t *testing.T) {
 		t.Fatalf("the link's target changed: %q %v", data, err)
 	}
 	r.stop()
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestLostRekeyKeyFindingNamesTheRekeyEntry(t *testing.T) {
 	if len(got) != 1 || got[0].Ref != s || got[0].Severity != detect.Critical || !strings.Contains(got[0].Message, "its key file is missing") {
 		t.Fatalf("findings %+v, want one that refers to the rekey entry %d", got, s)
 	}
-	for _, roots := range [][]seal.Key{{e.root}, {next, e.root}} {
+	for _, roots := range [][]seal.Root{{{Key: e.root}}, {{Key: next, Chain: 1}, {Key: e.root}}} {
 		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: roots})
 		if err != nil {
 			t.Fatal(err)
@@ -236,7 +236,7 @@ func TestLostChainsIsACriticalFindingAtEveryStart(t *testing.T) {
 			t.Fatalf("finding %+v", f)
 		}
 	}
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 	if err != nil || rep.OK() || !strings.Contains(rep.ChainBreak, "does not name its key chain") {
 		t.Fatalf("verify: %+v %v", rep, err)
 	}

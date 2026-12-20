@@ -105,7 +105,7 @@ func TestSIGHUPTakesPendingKeyBeforeReloading(t *testing.T) {
 	}
 
 	r.sendEvent(bashHook(t, "pwd"))
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root, next}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root, next)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,7 @@ func TestSIGHUPRejectsBadPendingKey(t *testing.T) {
 				}
 				victim = ""
 			}
-			rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+			rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -443,7 +443,7 @@ func TestUnfinishedRekeyIsACriticalFinding(t *testing.T) {
 		t.Fatalf("findings %+v", got)
 	}
 	// The rekey took effect: the entries after it are under the new key.
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root, next}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root, next)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +468,7 @@ func TestRekeyFailureLeavesOldKeyInForce(t *testing.T) {
 	if !strings.Contains(r.logs.String(), "rekey: injected: disk full") {
 		t.Fatalf("daemon log does not report the failed rekey: %q", r.logs.String())
 	}
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,14 +548,14 @@ func TestRekeyCrashOrders(t *testing.T) {
 				t.Fatalf("side file left: %v", err)
 			}
 
-			both, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root, next}})
+			both, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root, next)})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !both.OK() || both.MACUncheckedFrom != 0 {
 				t.Fatalf("verify with both keys: %+v", both)
 			}
-			old, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+			old, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -648,7 +648,7 @@ func TestStalePendingKeyIsDiscardedAtStart(t *testing.T) {
 		if got := findingsOf(t, recs, RuleRekeyPendingDiscarded); len(got) != 1 || !reflect.DeepEqual(got[0], want) {
 			t.Fatalf("findings %+v, want %+v", got, want)
 		}
-		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 		if err != nil || !rep.OK() {
 			t.Fatalf("verify: %+v %v", rep, err)
 		}
@@ -667,7 +667,7 @@ func TestStalePendingKeyIsDiscardedAtStart(t *testing.T) {
 		if n := len(ofKind(r.records(), entry.KindRekey)); n != 1 {
 			t.Fatalf("%d rekey entries, want the one of the reload", n)
 		}
-		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root, next}})
+		rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root, next)})
 		if err != nil || !rep.OK() || len(rep.UnusedRoots) != 0 {
 			t.Fatalf("verify: %+v %v", rep, err)
 		}

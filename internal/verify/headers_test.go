@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/keytest"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
 )
@@ -93,7 +94,7 @@ func (f *forged) add(kind entry.Kind, data string, next ...seal.Key) uint64 {
 
 func (f *forged) verify(roots ...seal.Key) Report {
 	f.t.Helper()
-	r, err := Run(Options{Dir: f.dir, Roots: roots, Now: func() time.Time { return f.now }})
+	r, err := Run(Options{Dir: f.dir, Roots: keytest.Held(f.dir, roots...), Now: func() time.Time { return f.now }})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -119,10 +120,10 @@ func TestFirstHeaderNamesTheChainTheLogStartsIn(t *testing.T) {
 	assertChains(t, r, KeyChain{Start: 50, End: 52, State: ChainVerified})
 
 	// The ratchet costs the distance from the chain's start, not from seq 1.
-	if r, err := Run(Options{Dir: f.dir, Roots: []seal.Key{second}, MaxRatchet: 10}); err != nil || !r.OK() {
+	if r, err := Run(Options{Dir: f.dir, Roots: []seal.Root{{Key: second, Chain: 1}}, MaxRatchet: 10}); err != nil || !r.OK() {
 		t.Fatalf("budget of the distance from the chain's start: %+v %v", r, err)
 	}
-	if r, err := Run(Options{Dir: f.dir, Roots: []seal.Key{second}, MaxRatchet: 9}); err != nil || r.OK() || r.MACBudgetExhaustedAt != 50 {
+	if r, err := Run(Options{Dir: f.dir, Roots: []seal.Root{{Key: second, Chain: 1}}, MaxRatchet: 9}); err != nil || r.OK() || r.MACBudgetExhaustedAt != 50 {
 		t.Fatalf("one step short: %+v %v", r, err)
 	}
 
@@ -142,7 +143,7 @@ func TestFirstHeaderNamesTheChainTheLogStartsIn(t *testing.T) {
 	if r := f.verify(first); r.OK() || len(r.UnusedRoots) != 0 || prunedOf(r) != "[{0 0}]" {
 		t.Fatalf("verify with only the pruned chain's key: %+v", r)
 	}
-	if r, err := Run(Options{Dir: f.dir, Roots: []seal.Key{first, testRoot(0x33), second}, MaxRatchet: 9}); err != nil || r.OK() || r.MACBudgetExhaustedAt != 50 ||
+	if r, err := Run(Options{Dir: f.dir, Roots: seal.Roots(first, testRoot(0x33), second), MaxRatchet: 9}); err != nil || r.OK() || r.MACBudgetExhaustedAt != 50 ||
 		!slices.Equal(r.UnusedRoots, []int{1, 2}) || prunedOf(r) != "[{0 0}]" {
 		t.Fatalf("with the budget exhausted: %+v %v", r, err)
 	}

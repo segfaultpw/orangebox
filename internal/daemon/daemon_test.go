@@ -609,7 +609,7 @@ func TestCleanShutdownWritesDaemonStop(t *testing.T) {
 			t.Fatalf("%s left behind after shutdown: %v", p, err)
 		}
 	}
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1271,7 +1271,7 @@ func TestRefusedAppendStillAcksAndDoesNotSpin(t *testing.T) {
 		t.Fatalf("refused data %+v (%v), want the three events and the heartbeats tried meanwhile", lost, err)
 	}
 	r.stop()
-	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)})
 	if err != nil || !rep.OK() || rep.MACUncheckedFrom != 0 {
 		t.Fatalf("verify: %+v %v", rep, err)
 	}

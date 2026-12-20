@@ -18,8 +18,8 @@ import (
 func TestVerifyTakesKeysInAnyOrder(t *testing.T) {
 	l, next, _ := rekeyedLog(t)
 	for _, keys := range [][]string{
-		{seal.EncodeRoot(next), seal.EncodeRoot(l.root)},
-		{seal.EncodeRoot(next), seal.EncodeRoot(next), seal.EncodeRoot(l.root)},
+		{seal.EncodeRoot(next, 1), seal.EncodeRoot(l.root, 0)},
+		{seal.EncodeRoot(next, 1), seal.EncodeRoot(next, 1), seal.EncodeRoot(l.root, 0)},
 	} {
 		code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, keys...)}, nil)
 		want := "Key chains:  seq 1 to 3: verified\n             seq 4 to 5: verified\n"
@@ -34,7 +34,7 @@ func TestVerifyTakesKeysInAnyOrder(t *testing.T) {
 // verifies.
 func TestVerifyMissingKeyCostsOnlyItsChain(t *testing.T) {
 	l, next, _ := rekeyedLog(t)
-	code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(next))}, nil)
+	code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(next, 1))}, nil)
 	if code != 1 || errs != "" {
 		t.Fatalf("only the new key: %d %q\n%s", code, errs, out)
 	}
@@ -56,7 +56,7 @@ func TestVerifyMissingKeyCostsOnlyItsChain(t *testing.T) {
 	single.event(event.Event{SessionID: "s1", Event: event.Prompt}, "")
 	single.event(event.Event{SessionID: "s1", Event: event.Stop}, "")
 	single.close()
-	code, out, _ = runMain([]string{"verify", "--dir", single.dir, "--key-file", keyFile(t, seal.EncodeRoot(next))}, nil)
+	code, out, _ = runMain([]string{"verify", "--dir", single.dir, "--key-file", keyFile(t, seal.EncodeRoot(next, 1))}, nil)
 	if code != 1 || !strings.Contains(out, "             entries 1 to 3 do not verify with any key given: either their key is missing, or they were altered.\n"+
 		"             1 of the keys given matches nothing in this log.\n"+
 		"             key number 1 matches nothing in this log: the log may have been cut back to before that key's rekey, or the key belongs to another log.\n") ||
@@ -114,7 +114,7 @@ func TestVerifyPromptCountsEveryKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	asked := fakeTerminal(t, seal.EncodeRoot(wrong), seal.EncodeRoot(wrong), seal.EncodeRoot(l.root), "")
+	asked := fakeTerminal(t, seal.EncodeRoot(wrong, 0), seal.EncodeRoot(wrong, 0), seal.EncodeRoot(l.root, 0), "")
 	code, out, errs := runMain([]string{"verify", "--dir", l.dir}, nil)
 	if code != 1 || *asked != 4 || !strings.Contains(out, "Signatures:  FAILED using 3 keys from prompt\n             key number 1 matches nothing in this log: ") ||
 		strings.Contains(out, "do not verify") {

@@ -368,7 +368,7 @@ func (i *Instance) Log() []store.Record {
 // Verify checks the log with the instance's root key.
 func (i *Instance) Verify() verify.Report {
 	i.t.Helper()
-	r, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: []seal.Key{i.Root}})
+	r, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: seal.Roots(i.Root)})
 	if err != nil {
 		i.t.Fatal(err)
 	}

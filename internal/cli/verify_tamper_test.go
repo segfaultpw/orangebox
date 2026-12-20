@@ -12,6 +12,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/keytest"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
 	"github.com/segfaultpw/orangebox/internal/verify"
@@ -147,11 +148,11 @@ func (c *threeChains) decode(line []byte) entry.Line {
 
 func (c *threeChains) keyFile(order ...int) string {
 	c.t.Helper()
-	var codes []string
+	var keys []seal.Key
 	for _, i := range order {
-		codes = append(codes, seal.EncodeRoot(c.keys[i]))
+		keys = append(keys, c.keys[i])
 	}
-	return keyFile(c.t, codes...)
+	return keyFile(c.t, keytest.Codes(c.dir, keys...)...)
 }
 
 func (c *threeChains) report(order ...int) verify.Report {
@@ -160,7 +161,7 @@ func (c *threeChains) report(order ...int) verify.Report {
 	for _, i := range order {
 		roots = append(roots, c.keys[i])
 	}
-	rep, err := verify.Run(verify.Options{Dir: c.dir, Roots: roots})
+	rep, err := verify.Run(verify.Options{Dir: c.dir, Roots: keytest.Held(c.dir, roots...)})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -259,9 +260,9 @@ func TestVerifyEveryKeyGivenMustMatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			codes = append(codes, seal.EncodeRoot(junk))
+			codes = append(codes, seal.EncodeRoot(junk, 0))
 			if i < len(c.keys) {
-				codes = append(codes, seal.EncodeRoot(c.keys[i]))
+				codes = append(codes, keytest.Codes(c.dir, c.keys[i])...)
 			}
 		}
 		code, out, errs := runMain([]string{"verify", "--dir", c.dir, "--key-file", keyFile(t, codes...)}, nil)
@@ -296,7 +297,7 @@ func TestVerifyEveryKeyGivenMustMatch(t *testing.T) {
 func TestVerifyNeverPassesARekeyThatDidNotTakeEffect(t *testing.T) {
 	for _, noted := range []bool{true, false} {
 		l := lostKeyLog(t, noted)
-		code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root))}, nil)
+		code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root, 0))}, nil)
 		want := "Signatures:  OK (6 entries) using key from "
 		warning := "             the rekey at seq 3 did not take effect; the previous key continued\n"
 		chain := "             seq 4 to 6: verified with the previous key, the rekey at seq 3 did not take effect\n"
@@ -349,7 +350,7 @@ func TestVerifyNeverPassesARekeyThatDidNotTakeEffect(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root))}, nil)
+	code, out, errs := runMain([]string{"verify", "--dir", l.dir, "--key-file", keyFile(t, seal.EncodeRoot(l.root, 0))}, nil)
 	if code != 1 || errs != "" || !strings.Contains(out, "Signatures:  FAILED using key from ") {
 		t.Fatalf("a forged rekey and finding: exit %d %q\n%s", code, errs, out)
 	}

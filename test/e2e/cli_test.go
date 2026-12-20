@@ -18,6 +18,7 @@ import (
 
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/keytest"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
 )
@@ -604,11 +605,11 @@ func TestHeadMatchesLastEntry(t *testing.T) {
 	}
 }
 
-func writeKeyFile(t *testing.T, keys ...seal.Key) string {
+func writeKeyFile(t *testing.T, dir string, keys ...seal.Key) string {
 	t.Helper()
 	var b strings.Builder
-	for _, k := range keys {
-		b.WriteString(seal.EncodeRoot(k) + "\n")
+	for _, code := range keytest.Codes(dir, keys...) {
+		b.WriteString(code + "\n")
 	}
 	p := filepath.Join(t.TempDir(), "keys.txt")
 	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
@@ -619,7 +620,7 @@ func writeKeyFile(t *testing.T, keys ...seal.Key) string {
 
 func TestVerifyExitCodes(t *testing.T) {
 	i, _, _, _ := sampleSession(t)
-	keys := writeKeyFile(t, i.Root)
+	keys := writeKeyFile(t, i.StateDir, i.Root)
 	entries := len(i.Log())
 
 	r := i.CLI("verify", "--key-file", keys)
@@ -653,7 +654,7 @@ func TestVerifyExitCodes(t *testing.T) {
 	// A key that is not the log's key verifies none of its entries. That
 	// fails, and the output does not decide between a wrong key and an
 	// altered log.
-	if r := i.CLI("verify", "--key-file", writeKeyFile(t, wrong)); r.Code != 1 || !strings.Contains(r.Stdout, "Signatures:  FAILED") ||
+	if r := i.CLI("verify", "--key-file", writeKeyFile(t, i.StateDir, wrong)); r.Code != 1 || !strings.Contains(r.Stdout, "Signatures:  FAILED") ||
 		!strings.Contains(r.Stdout, fmt.Sprintf("entries 1 to %d do not verify with any key given: either their key is missing, or they were altered.", entries)) ||
 		!strings.Contains(r.Stdout, "key number 1 matches nothing in this log: ") {
 		t.Fatalf("wrong key: %+v", r)
@@ -730,7 +731,7 @@ func TestVerifyGapExitCodes(t *testing.T) {
 	dir, root := clockedLog(t, []step{
 		{0, entry.KindDaemonStart}, {time.Minute, entry.KindHeartbeat}, {pause, entry.KindDaemonStart}, {time.Minute, entry.KindHeartbeat},
 	})
-	r := RunCLI(t, nil, "verify", "--dir", dir, "--config", noConfig, "--key-file", writeKeyFile(t, root))
+	r := RunCLI(t, nil, "verify", "--dir", dir, "--config", noConfig, "--key-file", writeKeyFile(t, dir, root))
 	if r.Code != 2 || !strings.Contains(r.Stdout, "Gaps:        0 clean, 1 unclean\n") ||
 		!strings.Contains(r.Stdout, "unclean after seq 3: 2026-12-19 ") || !strings.Contains(r.Stdout, "Signatures:  OK (5 entries)") {
 		t.Fatalf("unclean gap: %+v", r)
@@ -773,7 +774,7 @@ func TestVerifyOnCopiedDir(t *testing.T) {
 		}
 	}
 	noConfig := filepath.Join(t.TempDir(), "absent.toml")
-	r := RunCLI(t, nil, "verify", "--dir", copyDir, "--config", noConfig, "--key-file", writeKeyFile(t, i.Root))
+	r := RunCLI(t, nil, "verify", "--dir", copyDir, "--config", noConfig, "--key-file", writeKeyFile(t, copyDir, i.Root))
 	entries := len(i.Log())
 	if r.Code != 0 || !strings.Contains(r.Stdout, fmt.Sprintf("Signatures:  OK (%d entries)", entries)) || !strings.Contains(r.Stdout, fmt.Sprintf("Hash chain:  OK (%d entries", entries)) {
 		t.Fatalf("verify on a copy: %+v", r)

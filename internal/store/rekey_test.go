@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/keytest"
 	"github.com/segfaultpw/orangebox/internal/leaktest"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
@@ -89,7 +90,7 @@ func (l *rekeyLog) appendEvents(s *store.Store, n int) {
 
 func (l *rekeyLog) verify(roots ...seal.Key) verify.Report {
 	l.t.Helper()
-	rep, err := verify.Run(verify.Options{Dir: l.dir, Roots: roots, Now: func() time.Time { return l.now }})
+	rep, err := verify.Run(verify.Options{Dir: l.dir, Roots: keytest.Held(l.dir, roots...), Now: func() time.Time { return l.now }})
 	if err != nil {
 		l.t.Fatal(err)
 	}
@@ -100,7 +101,7 @@ func noKeyIn(t *testing.T, notes []store.RecoveryNote, keys ...seal.Key) {
 	t.Helper()
 	for _, n := range notes {
 		for _, k := range keys {
-			if strings.Contains(n.Message, hex.EncodeToString(k[:])) || strings.Contains(n.Message, seal.EncodeRoot(k)) {
+			if strings.Contains(n.Message, hex.EncodeToString(k[:])) || strings.Contains(n.Message, seal.EncodeRoot(k, 0)[:len("obx1-")+59]) {
 				t.Fatalf("a key is in the note %q", n.Message)
 			}
 		}

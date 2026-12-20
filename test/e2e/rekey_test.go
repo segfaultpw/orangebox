@@ -21,6 +21,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/client"
 	"github.com/segfaultpw/orangebox/internal/daemon"
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/keytest"
 	"github.com/segfaultpw/orangebox/internal/leaktest"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
@@ -54,11 +55,11 @@ func (i *Instance) rekey() (code int, stdout, stderr string) {
 	return code, out.String(), errb.String()
 }
 
-func writeKeys(t *testing.T, keys ...seal.Key) string {
+func writeKeys(t *testing.T, dir string, keys ...seal.Key) string {
 	t.Helper()
 	var sb strings.Builder
-	for _, k := range keys {
-		sb.WriteString(seal.EncodeRoot(k) + "\n")
+	for _, code := range keytest.Codes(dir, keys...) {
+		sb.WriteString(code + "\n")
 	}
 	path := filepath.Join(t.TempDir(), "keys")
 	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
@@ -81,10 +82,11 @@ func TestRekeyEndToEnd(t *testing.T) {
 	if m == nil || len(codes) != 1 {
 		t.Fatalf("rekey output:\n%s", out)
 	}
-	next, err := seal.DecodeRoot(codes[0])
-	if err != nil {
-		t.Fatal(err)
+	held, err := seal.DecodeRoot(codes[0])
+	if err != nil || held.Chain != 1 {
+		t.Fatalf("the printed key is of chain %d: %v", held.Chain, err)
 	}
+	next := held.Key
 	if _, err := os.Lstat(filepath.Join(i.StateDir, daemon.RekeyPendingName)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("%s left in the state directory: %v", daemon.RekeyPendingName, err)
 	}
@@ -116,18 +118,18 @@ func TestRekeyEndToEnd(t *testing.T) {
 	}
 	newFrom := rekeys[0] + 1
 
-	both := i.CLI("verify", "--key-file", writeKeys(t, i.Root, next))
+	both := i.CLI("verify", "--key-file", writeKeys(t, i.StateDir, i.Root, next))
 	if both.Code != 0 || !strings.Contains(both.Stdout, "Signatures:  OK (") ||
 		!strings.Contains(both.Stdout, fmt.Sprintf("Rekeys:      at seq %d\n", rekeys[0])) {
 		t.Fatalf("verify with both keys: exit %d\n%s%s", both.Code, both.Stdout, both.Stderr)
 	}
 
-	old := i.CLI("verify", "--key-file", writeKeys(t, i.Root))
+	old := i.CLI("verify", "--key-file", writeKeys(t, i.StateDir, i.Root))
 	if old.Code != 1 || !strings.Contains(old.Stdout,
 		fmt.Sprintf("entries %d to %d do not verify with any key given: either their key is missing, or they were altered.", newFrom, i.Log()[len(i.Log())-1].Body.Seq)) {
 		t.Fatalf("verify with only the old key: exit %d\n%s%s", old.Code, old.Stdout, old.Stderr)
 	}
-	rep, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: []seal.Key{i.Root}})
+	rep, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: seal.Roots(i.Root)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,21 +138,21 @@ func TestRekeyEndToEnd(t *testing.T) {
 	}
 
 	// The keys are matched to the chains, so their order does not matter.
-	swapped := i.CLI("verify", "--key-file", writeKeys(t, next, i.Root))
+	swapped := i.CLI("verify", "--key-file", writeKeys(t, i.StateDir, next, i.Root))
 	if swapped.Code != 0 || !strings.Contains(swapped.Stdout, "Signatures:  OK (") ||
 		!strings.Contains(swapped.Stdout, fmt.Sprintf("Key chains:  seq 1 to %d: verified\n             seq %d to ", rekeys[0], newFrom)) {
 		t.Fatalf("verify with the new key first: exit %d\n%s%s", swapped.Code, swapped.Stdout, swapped.Stderr)
 	}
 
 	// The new key alone leaves only the old chain unchecked.
-	onlyNew := i.CLI("verify", "--key-file", writeKeys(t, next))
+	onlyNew := i.CLI("verify", "--key-file", writeKeys(t, i.StateDir, next))
 	if onlyNew.Code != 1 ||
 		!strings.Contains(onlyNew.Stdout, fmt.Sprintf("entries 1 to %d do not verify with any key given: either their key is missing, or they were altered.\n", rekeys[0])) ||
 		!strings.Contains(onlyNew.Stdout, fmt.Sprintf("Key chains:  seq 1 to %d: not verified by any key given\n             seq %d to ", rekeys[0], newFrom)) ||
 		strings.Contains(onlyNew.Stdout, "the first at seq") || strings.Contains(onlyNew.Stdout, "matches nothing") {
 		t.Fatalf("verify with only the new key: exit %d\n%s%s", onlyNew.Code, onlyNew.Stdout, onlyNew.Stderr)
 	}
-	rep, err = verify.Run(verify.Options{Dir: i.StateDir, Roots: []seal.Key{next}})
+	rep, err = verify.Run(verify.Options{Dir: i.StateDir, Roots: seal.Roots(next)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,10 +218,11 @@ func TestRekeyWhoseKeyIsLost(t *testing.T) {
 	if len(codes) != 1 {
 		t.Fatalf("rekey output:\n%s", out)
 	}
-	next, err := seal.DecodeRoot(codes[0])
-	if err != nil {
-		t.Fatal(err)
+	held, err := seal.DecodeRoot(codes[0])
+	if err != nil || held.Chain != 1 {
+		t.Fatalf("the printed key is of chain %d: %v", held.Chain, err)
 	}
+	next := held.Key
 	hook(t, i, "stop")
 	i.Stop()
 
@@ -236,7 +239,7 @@ func TestRekeyWhoseKeyIsLost(t *testing.T) {
 		t.Fatalf("entry %d after the lost rekey: %s %s", hdr.Body.Seq, hdr.Body.Kind, hdr.Body.Data)
 	}
 	for _, keys := range [][]seal.Key{{i.Root, next}, {next, i.Root}} {
-		r := i.CLI("verify", "--key-file", writeKeys(t, keys...))
+		r := i.CLI("verify", "--key-file", writeKeys(t, i.StateDir, keys...))
 		want := fmt.Sprintf("             the rekey at seq %d did not take effect; the previous key continued\n"+
 			"             the daemon recorded this at seq %d\n"+
 			"Key chains:  seq 1 to %d: verified\n"+
@@ -247,7 +250,7 @@ func TestRekeyWhoseKeyIsLost(t *testing.T) {
 			t.Fatalf("verify with the two keys held: exit %d\n%s%s", r.Code, r.Stdout, r.Stderr)
 		}
 	}
-	rep, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: []seal.Key{i.Root, next}})
+	rep, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: seal.Roots(i.Root, next)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,10 +374,11 @@ func TestRekeyDuringAFlood(t *testing.T) {
 			senders.Wait()
 			t.Fatalf("rekey %d during the flood: exit %d\nstdout:\n%s\nstderr:\n%s\ndaemon:\n%s", n+1, code, out, errs, i.Stderr())
 		}
-		next, err := seal.DecodeRoot(codes[0])
-		if err != nil {
-			t.Fatal(err)
+		held, err := seal.DecodeRoot(codes[0])
+		if err != nil || held.Chain != uint32(len(keys)) {
+			t.Fatalf("the printed key is of chain %d: %v", held.Chain, err)
 		}
+		next := held.Key
 		keys = append(keys, next)
 		start, err := strconv.ParseUint(m[1], 10, 64)
 		if err != nil {
@@ -397,12 +401,12 @@ func TestRekeyDuringAFlood(t *testing.T) {
 	if rekeys != 3 || rejected != 0 {
 		t.Fatalf("%d rekey entries and %d rekey-rejected findings, want 3 and 0", rekeys, rejected)
 	}
-	rep, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: keys})
+	rep, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: seal.Roots(keys...)})
 	if err != nil || !rep.OK() || len(rep.UnusedRoots) != 0 || rep.MACUncheckedFrom != 0 || len(rep.KeyChains) != 4 {
 		t.Fatalf("verify with the four keys: OK %v, unused %v, unchecked from %d, %d chains, break %q, %v",
 			rep.OK(), rep.UnusedRoots, rep.MACUncheckedFrom, len(rep.KeyChains), rep.ChainBreak, err)
 	}
-	res := i.CLI("verify", "--key-file", writeKeys(t, keys[3], keys[0], keys[2], keys[1]))
+	res := i.CLI("verify", "--key-file", writeKeys(t, i.StateDir, keys[3], keys[0], keys[2], keys[1]))
 	if res.Code != 0 || !strings.Contains(res.Stdout, "Signatures:  OK (") {
 		t.Fatalf("verify: exit %d\n%s%s", res.Code, res.Stdout, res.Stderr)
 	}

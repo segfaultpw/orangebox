@@ -477,7 +477,7 @@ func TestAddedSegmentWithHugeSeqDoesNotHang(t *testing.T) {
 	writeLines(t, filepath.Join(l.dir, "20261219-000000000000.jsonl"), [][]byte{forgedLine(t, huge, entry.KindHeartbeat, "")})
 
 	for _, budget := range []uint64{1 << 10, 0} {
-		r := runQuickly(t, Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: budget})
+		r := runQuickly(t, Options{Dir: l.dir, Roots: seal.Roots(l.root), MaxRatchet: budget})
 		assertBudgetExhausted(t, r, huge)
 		if r.ChainOK || r.Entries != 4 {
 			t.Fatalf("chain OK %v entries %d, want a break and 4 entries", r.ChainOK, r.Entries)
@@ -497,7 +497,7 @@ func TestForgedRekeyThenHugeSeqDoesNotHang(t *testing.T) {
 	const huge = math.MaxUint64 / 2
 	writeLines(t, path, append(lines, rk, forgedLine(t, huge, entry.KindHeartbeat, rkLine.Hash)))
 
-	r := runQuickly(t, Options{Dir: l.dir, Roots: []seal.Key{l.root, testRoot(0x22)}, MaxRatchet: 1 << 10})
+	r := runQuickly(t, Options{Dir: l.dir, Roots: seal.Roots(l.root, testRoot(0x22)), MaxRatchet: 1 << 10})
 	if r.OK() || !slices.Equal(r.BadMACs, []uint64{4, huge}) || r.MACBudgetExhaustedAt != 0 {
 		t.Fatalf("OK %v bad MACs %v budget exhausted at %d, want bad [4 %d] within budget", r.OK(), r.BadMACs, r.MACBudgetExhaustedAt, uint64(huge))
 	}
@@ -517,7 +517,7 @@ func TestManyJumpsExhaustTheBudget(t *testing.T) {
 			lines = append(lines, forgedLine(t, 2+(i+1)*1000, entry.KindHeartbeat, ""))
 		}
 		writeLines(t, path, lines)
-		r := runQuickly(t, Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: 3500})
+		r := runQuickly(t, Options{Dir: l.dir, Roots: seal.Roots(l.root), MaxRatchet: 3500})
 		assertBudgetExhausted(t, r, 4002)
 		if !slices.Equal(r.BadMACs, []uint64{1002, 2002, 3002}) {
 			t.Fatalf("bad MACs = %v, want the three jumps checked before the budget ran out", r.BadMACs)
@@ -536,7 +536,7 @@ func TestManyJumpsExhaustTheBudget(t *testing.T) {
 			lines = append(lines, forgedLine(t, 2+(i+1)*(maxJump-1), entry.KindHeartbeat, ""))
 		}
 		writeLines(t, path, lines)
-		r := runQuickly(t, Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: 1 << 16})
+		r := runQuickly(t, Options{Dir: l.dir, Roots: seal.Roots(l.root), MaxRatchet: 1 << 16})
 		assertBudgetExhausted(t, r, 2+maxJump-1)
 	})
 	t.Run("backwards seqs", func(t *testing.T) {
@@ -549,7 +549,7 @@ func TestManyJumpsExhaustTheBudget(t *testing.T) {
 			lines = append(lines, slices.Clone(lines[2]))
 		}
 		writeLines(t, path, lines)
-		r := runQuickly(t, Options{Dir: l.dir, Roots: []seal.Key{l.root}, MaxRatchet: 30})
+		r := runQuickly(t, Options{Dir: l.dir, Roots: seal.Roots(l.root), MaxRatchet: 30})
 		assertBudgetExhausted(t, r, 3)
 		if r.BadMACCount != 0 {
 			t.Fatalf("bad MACs = %v; the replayed entry is genuine", r.BadMACs)
