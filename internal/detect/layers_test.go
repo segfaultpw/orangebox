@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // payload is the command most tests hide.
@@ -690,8 +692,8 @@ func TestSizeLimit(t *testing.T) {
 			// The budget is checked every few hundred steps; the slack covers
 			// that granularity and a garbage collection under -race, and is
 			// tight enough to catch a phase that forgets to check.
-			if took > lim.Budget+30*time.Millisecond {
-				t.Fatalf("took %v with a budget of %v", took, lim.Budget)
+			if bound := timingtest.Plus(t, lim.Budget, 30*time.Millisecond); took > bound {
+				t.Fatalf("took %v with a budget of %v, bound %v", took, lim.Budget, bound)
 			}
 			checkInvariants(t, cmd, got, lim)
 		})
@@ -723,59 +725,80 @@ var revTail = "; echo '" + reverse(payload) + "' | rev | sh"
 
 // scanShapes are the worst inputs of the scans of Unwrap, a few tens of KB
 // each.
-func scanShapes() map[string]string {
+func scanShapes() map[string]string { return scanShapesOf(1) }
+
+// scanShapesOf is scanShapes with each shape of times as many units.
+func scanShapesOf(times int) map[string]string {
+	rep := func(unit string, n int) string { return strings.Repeat(unit, n*times) }
 	return map[string]string{
-		"su operands":          strings.Repeat("su ", 3500),
-		"shell option args":    "sh " + strings.Repeat("-o sh ", 6000),
-		"python option args":   "python3 " + strings.Repeat("-W python3 ", 4000),
-		"perl programs":        "perl " + strings.Repeat("-e perl ", 5000),
-		"node requires":        "node " + strings.Repeat("-r node ", 5000),
-		"script operands":      strings.Repeat("script ", 3000),
-		"decode calls":         strings.Repeat("atob('aWQ=') b64decode( base64.decode64 ", 800),
-		"hex runs":             strings.Repeat("0x4142434445464748 ", 2000),
-		"url escapes":          strings.Repeat("%61", 12000),
-		"padded base64":        strings.Repeat("QUJDREVGR0g= ", 3000),
-		"base64 runs":          strings.Repeat("QUJDREVGR0hJSktMTU5P ", 2000),
-		"nested substitutions": strings.Repeat("$(", 5000) + strings.Repeat(")", 5000),
-		"here-documents":       strings.Repeat("cat <<A\nA\n", 3000),
-		"backslash runs":       strings.Repeat(`\\\\\\x`, 4000),
-		"ansi-c strings":       strings.Repeat(`$'\x41' `, 4000),
-		"printf conversions":   "printf '" + strings.Repeat("%s", 4000) + "' " + strings.Repeat("a ", 4000),
-		"pipeline of decoders": "echo x " + strings.Repeat("| rev ", 4000),
-		"pipeline of cat":      "echo x " + strings.Repeat("| cat ", 4000) + "| sh",
-		"pipeline of echo -e":  strings.Repeat(`echo -e '\x41' | `, 1800) + "cat",
+		"su operands":          rep("su ", 3500),
+		"shell option args":    "sh " + rep("-o sh ", 6000),
+		"python option args":   "python3 " + rep("-W python3 ", 4000),
+		"perl programs":        "perl " + rep("-e perl ", 5000),
+		"node requires":        "node " + rep("-r node ", 5000),
+		"script operands":      rep("script ", 3000),
+		"decode calls":         rep("atob('aWQ=') b64decode( base64.decode64 ", 800),
+		"hex runs":             rep("0x4142434445464748 ", 2000),
+		"url escapes":          rep("%61", 12000),
+		"padded base64":        rep("QUJDREVGR0g= ", 3000),
+		"base64 runs":          rep("QUJDREVGR0hJSktMTU5P ", 2000),
+		"nested substitutions": rep("$(", 5000) + rep(")", 5000),
+		"here-documents":       rep("cat <<A\nA\n", 3000),
+		"backslash runs":       rep(`\\\\\\x`, 4000),
+		"ansi-c strings":       rep(`$'\x41' `, 4000),
+		"printf conversions":   "printf '" + rep("%s", 4000) + "' " + rep("a ", 4000),
+		"pipeline of decoders": "echo x " + rep("| rev ", 4000),
+		"pipeline of cat":      "echo x " + rep("| cat ", 4000) + "| sh",
+		"pipeline of echo -e":  rep(`echo -e '\x41' | `, 1800) + "cat",
 	}
 }
 
-// TestScansAreLinear feeds each scan its worst input of a few tens of KB.
-// A scan that restarts from every position runs out of budget on these
-// and loses the payload at the end.
+// TestScansAreLinear feeds each scan its worst input of a few tens of KB,
+// and four times that. A scan that restarts from every position takes
+// sixteen times as long on the larger one; with the default budget it
+// also runs out of time on the smaller and loses the payload at the end.
 func TestScansAreLinear(t *testing.T) {
 	lim := DefaultLimits()
-	inputs := scanShapes()
-	for name, prefix := range inputs {
+	// The comparison of sizes needs the time the scans take, not the
+	// budget's: with this one nothing runs out.
+	unbounded := lim
+	unbounded.Budget = time.Hour
+	small, large := scanShapes(), scanShapesOf(4)
+	for name, prefix := range small {
 		t.Run(name, func(t *testing.T) {
 			if len(prefix) < 9<<10 {
 				t.Fatalf("test setup: prefix is only %d bytes", len(prefix))
 			}
-			cmd := prefix + revTail
-			start := time.Now()
-			got, exhausted := Unwrap(cmd, lim)
-			took := time.Since(start)
-			t.Logf("%d bytes, %d layers, exhausted %v, took %v", len(cmd), len(got), exhausted, took)
-			if bare := textOnly(got); !slices.Contains(bare, layer(2, ViaRev, payload)) && !slices.Contains(bare, layer(1, ViaRev, payload)) {
-				t.Fatalf("payload not found after a %d byte prefix; exhausted %v, took %v", len(prefix), exhausted, took)
+			found := func(got []Layer) bool {
+				bare := textOnly(got)
+				return slices.Contains(bare, layer(2, ViaRev, payload)) || slices.Contains(bare, layer(1, ViaRev, payload))
 			}
-			// A quadratic scan takes the whole 50 ms budget on these inputs;
-			// a linear one needs about 1 ms, or ten times that under -race.
-			bound := 10 * time.Millisecond
-			if raceEnabled {
-				bound = 40 * time.Millisecond
+			// A linear scan needs about 1 ms of the 50 ms budget, or ten times
+			// that under the race detector, which on a slower machine can
+			// reach the budget.
+			if !raceEnabled {
+				cmd := prefix + revTail
+				got, exhausted := Unwrap(cmd, lim)
+				if !found(got) {
+					t.Fatalf("payload not found after a %d byte prefix within the default budget; exhausted %v", len(prefix), exhausted)
+				}
+				checkInvariants(t, cmd, got, lim)
 			}
-			if took > bound {
-				t.Fatalf("took %v, bound %v", took, bound)
-			}
-			checkInvariants(t, cmd, got, lim)
+			linearTo(t, 4, raceBound(10*time.Millisecond)*4, func(times int) time.Duration {
+				cmd := prefix + revTail
+				if times == 4 {
+					cmd = large[name] + revTail
+				}
+				var got []Layer
+				var exhausted bool
+				took := timingtest.CPUTime(t, func() { got, exhausted = Unwrap(cmd, unbounded) })
+				t.Logf("%d bytes, %d layers, exhausted %v, took %v", len(cmd), len(got), exhausted, took)
+				if !found(got) {
+					t.Errorf("payload not found after a %d byte prefix; exhausted %v, took %v", len(cmd)-len(revTail), exhausted, took)
+				}
+				checkInvariants(t, cmd, got, unbounded)
+				return took
+			})
 		})
 	}
 }
@@ -1234,8 +1257,8 @@ func FuzzUnwrap(f *testing.F) {
 		start := time.Now()
 		// unwrap, not Unwrap: the recover in UnwrapChecked would hide panics.
 		got, _ := unwrap(cmd, newRun(lim))
-		if took := time.Since(start); took > 20*lim.Budget {
-			t.Fatalf("took %v with a budget of %v", took, lim.Budget)
+		if took, bound := time.Since(start), timingtest.Scale(t, 20*lim.Budget); took > bound {
+			t.Fatalf("took %v with a budget of %v, bound %v", took, lim.Budget, bound)
 		}
 		checkInvariants(t, cmd, got, lim)
 	})
@@ -1261,8 +1284,8 @@ func FuzzUnwrapTightLimits(f *testing.F) {
 		}
 		start := time.Now()
 		got, _ := unwrap(cmd, r)
-		if took := time.Since(start); took > time.Second {
-			t.Fatalf("took %v with a budget of %v", took, lim.Budget)
+		if took, bound := time.Since(start), timingtest.Scale(t, time.Second); took > bound {
+			t.Fatalf("took %v with a budget of %v, bound %v", took, lim.Budget, bound)
 		}
 		checkInvariants(t, cmd, got, lim)
 	})

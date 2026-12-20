@@ -15,6 +15,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 func segmentPaths(t *testing.T, dir string) []string {
@@ -438,8 +439,8 @@ func runQuickly(t *testing.T, o Options) Report {
 		if res.err != nil {
 			t.Fatal(res.err)
 		}
-		if d := time.Since(start); d > 500*time.Millisecond {
-			t.Fatalf("Run took %v", d)
+		if d, bound := time.Since(start), timingtest.Below(t, 500*time.Millisecond, 5*time.Second); d > bound {
+			t.Fatalf("Run took %v, bound %v", d, bound)
 		}
 		return res.r
 	case <-time.After(5 * time.Second):

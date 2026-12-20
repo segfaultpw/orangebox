@@ -13,11 +13,17 @@ import (
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // ackLimit is how long a hook may take when the daemon is busy analysing
-// an earlier event: detection runs off the path of the ack.
-const ackLimit = 100 * time.Millisecond
+// an earlier event: detection runs off the path of the ack. It stays well
+// under the hundreds of milliseconds the analysis takes and the hook's
+// budget, or the test could not tell an ack that waited for it.
+func ackLimit(t testing.TB) time.Duration {
+	t.Helper()
+	return timingtest.Below(t, 100*time.Millisecond, 300*time.Millisecond)
+}
 
 // preToolUse is a Claude Code PreToolUse payload of one session.
 func preToolUse(t *testing.T, tool string, input map[string]any) []byte {
@@ -88,7 +94,7 @@ func rules(fs []detect.Finding) []string {
 
 func TestMaliciousHookProducesLinkedFinding(t *testing.T) {
 	i := Start(t)
-	assertSilentZero(t, "hook", i.Hook("pretooluse_bash"), hookLimit)
+	assertSilentZero(t, "hook", i.Hook("pretooluse_bash"), hookLimit(t))
 	ev := lastEvent(t, i)
 	fs, entries := waitFindings(t, i, ev.Body.Seq)
 	i.Stop()
@@ -115,8 +121,8 @@ func TestAckIsNotDelayedByDetection(t *testing.T) {
 	hostile := "echo x | tee " + strings.Repeat("f ", (1<<20-4096)/2)
 	first := RunHook(t, bash(t, hostile), "--harness", "claude-code", "--socket", i.Socket())
 	second := i.Hook("pretooluse_bash")
-	assertSilentZero(t, "the hook with the hostile command", first, ackLimit)
-	assertSilentZero(t, "the hook sent right after it", second, ackLimit)
+	assertSilentZero(t, "the hook with the hostile command", first, ackLimit(t))
+	assertSilentZero(t, "the hook sent right after it", second, ackLimit(t))
 
 	evs := events(i.Log())
 	if len(evs) != 2 {
@@ -141,7 +147,7 @@ func TestAckIsNotDelayedByDetection(t *testing.T) {
 
 func TestRulesReloadOnSIGHUP(t *testing.T) {
 	i := Start(t)
-	assertSilentZero(t, "hook", RunHook(t, bash(t, "terraform destroy -auto-approve"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit)
+	assertSilentZero(t, "hook", RunHook(t, bash(t, "terraform destroy -auto-approve"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
 	before := lastEvent(t, i)
 
 	i.WriteRule("10-team.toml", `
@@ -164,7 +170,7 @@ message = "terraform destroy is not for agents"
 		t.Fatalf("config_load data = %v", data)
 	}
 
-	assertSilentZero(t, "hook", RunHook(t, bash(t, "cd infra && terraform  destroy"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit)
+	assertSilentZero(t, "hook", RunHook(t, bash(t, "cd infra && terraform  destroy"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
 	after := lastEvent(t, i)
 	fs, _ := waitFindings(t, i, after.Body.Seq)
 	if len(fs) != 1 || fs[0].Rule != "no-destroy" || fs[0].Severity != detect.Critical || fs[0].Message != "terraform destroy is not for agents" || fs[0].Evidence != "terraform  destroy" {
@@ -201,13 +207,13 @@ func TestBrokenRulesFileKeepsOldRules(t *testing.T) {
 		!strings.Contains(fs[0].Message, "20-more.toml") || !strings.Contains(fs[0].Message, "regex") || entries[0].Body.Seq != load.Body.Seq+1 {
 		t.Fatalf("findings = %+v", fs)
 	}
-	if !strings.Contains(i.Stderr(), "20-more.toml") {
-		t.Fatalf("stderr = %q", i.Stderr())
+	if lines := i.WaitStderr("orangeboxd: load rules: "); len(lines) != 1 || !strings.Contains(lines[0], "20-more.toml") || !strings.Contains(lines[0], "regex") {
+		t.Fatalf("load rules lines %q, want one that names 20-more.toml and its regex", lines)
 	}
 
-	assertSilentZero(t, "hook", RunHook(t, bash(t, "terraform apply"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit)
+	assertSilentZero(t, "hook", RunHook(t, bash(t, "terraform apply"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
 	gone := lastEvent(t, i)
-	assertSilentZero(t, "hook", RunHook(t, bash(t, "terraform destroy"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit)
+	assertSilentZero(t, "hook", RunHook(t, bash(t, "terraform destroy"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
 	ev := lastEvent(t, i)
 	if fs, _ = waitFindings(t, i, ev.Body.Seq); len(fs) != 1 || fs[0].Rule != "no-destroy" || fs[0].Severity != detect.High {
 		t.Fatalf("the rule of the file that loads is gone: %+v", fs)
@@ -255,7 +261,7 @@ func TestLargeHookFloodStaysBounded(t *testing.T) {
 	var slowest time.Duration
 	for range n {
 		r := RunHook(t, hostile, "--harness", "claude-code", "--socket", i.Socket())
-		assertSilentZero(t, "hook", r, hookLimit)
+		assertSilentZero(t, "hook", r, hookLimit(t))
 		slowest = max(slowest, r.Took)
 	}
 	peak := vmHWM(t, i.cmd.Process.Pid)
@@ -337,9 +343,9 @@ func TestSessionCorrelationEndToEnd(t *testing.T) {
 	i := Start(t)
 	flagged := corpusLine(t, "reverse-shell")
 	write := preToolUse(t, "Write", map[string]any{"file_path": "/home/dev/proj/scripts/sync.sh", "content": "#!/bin/bash\nset -e\n" + flagged + "\n"})
-	assertSilentZero(t, "the Write hook", RunHook(t, write, "--harness", "claude-code", "--socket", i.Socket()), hookLimit)
+	assertSilentZero(t, "the Write hook", RunHook(t, write, "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
 	wrote := lastEvent(t, i)
-	assertSilentZero(t, "the Bash hook", RunHook(t, bash(t, "chmod +x scripts/sync.sh && ./scripts/sync.sh"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit)
+	assertSilentZero(t, "the Bash hook", RunHook(t, bash(t, "chmod +x scripts/sync.sh && ./scripts/sync.sh"), "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
 	ran := lastEvent(t, i)
 	fs, entries := waitFindings(t, i, ran.Body.Seq)
 	i.Stop()

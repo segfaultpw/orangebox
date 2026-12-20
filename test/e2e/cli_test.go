@@ -47,7 +47,7 @@ func hookWith(t *testing.T, i *Instance, fixture string, set map[string]any) uin
 		t.Fatal(err)
 	}
 	before := lastEventSeq(i)
-	assertSilentZero(t, fixture, RunHook(t, raw, "--harness", "claude-code", "--socket", i.Socket()), hookLimit)
+	assertSilentZero(t, fixture, RunHook(t, raw, "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
 	seq := lastEventSeq(i)
 	if seq == before {
 		t.Fatalf("%s: no event stored", fixture)

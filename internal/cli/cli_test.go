@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/client"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 	"github.com/segfaultpw/orangebox/internal/version"
 )
 
@@ -109,8 +110,8 @@ func TestReadInputStopsAtDeadlineAndCap(t *testing.T) {
 	if got := readInput(r, 10, start.Add(100*time.Millisecond)); len(got) != 0 {
 		t.Fatalf("read %q from a reader that never returned", got)
 	}
-	if took := time.Since(start); took < 100*time.Millisecond || took > 300*time.Millisecond {
-		t.Fatalf("readInput returned after %v, want at the 100ms deadline", took)
+	if took, bound := time.Since(start), timingtest.Plus(t, 100*time.Millisecond, 200*time.Millisecond); took < 100*time.Millisecond || took > bound {
+		t.Fatalf("readInput returned after %v, want at the 100ms deadline, by %v", took, bound)
 	}
 
 	got := readInput(strings.NewReader(strings.Repeat("x", 200<<10)), 150<<10, time.Now().Add(time.Second))

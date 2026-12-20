@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // metaCase is a sequence of the fourth reviewer's kind: a file of one
@@ -339,11 +340,8 @@ func TestSessionDroppedTextCost(t *testing.T) {
 	if limit := 64; calls > limit {
 		t.Errorf("%d analyses for one command, want at most %d", calls, limit)
 	}
-	bound := 2 * time.Second
-	if raceEnabled {
-		bound = 20 * time.Second
-	}
-	if took > bound {
+	// The count above is what bounds the work; the time is a backstop.
+	if bound := timingtest.Scale(t, raceBound(2*time.Second)); took > bound {
 		t.Errorf("took %v, bound %v", took, bound)
 	}
 }

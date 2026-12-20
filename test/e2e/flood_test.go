@@ -154,8 +154,10 @@ func TestPruneThenVerify(t *testing.T) {
 	if first.Body.Seq != data.Segments[2].LastSeq+1 || first.Body.Kind != entry.KindSegmentHeader || first.Segment != old[3].Name {
 		t.Fatalf("history starts with %s at seq %d in %s", first.Body.Kind, first.Body.Seq, first.Segment)
 	}
-	if !strings.Contains(i.Stderr(), "pruned 3 segments older than ") {
-		t.Fatalf("daemon output: %s", i.Stderr())
+	// The daemon says so after it has removed the segments, which the test
+	// has seen already.
+	if lines := i.WaitStderr("orangeboxd: pruned "); len(lines) != 1 || !strings.HasPrefix(lines[0], "orangeboxd: pruned 3 segments older than ") {
+		t.Fatalf("prune lines %q, want one for 3 segments", lines)
 	}
 
 	status := i.CLI("status")

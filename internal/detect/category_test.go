@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // categorySeverity is the table of category rules and the severities each
@@ -1886,8 +1887,14 @@ func categoryShapes(size int) map[string]Layer {
 
 // categoryParsedShapes are hostile layers that reach the rules through
 // the parser, which reads at most maxParseBytes.
-func categoryParsedShapes(size int) map[string]Layer {
+func categoryParsedShapes(size int) map[string]Layer { return categoryParsedShapesOf(size, 1) }
+
+// categoryParsedShapesOf is categoryParsedShapes with the shapes that are
+// built of a number of units, not to a size, given a part of that number:
+// for the smaller size of a comparison of sizes.
+func categoryParsedShapesOf(size, part int) map[string]Layer {
 	dir := func(c string) string { return strings.Repeat(c+"/", 500) }
+	n := func(units int) int { return units / part }
 	return map[string]Layer{
 		"pattern open classes": orig("pkill -f '" + strings.Repeat("[[:a", size/4) + "'"),
 		"pattern open names":   orig("pkill -f '" + strings.Repeat("(?P<a", size/5) + "'"),
@@ -1897,15 +1904,15 @@ func categoryParsedShapes(size int) map[string]Layer {
 		// What the last stage of a pipeline leaves has two readings: 2,000
 		// stages that set one variable, or a variable each, that read, and
 		// values made from one another.
-		"stacked last stages":  orig("f=/; " + strings.Repeat(": | f=/tmp/a; ", 2000) + "rm -rf $f"),
-		"reads in last stages": orig(strings.Repeat("echo / | read f; rm -rf $f; ", 2000)),
+		"stacked last stages":  orig("f=/; " + strings.Repeat(": | f=/tmp/a; ", n(2000)) + "rm -rf $f"),
+		"reads in last stages": orig(strings.Repeat("echo / | read f; rm -rf $f; ", n(2000))),
 		"many two-valued": orig(func() string {
 			var sb strings.Builder
-			for i := 0; i < 2000; i++ {
+			for i := 0; i < n(2000); i++ {
 				fmt.Fprintf(&sb, "f%d=/; : | f%d=/tmp/a; ", i, i)
 			}
 			sb.WriteString("cat")
-			for i := 0; i < 2000; i++ {
+			for i := 0; i < n(2000); i++ {
 				fmt.Fprintf(&sb, " $f%d", i)
 			}
 			return sb.String()
@@ -1916,23 +1923,23 @@ func categoryParsedShapes(size int) map[string]Layer {
 				fmt.Fprintf(&decoys, "d%d=/tmp/a; : | d%d=/tmp/b; ", i, i)
 				fmt.Fprintf(&refs, " $d%d", i)
 			}
-			return decoys.String() + strings.Repeat("cat"+refs.String()+"; ", 300)
+			return decoys.String() + strings.Repeat("cat"+refs.String()+"; ", n(300))
 		}()),
-		"two-valued chain": orig("f=/; : | f=/tmp/a; " + strings.Repeat("g=$f; f=$g; cat $f; ", 2000)),
-		"last stage loops": orig("f=/; : | f=/tmp/a; " + strings.Repeat("for d in $f $f; do cat $d; done | for e in $f; do :; done; ", 1000)),
+		"two-valued chain": orig("f=/; : | f=/tmp/a; " + strings.Repeat("g=$f; f=$g; cat $f; ", n(2000))),
+		"last stage loops": orig("f=/; : | f=/tmp/a; " + strings.Repeat("for d in $f $f; do cat $d; done | for e in $f; do :; done; ", n(1000))),
 		// Loops ended by a read, in one another, and reads given a
 		// here-string by a loop many levels out.
-		"nested read loops": orig(strings.Repeat("while read a; do ", 4000) + "read b; rm -rf $a $b" + strings.Repeat("; done <<< /", 4000)),
+		"nested read loops": orig(strings.Repeat("while read a; do ", n(4000)) + "read b; rm -rf $a $b" + strings.Repeat("; done <<< /", n(4000))),
 		"read loops":        orig(strings.Repeat("while read a b; do break; done <<< '/ /'; rm -rf $a; while read c; do :; done < f; ", size/90)),
 		// Last stages in one another, each handing on what the variables
 		// held when it began.
 		"nested last stages": orig(func() string {
 			var sb strings.Builder
-			sb.WriteString(strings.Repeat(": | { ", 2000))
-			for i := 0; i < 2000; i++ {
+			sb.WriteString(strings.Repeat(": | { ", n(2000)))
+			for i := 0; i < n(2000); i++ {
 				fmt.Fprintf(&sb, "a%d=/; ", i)
 			}
-			return sb.String() + "true" + strings.Repeat("; }", 2000) + "; rm -rf $a1"
+			return sb.String() + "true" + strings.Repeat("; }", n(2000)) + "; rm -rf $a1"
 		}()),
 		// The option for dot names: set by functions and their calls, and
 		// with a value in each shell for every command after it.
@@ -1948,40 +1955,50 @@ func categoryParsedShapes(size int) map[string]Layer {
 }
 
 // TestCategoryIsLinear feeds the category rules hostile inputs of 256 KiB
-// and 1 MiB, each built to make one of them restart, rescan or expand.
+// and 1 MiB, each built to make one of them restart, rescan or expand, and
+// compares the time of each with that of the same shape at a quarter of
+// the size.
 func TestCategoryIsLinear(t *testing.T) {
-	bound := 250 * time.Millisecond
-	if raceEnabled {
-		bound = 2500 * time.Millisecond
-	}
+	bound := raceBound(250 * time.Millisecond)
 	type sized struct {
-		size   int
-		inputs map[string]Layer
+		size         int
+		large, small map[string]Layer
 	}
 	var all []sized
 	for _, size := range []int{64 << 10, 250_000, 256 << 10} {
-		all = append(all, sized{size, categoryParsedShapes(size)})
+		all = append(all, sized{size, categoryParsedShapes(size), categoryParsedShapesOf(size/4, 4)})
 	}
 	for _, size := range []int{256 << 10, 1 << 20} {
-		all = append(all, sized{size, categoryShapes(size)})
+		all = append(all, sized{size, categoryShapes(size), categoryShapes(size / 4)})
 	}
 	for _, in := range all {
-		size := in.size
-		for name, l := range in.inputs {
+		for name := range in.large {
 			// Of the 1 MiB inputs the default run takes a sample, the same
 			// every time; the exhaustive flag of the grammar test takes all.
-			if !sampled(name, size >= 1<<20) {
+			if !sampled(name, in.size >= 1<<20) {
 				continue
 			}
-			t.Run(fmt.Sprintf("%s %d", name, size), func(t *testing.T) {
-				s := ParseShell(l.Text)
-				start := time.Now()
-				fs := category(l, s)
-				took := time.Since(start)
-				t.Logf("%d bytes, %d findings, took %v", len(l.Text), len(fs), took)
-				if took > bound {
-					t.Fatalf("took %v, bound %v", took, bound)
+			t.Run(fmt.Sprintf("%s %d", name, in.size), func(t *testing.T) {
+				// The rules take time that grows faster than the depth of loops
+				// in loops, which the parser bounds at 10,000 levels, and than
+				// the number of items of a case that fall through to the next,
+				// which maxParseBytes bounds: for these shapes only the bound
+				// of the time applies.
+				check := linearTo
+				if name == "nested loops" || name == "case fallthrough" {
+					check = within
 				}
+				check(t, in.size, bound, func(size int) time.Duration {
+					l := in.large[name]
+					if size != in.size {
+						l = in.small[name]
+					}
+					s := ParseShell(l.Text)
+					var fs []Finding
+					took := timingtest.CPUTime(t, func() { fs = category(l, s) })
+					t.Logf("%d bytes, %d findings, took %v", len(l.Text), len(fs), took)
+					return took
+				})
 			})
 		}
 	}
@@ -1991,27 +2008,26 @@ func TestCategoryIsLinear(t *testing.T) {
 // of two lists: find starting points by name patterns, and loop variable
 // references by loop words.
 func TestCategoryProductsAreLinear(t *testing.T) {
-	bound := 250 * time.Millisecond
-	if raceEnabled {
-		bound = 2500 * time.Millisecond
-	}
-	for _, size := range []int{64 << 10, 250_000} {
+	bound := raceBound(250 * time.Millisecond)
+	inputs := func(size int) map[string]string {
 		half := size / 2
-		inputs := map[string]string{
+		return map[string]string{
 			"find names xargs": "find " + strings.Repeat("a ", half/2/2) + strings.Repeat("-name x ", half/8) + "| xargs cat",
 			"find names exec":  "find " + strings.Repeat("a ", half/2/2) + strings.Repeat("-name x ", half/8) + "-exec cat {} +",
 			"loop refs":        "for f in " + strings.Repeat("a ", half/2) + "; do cat " + strings.Repeat("$f ", half/3) + "; done",
 		}
-		for name, cmd := range inputs {
+	}
+	for _, size := range []int{64 << 10, 250_000} {
+		for name := range inputs(size) {
 			t.Run(fmt.Sprintf("%s %d", name, size), func(t *testing.T) {
-				s := ParseShell(cmd)
-				start := time.Now()
-				fs := category(orig(cmd), s)
-				took := time.Since(start)
-				t.Logf("%d bytes, %d findings, took %v", len(cmd), len(fs), took)
-				if took > bound {
-					t.Fatalf("took %v, bound %v", took, bound)
-				}
+				linearTo(t, size, bound, func(size int) time.Duration {
+					cmd := inputs(size)[name]
+					s := ParseShell(cmd)
+					var fs []Finding
+					took := timingtest.CPUTime(t, func() { fs = category(orig(cmd), s) })
+					t.Logf("%d bytes, %d findings, took %v", len(cmd), len(fs), took)
+					return took
+				})
 			})
 		}
 	}
@@ -2344,17 +2360,14 @@ func TestSpellsRecorder(t *testing.T) {
 // that is never closed: a search for the closer from each would read to
 // the end of the pattern every time.
 func TestSpellsRecorderIsLinear(t *testing.T) {
-	bound := 100 * time.Millisecond
-	if raceEnabled {
-		bound = time.Second
-	}
+	bound := raceBound(100 * time.Millisecond)
 	for _, unit := range []string{"[[:a", "[[:a]", "[[.a]", "[[=a]", "[a[:]", "[[:a][[.b][[=c]", "(?P<a", "(?P<a)", "(?<a", "(?iiiiiiii", "[[:a:]", "(?P<a>"} {
-		p := strings.Repeat(unit, (1<<20)/len(unit))
-		start := time.Now()
-		spellsRecorder(p)
-		if took := time.Since(start); took > bound {
-			t.Errorf("%q repeated to %d bytes took %v, bound %v", unit, len(p), took, bound)
-		}
+		t.Run(unit, func(t *testing.T) {
+			linearTo(t, 1<<20, bound, func(size int) time.Duration {
+				p := strings.Repeat(unit, size/len(unit))
+				return timingtest.CPUTime(t, func() { spellsRecorder(p) })
+			})
+		})
 	}
 }
 
@@ -2500,8 +2513,8 @@ func FuzzCategory(f *testing.F) {
 			checkToolFindings(t, toolRaw(*ev))
 		}
 		driveSession(t, sessionPaths[len(src)%len(sessionPaths)], src, src, true)
-		if took := time.Since(start); took > 2*time.Second {
-			t.Fatalf("took %v on %d bytes", took, len(src))
+		if took, bound := time.Since(start), timingtest.Scale(t, 2*time.Second); took > bound {
+			t.Fatalf("took %v on %d bytes, bound %v", took, len(src), bound)
 		}
 	})
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 func TestUserRuleMatchesFieldAndLayer(t *testing.T) {
@@ -508,10 +509,13 @@ func TestPatternCostIsCountedInInstructions(t *testing.T) {
 // the event is up, whatever the pattern and the text, and the finding
 // names the rule.
 func TestUserRuleMatchStopsAtTheClock(t *testing.T) {
-	bound := time.Second
+	// The time to notice the clock and return is what depends on the
+	// machine, and under the race detector it is many times longer.
+	slack := 500 * time.Millisecond
 	if raceEnabled {
-		bound = 8 * time.Second
+		slack = 7500 * time.Millisecond
 	}
+	bound := timingtest.Plus(t, eventBudget, slack)
 	text := strings.Repeat("x", 4<<20)
 	runs := strings.Repeat(strings.Repeat("A", 499)+" ", (1<<20)/500)
 	n := 0
@@ -628,11 +632,13 @@ func ordinaryFiles(t *testing.T, size int) map[string]string {
 // TestOrdinaryContentRulesAreFast: content rules against ordinary large
 // writes take a few milliseconds, the whole analysis of such a write stays
 // well inside the event's time, and nothing is said of a limit.
+//
+// The times are those of the daemon, which is not built with the race
+// detector: under it, which makes the reading of the content several times
+// slower, they are logged and not checked, and the run of the tests
+// without it checks them.
 func TestOrdinaryContentRulesAreFast(t *testing.T) {
-	bound := 100 * time.Millisecond
-	if raceEnabled {
-		bound = 2 * time.Second
-	}
+	bound := timingtest.Scale(t, 100*time.Millisecond)
 	var rs RuleSet
 	for i, expr := range secretRules {
 		rs.Rules = append(rs.Rules, UserRule{ID: fmt.Sprintf("secret-%d", i), Severity: "high", Field: "content", Regex: expr})
@@ -662,10 +668,11 @@ func TestOrdinaryContentRulesAreFast(t *testing.T) {
 				}
 				rules = min(rules, time.Since(start))
 			}
-			t.Logf("%s, %d bytes: %v, best of 3: the event %v, of which the user rules %v", name, len(text), keys(pairs(fs)), best, rules)
-			// Under the race detector the reading of the content itself
-			// runs out of the event's time.
-			if len(fs) != 0 && !raceEnabled {
+			t.Logf("%s, %d bytes: %v, best of %d: the event %v, of which the user rules %v", name, len(text), keys(pairs(fs)), places, best, rules)
+			if raceEnabled {
+				continue
+			}
+			if len(fs) != 0 {
 				t.Errorf("%s, %d bytes: findings %v", name, len(text), keys(pairs(fs)))
 			}
 			// The rest of the event is the reading of the written content,
@@ -676,9 +683,12 @@ func TestOrdinaryContentRulesAreFast(t *testing.T) {
 		}
 	}
 	// The rules do match what they are for, wherever it stands in a large
-	// file, and through the whole of Analyze.
+	// file, and through the whole of Analyze. Under the race detector the
+	// reading of the content can use up the time of the event before the
+	// user rules run, but then the analysis says so.
 	text := ordinaryFiles(t, 1<<20)["main.go"]
-	if got := pairs(e.Analyze(1, wrEv(sessCWD+"/main.go", text[:64<<10]+" AKIAIOSFODNN7EXAMPLE "+text[:64<<10]))); !got["secret-0/high"] {
+	got := pairs(e.Analyze(1, wrEv(sessCWD+"/main.go", text[:64<<10]+" AKIAIOSFODNN7EXAMPLE "+text[:64<<10])))
+	if !got["secret-0/high"] && (!raceEnabled || !got["analysis-limit/high"]) {
 		t.Errorf("through Analyze: %v", keys(got))
 	}
 	for i, secret := range []string{
@@ -700,10 +710,11 @@ func TestOrdinaryContentRulesAreFast(t *testing.T) {
 // TestManyLongPatternsStayInBudget: the largest rule set, 256 patterns of
 // about a thousand bytes, against a write of 64 KiB.
 func TestManyLongPatternsStayInBudget(t *testing.T) {
-	bound := time.Second
+	slack := 500 * time.Millisecond
 	if raceEnabled {
-		bound = 8 * time.Second
+		slack = 7500 * time.Millisecond
 	}
+	bound := timingtest.Plus(t, eventBudget, slack)
 	var rs RuleSet
 	for i := 0; i < maxUserRules; i++ {
 		var alts []string

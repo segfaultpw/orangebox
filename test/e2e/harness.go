@@ -301,6 +301,46 @@ func (i *Instance) Stop() {
 // Stderr is what the daemon has written to stdout and stderr so far.
 func (i *Instance) Stderr() string { return i.stderr.String() }
 
+// noBusPrefix begins the line the daemon writes, at a time of its own,
+// each time it fails to reach logind on the system bus that Launch points
+// it at, where nothing listens.
+const noBusPrefix = "orangeboxd: cannot watch logind for suspend and resume, trying again: "
+
+// StderrLines are the whole lines the daemon has written to stdout and
+// stderr so far, without those of the missing system bus.
+func (i *Instance) StderrLines() []string {
+	var out []string
+	text := i.stderr.String()
+	// A line still being written has no newline yet.
+	text = text[:strings.LastIndexByte(text, '\n')+1]
+	for line := range strings.Lines(text) {
+		line = strings.TrimSuffix(line, "\n")
+		if !strings.HasPrefix(line, noBusPrefix) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// WaitStderr waits until the daemon has written a line that begins with
+// prefix and returns every such line. What the daemon writes reaches the
+// test through a pipe, so a line it wrote before an entry the test has
+// read may still be on its way.
+func (i *Instance) WaitStderr(prefix string) []string {
+	i.t.Helper()
+	var found []string
+	i.WaitFor(fmt.Sprintf("a line beginning %q from the daemon", prefix), func() bool {
+		found = found[:0]
+		for _, line := range i.StderrLines() {
+			if strings.HasPrefix(line, prefix) {
+				found = append(found, line)
+			}
+		}
+		return len(found) > 0
+	})
+	return found
+}
+
 func (i *Instance) kill() {
 	if i.cmd == nil {
 		return

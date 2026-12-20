@@ -29,6 +29,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/event"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 	"github.com/segfaultpw/orangebox/internal/verify"
 	"github.com/segfaultpw/orangebox/internal/version"
 )
@@ -551,8 +552,8 @@ func TestHeartbeatWhenIdle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if d := cur.Sub(prev); d < time.Second || d > 3*time.Second {
-			t.Fatalf("heartbeat %d came %v after the entry before it, want about 1s", rec.Body.Seq, d)
+		if d, bound := cur.Sub(prev), timingtest.Plus(t, time.Second, 2*time.Second); d < time.Second || d > bound {
+			t.Fatalf("heartbeat %d came %v after the entry before it, want about 1s and at most %v", rec.Body.Seq, d, bound)
 		}
 	}
 
@@ -734,7 +735,10 @@ func TestObserverDraftsFollowTriggerEntry(t *testing.T) {
 }
 
 func TestObserverDoesNotDelayAck(t *testing.T) {
-	o := &observer{delay: 400 * time.Millisecond}
+	// The ack must come well within the observer's delay, both scaled for
+	// the machine.
+	budget := timingtest.Scale(t, 200*time.Millisecond)
+	o := &observer{delay: 2 * budget}
 	r := newEnv(t).start(o)
 	seen := func() int {
 		o.mu.Lock()
@@ -744,11 +748,11 @@ func TestObserverDoesNotDelayAck(t *testing.T) {
 	send := func(name string) {
 		t.Helper()
 		start := time.Now()
-		if err := client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, name), 200*time.Millisecond); err != nil {
+		if err := client.Send(r.cfg.IngestSocket(), "claude-code", fixture(t, name), budget); err != nil {
 			t.Fatalf("%s: ack waited for the observer: %v", name, err)
 		}
-		if took := time.Since(start); took >= 200*time.Millisecond {
-			t.Fatalf("%s: Send took %v", name, took)
+		if took := time.Since(start); took >= budget {
+			t.Fatalf("%s: Send took %v, bound %v", name, took, budget)
 		}
 	}
 	send("pretooluse_bash")

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // find returns the finding of rule on layer among fs.
@@ -239,10 +240,13 @@ func TestClockCutsAndSaysWhat(t *testing.T) {
 // analysis-limit, and one that ran past the event's budget must say so.
 func TestAnalyzeStaysWithinBudget(t *testing.T) {
 	const size = 4 << 20
-	bound := time.Second
+	slack := 500 * time.Millisecond
 	if raceEnabled {
-		bound = 6 * time.Second
+		slack = 5500 * time.Millisecond
 	}
+	bound := timingtest.Plus(t, eventBudget, slack)
+	// Past this an analysis has run into the clock, and says so.
+	unlimited := timingtest.Plus(t, eventBudget, eventBudget/2)
 	cmds := map[string]string{"many wrapped commands": bigCommand(size)}
 	for name, cmd := range hostileShell(size) {
 		cmds["shell "+name] = cmd
@@ -301,7 +305,7 @@ func TestAnalyzeStaysWithinBudget(t *testing.T) {
 					t.Fatalf("neither findings nor analysis-limit, and the command holds %v", keys(pairs(lost)))
 				}
 			}
-			if took > eventBudget+eventBudget/2 && !raceEnabled && !got["analysis-limit/high"] {
+			if took > unlimited && !raceEnabled && !got["analysis-limit/high"] {
 				t.Fatalf("took %v and does not say that it stopped at a limit", took)
 			}
 			assertRefs(t, fs, 2)
@@ -788,12 +792,13 @@ func driveEngine(t *testing.T, rs RuleSet, evs ...event.Event) {
 	if raceEnabled {
 		margin = 5 * time.Second
 	}
+	bound := timingtest.Plus(t, eventBudget, margin)
 	for i, ev := range evs {
 		seq := uint64(i + 1)
 		start := time.Now()
 		fs := e.Analyze(seq, ev)
-		if took := time.Since(start); took > eventBudget+margin {
-			t.Fatalf("event %d took %v", i, took)
+		if took := time.Since(start); took > bound {
+			t.Fatalf("event %d took %v, bound %v", i, took, bound)
 		}
 		type key struct {
 			rule  string
