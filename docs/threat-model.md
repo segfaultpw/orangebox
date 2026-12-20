@@ -159,15 +159,21 @@ It can:
   hook's 400 ms, so that the next command runs before it is on record, or,
   if the hook's connection is closed twice at the cap, is not recorded at
   all. That is one reason flooding is made loud.
-- Keep its own large file writes out of the log. A hook event larger than
-  64 KiB (a `Write` or `Edit` with large content, a `PostToolUse` with a
-  large response) is itself a large message. While the agent's own large
-  messages hold the uid's 64 MiB budget, such an event waits for room; the
-  hook gives up after 400 ms, the tool runs, and the daemon closes the
-  waiting connection at its read deadline without recording the event,
-  counting it in `intake-bytes-full`. The agent can thus write a large
-  file with no record of its content or even of the call, at the price of
-  the `intake-bytes-full` and `intake-flood` findings it causes.
+- Reduce the record of its own large file writes. A hook event larger
+  than 64 KiB (a `Write` or `Edit` with large content, a `PostToolUse`
+  with a large response) is itself a large message. While the agent's own
+  large messages hold the uid's 64 MiB budget, such an event waits for
+  room; after at most 250 ms of its 400 ms the hook sends a reduced copy
+  under 64 KiB instead, which the daemon reads without the budget and
+  writes ahead of large messages. The record of the write is then the
+  copy: the tool, the path and the beginning of the content, with the rest
+  only as its size and SHA-256 (see
+  [protocol.md](protocol.md#reduced-copies)). What was cut is not analysed
+  by detection and cannot be read later. If the whole event did reach the
+  daemon and only its acknowledgement was late, both are in the log and the
+  hashes tie them together. The flood raises `intake-bytes-full` and
+  usually `intake-flood`; a flood of small messages on top can still delay
+  or keep out the copy itself, as for any event.
 - Fill the disk. Below the storage floor (the larger of
   `storage.floor_bytes`, default 512 MiB, and `storage.floor_percent`,
   default 5 percent, of the file system holding the log) the daemon
@@ -350,6 +356,17 @@ starts the new chain in a new segment, and `rekey` prints the new key once
 it has seen that the new chain is the one it offered. It needs the daemon
 running.
 
+When `rekey` saw neither the handover nor a rejection within 5 seconds, it
+prints the key anyway and exits 1 with: "orangeboxd was signalled and the
+key offer was removed, but within 5s the log showed no rekey entry, no
+entry sealed with the new key and no rejection of it. The key above is in
+force only if a later orangebox verify accepts it: put every key you hold
+for this log in a file, this one included, and run "orangebox verify
+--key-file <file>"." Keep the printed key and do that: if `verify` accepts
+the new key as the key of a chain, it is in force; if it reports the key
+as matching nothing, either the rekey did not take effect or the log was
+cut back past it, so look at what the log shows around that time.
+
 Use it when you lost a key, when someone may have seen one, or to rotate
 keys on a schedule. After a lost key, the old chain's signatures can no
 longer be checked: `verify` with the new key checks everything after the
@@ -391,7 +408,8 @@ key, because verify cannot know about a key it was never given.
   it until the daemon takes it, or `rekey` withdraws it after 5 seconds, and
   in `seal.key.next` while the daemon switches chains. A `rekey` that is
   killed before it withdraws its offer leaves `rekey.pending` until it is
-  removed: by the daemon's next start or the next `rekey` once it is older
+  removed: by the daemon's next start (which records
+  `rekey-pending-discarded`, low) or the next `rekey` once it is older
   than 30 seconds, or by the daemon's next reload, which rejects it when it
   is older than 30 seconds. That start state belongs to a chain whose key
   nobody was shown. A reload sooner than that takes the offer and starts
@@ -432,16 +450,25 @@ key, because verify cannot know about a key it was never given.
   and `verify` fails on its first header. The way out is a new log: move
   the state directory aside and run `sudo orangebox init`.
 - **Flooding is loud, not prevented** (see the agent's section above).
+  orangebox is a recorder, not a guard. Flooding it or starving it of
+  memory or disk is not prevented: it is made loud, and it is attributable.
+  Every event entry, reduced copies included, carries the uid and pid of the
+  process that sent it and, when the harness gives one, its session, and
+  the `intake-flood`, `intake-conns-full` and `intake-bytes-full` findings
+  name the uid that caused them. A `refused` entry gives only how many
+  entries were lost and when.
 - **Disk exhaustion drops raw bodies, then events.** Below the storage
   floor new events keep their normalized fields but not the content of file
   writes and tool output. When the disk is completely full, events are
   acknowledged and lost, and a later `refused` entry counts them. Put the
   state directory on a file system of its own, or give your account a disk
   quota, if the agent can write to the file system the log is on.
-- **Large events can be kept out.** A hook event over 64 KiB that cannot
-  get room in its uid's budget within the hook's 400 ms is not recorded;
-  the agent can arrange that for its own large file writes by flooding
-  large messages, which `intake-bytes-full` and `intake-flood` report.
+- **Large events can be reduced.** A hook event over 64 KiB that does not
+  get into the log whole within 250 ms is recorded as a reduced copy: its
+  path and the beginning of its content, with the rest only as a size and
+  a hash. The agent can arrange that for its own large file writes by
+  flooding large messages, which `intake-bytes-full` and `intake-flood`
+  report. What was cut is neither analysed nor readable later.
 - **Retention can stall.** When retention meets a segment whose age it
   cannot tell, it stops there and raises `retention-stalled` (medium, at
   most once a day); the log then grows past `retention_days` until someone

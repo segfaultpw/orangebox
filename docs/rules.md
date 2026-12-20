@@ -324,6 +324,23 @@ Variables and shell state:
   the shells behave, but a shell started with `dotglob` set elsewhere would
   differ.
 
+Size:
+
+- The shell parser reads commands of at most 256 KiB (`maxParseBytes` in
+  `internal/detect`). A longer command is read by the tokenizer as plain
+  words split into pipelines, within a time limit of its own, and raises
+  `unparseable-command` at low. The rules that look at pipelines, programs,
+  arguments, paths and URLs still apply to what the tokenizer read (a
+  `curl ... | sh` at the start of a 1.5 MiB command is still
+  `pipe-to-shell`); what only the parser gives does not: the values of
+  variables and their bash and zsh readings, loops, functions and subshell
+  scopes. Decoded layers are still unwrapped, each layer under the same
+  256 KiB bound.
+- A reduced copy, which `orangebox hook` sends when the daemon does not
+  take a large event in time, holds only the heads of long values.
+  Detection reads the copy; what was cut is not analysed. See
+  [protocol.md](protocol.md#reduced-copies).
+
 Execution the analysis does not see:
 
 - Shell code embedded in Python, Perl or Node strings is not parsed as

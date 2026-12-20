@@ -72,7 +72,8 @@ make package-arch ARCH_BUILD_DIR="$dir"
 sudo pacman -U "$dir"/orangebox-[0-9]*.pkg.tar.zst
 ```
 
-On other distributions, build and install from source:
+On other distributions, build and install from source. Build as your own
+user; `sudo make install` only copies the files and needs no Go toolchain:
 
 ```sh
 git clone https://github.com/segfaultpw/orangebox.git
@@ -85,16 +86,33 @@ Both install the two binaries (`orangebox` and the daemon `orangeboxd`),
 the systemd units, the `orangebox` system user and group, a commented
 default configuration in `/etc/orangebox/config.toml`, and the Claude Code
 hook registration in
-`/etc/claude-code/managed-settings.d/50-orangebox.json`. Hooks in managed
-settings cannot be removed or switched off by user or project settings;
-your own hooks keep working. Check the install with:
+`/etc/claude-code/managed-settings.d/50-orangebox.json`. The Arch package
+also installs this README and the documents of `docs/` under
+`/usr/share/doc/orangebox`, and the licence under
+`/usr/share/licenses/orangebox`. Hooks in managed settings cannot be
+removed or switched off by user or project settings; your own hooks keep
+working. Check the install with:
 
 ```sh
 orangebox version
 ```
 
-`sudo make uninstall` and removing the package leave the log in
-`/var/lib/orangebox` in place.
+To uninstall, stop and disable the units first; neither pacman nor
+`make uninstall` does it:
+
+```sh
+sudo systemctl disable --now orangeboxd.service orangeboxd.socket orangeboxd-alerts.socket
+systemctl --user disable --now orangebox-notify.service
+```
+
+Then remove the package (`sudo pacman -R orangebox`) or run
+`sudo make uninstall` from the checkout. Left in place either way: the
+log and its key state in `/var/lib/orangebox`, any rules in
+`/etc/orangebox/rules.d`, and the `orangebox` user and group (remove them
+with `sudo userdel orangebox`, then `sudo groupdel orangebox` if the group
+remains). A changed configuration is kept too: pacman saves it as
+`/etc/orangebox/config.toml.pacsave`, and `make uninstall` leaves a
+modified `config.toml` where it is.
 
 ## First run
 
@@ -138,8 +156,8 @@ Each line starts with `ok` or `FAIL`:
 | `log` | You can read the log directory. A failure here usually means you have not logged in again since `init`. |
 | `hooks` | The managed settings file runs `orangebox` on the hook events. |
 | `notifier` | A desktop notifier is attached to the alert stream. |
-| `last entry` | The newest entry is at most three heartbeats old, so the daemon is writing. |
-| `chain` | The newest 1,000 entries link up. This is a quick check; `orangebox verify` checks everything. |
+| `last entry` | The newest entry is at most three heartbeats old, so the daemon is writing. An entry time less than a second ahead of the clock reads as "just now". |
+| `chain` | The newest entries link up: "the newest 1,000 entries link up; run orangebox verify for the whole log", or for a shorter log "the last N entries link up". This is a quick check; `orangebox verify` checks everything. |
 | `storage` | Free space is above the storage floor, so events are stored with their raw body. |
 | `intake` | No uid is flooding the intake now. |
 | `retention` | The `retention_days` setting, and the date of the oldest segment. |
@@ -253,8 +271,12 @@ power loss or a kill), or a rekey that did not take effect. If you have run
 `sudo orangebox rekey`, you hold more than one key: always give `verify`
 every key you hold for the log, in any order. A log cut back to before a
 rekey passes if you leave out the later key, because verify cannot know
-about a key it was never given. When to rekey, and what it does and does
-not protect, is in
+about a key it was never given. If `sudo orangebox rekey` could not
+confirm the handover, it still prints the new key and ends with "The key
+above is in force only if a later orangebox verify accepts it": keep the
+key, put it in a file with every other key you hold, and run
+`orangebox verify --key-file <file>`. When to rekey, and what it does and
+does not protect, is in
 [docs/threat-model.md](docs/threat-model.md#what-rekey-is-for).
 `orangebox verify --dir <copy>` checks a copy of `/var/lib/orangebox` on
 another machine.
@@ -364,6 +386,14 @@ segment has been looked at.
 These are accepted, and [docs/threat-model.md](docs/threat-model.md) covers
 each in more depth.
 
+orangebox is a recorder, not a guard. Flooding it or starving it of
+memory or disk is not prevented: it is made loud, and it is attributable.
+Every event entry, reduced copies included, carries the uid and pid of the
+process that sent it and, when the harness gives one, its session, and the
+`intake-flood`, `intake-conns-full` and `intake-bytes-full` findings name
+the uid that caused them. A `refused` entry gives only how many entries
+were lost and when.
+
 - **The hook waits at most 400 ms.** Normally the daemon confirms an entry
   within a few milliseconds and the tool runs only after its call is on
   record. Past 400 ms the hook gives up, exits 0 and the tool runs, so the
@@ -375,14 +405,20 @@ each in more depth.
   messages queues up with them and can delay the record of its next command
   past the time it runs, or keep it out of the log. That is one reason
   flooding is made loud.
-- **The agent can keep its own large file writes out of the log.** A hook
+- **The agent can reduce the record of its own large file writes.** A hook
   event over 64 KiB (a `Write` or `Edit` with large content, a
-  `PostToolUse` with a large response) is a large message like any other.
-  While the agent's own flood of large messages holds the 64 MiB that one
-  uid may have in memory, the event waits for room, the hook gives up after
-  400 ms, and the daemon closes the connection without recording the event,
-  counting it in `intake-bytes-full`. More generally, an event on a
-  connection the daemon closes to make room (`intake-conns-full`,
+  `PostToolUse` with a large response) is a large message. While the
+  agent's own flood of large messages holds the 64 MiB that one uid may
+  have in memory, the event waits for room. After at most 250 ms the hook
+  sends a reduced copy instead, under 64 KiB: the tool, the path and the
+  beginning of the content are in the log, the rest only as its size and
+  SHA-256. What was cut is not analysed by detection and cannot be read
+  later. If the whole event did get through and only its acknowledgement
+  was late, both are in the log and the hashes tie them together.
+  `orangebox show` says when an entry is a reduced copy; `log` and `tail`
+  do not mark it. A flood of small messages on top can still delay or
+  keep out the copy itself, as for any event. More generally, an event on
+  a connection the daemon closes to make room (`intake-conns-full`,
   `intake-bytes-full`) is not recorded unless it is sent again; the hook
   sends it once more.
 - **Root can cut the tail or replace everything.** Replacing the log, or
@@ -409,10 +445,11 @@ each in more depth.
 - **A killed `orangebox rekey` leaves its offer behind.** The file
   `rekey.pending` then holds the new chain's start state until the
   daemon's next start, the next `rekey` after 30 seconds, or a reload. A
-  reload within those 30 seconds takes it and starts a chain whose key
-  nobody was shown: `verify` then fails for that chain's entries, and
-  another rekey does not make them verify. Wait 30 seconds before
-  reloading after a killed rekey.
+  daemon that discards it at start records `rekey-pending-discarded` (low);
+  no key changed. A reload within those 30 seconds takes it and starts a
+  chain whose key nobody was shown: `verify` then fails for that chain's
+  entries, and another rekey does not make them verify. Wait 30 seconds
+  before reloading after a killed rekey.
 - **A power loss can leave the key file ahead of the log.** The daemon
   recovers at the next start and records a critical `key-log-mismatch`
   finding saying so, and `verify` then reports a break at that point.
@@ -462,6 +499,20 @@ anything that can write to a Unix socket can speak the intake protocol
 directly. Events from a harness without an adapter are recorded and scanned
 for indicators; an adapter normalizes them for the full analysis. The
 contract is in [docs/protocol.md](docs/protocol.md).
+
+## Developing
+
+`make build` builds both binaries into `bin/`. `make check` runs gofmt,
+`go vet`, golangci-lint and the test suite with `-short`, which leaves out
+the load tests. `make test-load` runs everything, the load tests included;
+they write gigabytes to the temporary directory, so point `TMPDIR` at a
+disk, not at a `/tmp` held in memory:
+
+```sh
+make check
+mkdir -p "$HOME/.cache/orangebox-test"
+TMPDIR="$HOME/.cache/orangebox-test" make test-load
+```
 
 ## License
 

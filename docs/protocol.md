@@ -86,8 +86,8 @@ open instead, and says so in the log:
   limit. Most hook events are far below 64 KiB and never wait for this
   budget; an event that carries a large file write or tool output is a
   large message like any other, and a flood of large messages from the
-  same uid can keep it waiting past the hook's 400 ms, after which it is
-  not recorded.
+  same uid can keep it waiting. `orangebox hook` then sends a reduced copy
+  (below).
 - **Rate.** A rate above `flood.events_per_second` (default 200) from one
   uid that lasts `flood.sustain_seconds` (default 5) raises the critical
   finding `intake-flood`, at most once per uid every 60 seconds; while the
@@ -108,6 +108,15 @@ finish within the 500 ms it promises the harness, and on any failure it
 exits 0 without printing anything. When the daemon closes the connection
 without an ack (an eviction at the connection cap, for example), the hook
 sends the event once more in what is left of the 400 ms.
+
+An event whose envelope is 64 KiB or more (`client.SmallMessage`, the size
+the daemon reads without the byte budget) is offered whole for five eighths
+of what is left of the 400 ms, at most 250 ms (`client.FullTry`), the one
+retry included. Meanwhile the hook builds a reduced copy. If the whole
+event is not acknowledged in that time, the hook sends the copy in the
+time that is left. The copy's envelope is at most 60 KiB
+(`client.ReducedMax`), so the daemon reads it without the budget and
+writes it ahead of large messages. See [Reduced copies](#reduced-copies).
 
 The daemon reads connections concurrently, so a slow sender does not delay
 anyone else, but a single writer appends the entries one at a time. Messages
@@ -144,7 +153,7 @@ Nothing is ever dropped for failing to parse:
 
 | What arrives | What is stored |
 |---|---|
-| A valid envelope for a harness with an adapter | The event, normalized by the adapter. A `tool_input` over 1 MiB or a `tool_response` over 8 KiB (the defaults) is first replaced by `{"truncated": true, "size": ..., "sha256": ..., "head": ...}`: its size, its SHA-256 and its first part. |
+| A valid envelope for a harness with an adapter | The event, normalized by the adapter. In the stored raw, a `tool_input` over 1 MiB or a `tool_response` over 8 KiB (the defaults) is then replaced by `{"truncated": true, "size": ..., "sha256": ..., "head": ...}`: its size, its SHA-256 and its first part. |
 | A valid envelope whose `event` the adapter cannot read (not a JSON object) | The event as received, with `harness` as given and `event` set to `other`. |
 | A valid envelope for a harness without an adapter | The event as received, with `harness` as given and `event` set to `other`. Every string in it gets the indicator rules. |
 | Anything else: not JSON, a wrong or extra key, `v` other than `1`, an empty `harness`, or a message over the limit | The message base64 encoded as `raw: {"unparsed_b64": "..."}`, with `"truncated": true` when it was over the limit and cut to it, harness `unknown` and `event` set to `other`. Its strings, or the whole message when it is not JSON, get the indicator rules. |
@@ -180,6 +189,64 @@ always exits 0 and prints nothing:
 orangebox hook --harness my-harness < event.json
 ```
 
+## Reduced copies
+
+A reduced copy is the event as the harness gave it, with the same members
+in the same order and every value that is short enough unchanged. Strings
+longer than a bound are cut to their head at a character boundary; the
+bound starts at 4,096 bytes and is halved, down to 64, until the copy fits.
+If even that does not fit, objects and arrays give way to the head of their
+JSON text, from the deepest level up. An event that is not a JSON object
+becomes an object holding only the marker. The marker is the last top-level
+member, `orangebox_reduced`:
+
+| Field | Meaning |
+|---|---|
+| `reason` | Why the copy was sent, such as `the daemon did not acknowledge the whole event within 249ms`. |
+| `event_bytes`, `event_sha256` | Size and SHA-256 of the event exactly as the harness gave it. |
+| `envelope_bytes`, `envelope_sha256` | Size and SHA-256 of the whole message the hook first tried to send. |
+| `members` | For each top-level member the copy changed: `path` (a JSON Pointer), `bytes` and `sha256` of its JSON text as the event held it, and `"json": true`. |
+| `cut` | For each value cut to its head: `path` (a JSON Pointer, RFC 6901), and `bytes` and `sha256` of the whole value: of the string's own bytes, or, with `"json": true`, of the JSON text of an object or array. |
+| `unparsed`, `head` | Only for an event that was not a JSON object: `head` is the beginning of its text. |
+
+The end of a real copy of a `Write` of 1 MiB, its content cut to 4,096
+bytes:
+
+```text
+"tool_use_id":"toolu_01Hn7gDk3PzQa6VmWs1CrYeF","orangebox_reduced":{"reason":"the daemon did not acknowledge the whole event within 249ms","event_bytes":1049188,"event_sha256":"68a6321efd8d7613b927e37edb678eba10f356b291f1d6ad521254f8fdeb9e3a","envelope_bytes":1049228,"envelope_sha256":"e9423d84003d5676912eeb6ccc2cc6a9e81a98b3266a52feab6faf4c2ea24c5e","members":[{"path":"/tool_input","bytes":1048647,"sha256":"e6f4cf8eadf074c77f368cd756008de2c3794208d6bd04f8c173c3694d209f05","json":true}],"cut":[{"path":"/tool_input/content","bytes":1048576,"sha256":"4e29ad18ab9f42d7c233500771a39d7c852b200baf328fd00fbbe3fecea1eb56"}]}}
+```
+
+The Claude Code adapter normalizes a copy like any event (tool, session,
+working directory, `tool_use_id`, paths, and the heads of the content and
+the command) and sets `reduced` in the norm; when the command itself was
+cut, it sets `command_truncated` and `command_bytes` from the marker.
+Detection reads what arrived: the heads. What was cut is not analysed and
+cannot be read later; the log keeps only its size and hash.
+
+If the whole event did reach the daemon and only its acknowledgement was
+late, the log holds both the whole event and the copy. The copy's
+`event_sha256` equals the SHA-256 of the whole entry's raw when that raw is
+stored whole (or the `sha256` of its degraded marker), and each `members`
+entry equals the `size` and `sha256` of the daemon's truncation record when
+that raw was trimmed; for Claude Code the two entries also share the
+session and `tool_use_id`.
+
+`orangebox show` names a copy after the `harness:` line:
+
+```text
+reduced:  this is a reduced copy that orangebox hook sent: the daemon did not acknowledge the whole event within 249ms
+          the whole event: 1,049,188 bytes, SHA-256 68a6321efd8d7613b927e37edb678eba10f356b291f1d6ad521254f8fdeb9e3a; if it reached the log after all, its entry's raw has that hash, or, trimmed to the caps, the size and hash of a member below
+          the whole message: 1,049,228 bytes, SHA-256 e9423d84003d5676912eeb6ccc2cc6a9e81a98b3266a52feab6faf4c2ea24c5e
+          member /tool_input as the event held it: 1,048,647 bytes, SHA-256 e6f4cf8eadf074c77f368cd756008de2c3794208d6bd04f8c173c3694d209f05
+          cut to its head: /tool_input/content, 1,048,576 bytes
+```
+
+`orangebox log` and `orangebox tail` do not mark a reduced row; only
+`show` and the norm's `reduced` field do. A harness payload that already
+held a top-level `orangebox_reduced` member would be shown as a copy too;
+the hook writes its own marker last, so for a real copy the hook's marker
+is the one read.
+
 ## The normalized event
 
 An adapter turns the harness's event into these fields, stored as the
@@ -194,7 +261,10 @@ entry's `norm`. Fields that do not apply are left out.
 | `tool_name` | The tool as the harness names it, such as `Bash`, `Edit` or `mcp__github__create_issue`. |
 | `tool_kind` | The kind of tool, one of the values below. |
 | `tool_use_id` | The harness's identifier of the tool call, which links its `tool_pre` and `tool_post` events. |
-| `command` | The shell command of a shell tool, or a shell command an MCP or other tool was given in a field such as `command` or `script`. |
+| `command` | The shell command of a shell tool, or a shell command an MCP or other tool was given in a field such as `command` or `script`. A command longer than `input_max_bytes` (1 MiB by default) is cut to that length at a character boundary. |
+| `command_truncated` | `true` when `command` holds only the head of the command: cut by the daemon at `input_max_bytes`, or cut by the hook in a reduced copy. |
+| `command_bytes` | With `command_truncated`, the length in bytes of the whole command. |
+| `reduced` | `true` when the event is a reduced copy sent by `orangebox hook` (see [Reduced copies](#reduced-copies)). |
 | `paths` | The file paths the tool names. These are not always plain files: a glob tool contributes its pattern, and `config_change` the settings file that changed. |
 | `urls` | The URLs the tool names. |
 | `cwd` | The working directory the harness reports. |
@@ -226,6 +296,13 @@ Two more things an adapter produces are used by the detection engine but
 not stored in `norm`, because `raw` already holds them: the content written
 to a file or the text of a prompt, and every string leaf of the tool's
 input, for generic scanning.
+
+The daemon normalizes the event, and hands it to detection, as it was
+received, before it cuts the raw body to the size caps. Detection therefore
+reads the whole command and the whole content of an event up to the 4 MiB
+message limit, while the entry keeps the command up to `input_max_bytes` in
+`norm` and the raw `tool_input` up to the same cap, with the size and
+SHA-256 of what was cut.
 
 ## Writing an adapter
 
