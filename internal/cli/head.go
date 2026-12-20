@@ -7,6 +7,10 @@ import (
 	"github.com/segfaultpw/orangebox/internal/store"
 )
 
+// headDamaged is the exit status of a head line printed although unreadable
+// lines were seen on the way to it, so a job that stores the line notices.
+const headDamaged = 3
+
 // runHead prints the newest entry as one line, for users who keep it
 // elsewhere to notice a log cut short or deleted.
 func runHead(args []string, stdout, stderr io.Writer) int {
@@ -37,6 +41,9 @@ func runHead(args []string, stdout, stderr io.Writer) int {
 	_, err = fmt.Fprintf(stdout, "seq=%d ts=%s hash=%s\n", rec.Body.Seq, clean(rec.Body.TS), clean(rec.Line.Hash))
 	if err != nil {
 		return fail(stderr, "write output: %s", rootCause(err))
+	}
+	if len(problems) > 0 {
+		return headDamaged
 	}
 	return 0
 }

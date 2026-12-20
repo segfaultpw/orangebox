@@ -342,31 +342,37 @@ func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 			if r.MACUncheckedFrom != tc.unchecked {
 				t.Fatalf("MACUncheckedFrom = %d, want %d", r.MACUncheckedFrom, tc.unchecked)
 			}
-			if !r.OK() {
-				t.Fatal("OK() = false; unchecked MACs are not failures")
+			if r.OK() {
+				t.Fatal("OK() = true although no root verifies the last chain")
 			}
 		})
 	}
 
 	t.Run("wrong middle root", func(t *testing.T) {
 		r := l.verify(l.root, testRoot(0x99), r3)
-		if r.OK() || r.MACOK || r.MACBadSeq != 4 {
-			t.Fatalf("OK %v MACOK %v MACBadSeq %d, want a failure at 4", r.OK(), r.MACOK, r.MACBadSeq)
+		if r.OK() || !r.MACOK || r.BadMACCount != 0 || r.MACUncheckedFrom != 4 || !slices.Equal(r.UnusedRoots, []int{1}) {
+			t.Fatalf("OK %v MACOK %v bad MACs %v unchecked from %d unused roots %v, want a failure with the middle chain unchecked from 4, nothing bad and the second root unused",
+				r.OK(), r.MACOK, r.BadMACs, r.MACUncheckedFrom, r.UnusedRoots)
 		}
-		if !slices.Equal(r.BadMACs, []uint64{4, 5, 6}) || r.BadMACCount != 3 {
-			t.Fatalf("bad MACs = %v (%d), want [4 5 6]: the third root still checks 7 and 8", r.BadMACs, r.BadMACCount)
+		want := []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 6, State: ChainUnchecked}, {Start: 7, End: 8, State: ChainVerified}}
+		if !slices.Equal(r.KeyChains, want) {
+			t.Fatalf("key chains = %+v, want %+v: the third root still checks 7 and 8", r.KeyChains, want)
 		}
 		assertChainOK(t, r)
 	})
 }
 
-func TestWrongRootFailsAtFirstEntry(t *testing.T) {
+func TestWrongRootLeavesTheChainUnchecked(t *testing.T) {
 	l := newLog(t, 0)
 	l.events(4)
 	l.close()
 	r := l.verify(testRoot(0x99))
-	if r.OK() || r.MACOK || r.MACBadSeq != 1 {
-		t.Fatalf("OK %v MACOK %v MACBadSeq %d, want a failure at 1", r.OK(), r.MACOK, r.MACBadSeq)
+	if r.OK() || !r.MACChecked || !r.MACOK || r.BadMACCount != 0 || r.MACUncheckedFrom != 1 || !slices.Equal(r.UnusedRoots, []int{0}) {
+		t.Fatalf("OK %v MACOK %v bad MACs %v unchecked from %d unused roots %v, want a failure with the chain unchecked from 1: the root is not its root",
+			r.OK(), r.MACOK, r.BadMACs, r.MACUncheckedFrom, r.UnusedRoots)
+	}
+	if want := []KeyChain{{Start: 1, End: 4, State: ChainUnchecked}}; !slices.Equal(r.KeyChains, want) {
+		t.Fatalf("key chains = %+v, want %+v", r.KeyChains, want)
 	}
 	assertChainOK(t, r)
 }

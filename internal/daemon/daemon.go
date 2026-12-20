@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -35,10 +36,24 @@ import (
 var ErrNotInitialized = errors.New("not initialized, run: sudo orangebox init")
 
 const (
-	// lockFileName is the file in the state directory that one daemon holds
+	// LockFileName is the file in the state directory that one daemon holds
 	// an exclusive flock on, because two daemons appending to one log would
 	// fork the chain.
-	lockFileName = "lock"
+	LockFileName = "lock"
+	// RekeyPendingName is the file in the state directory where orangebox
+	// rekey leaves the next root key, in the key file format, for the
+	// daemon to take on SIGHUP.
+	RekeyPendingName = "rekey.pending"
+	// RuleRekeyRejected is the critical finding recorded when the daemon
+	// does not use a pending key.
+	RuleRekeyRejected = "rekey-rejected"
+	// rekeyPendingMaxAge is far beyond the few seconds orangebox rekey waits
+	// for the daemon to take a key. An older file was left by a rekey that
+	// died, so nobody was shown its key.
+	rekeyPendingMaxAge = 30 * time.Second
+	// pendingBytes is the size of the seal key file format of the pending
+	// key: a four byte magic, the seq and the key.
+	pendingBytes = 4 + 8 + int64(len(seal.Key{}))
 	// syncDelay matches the store's sync batching, so the newest entries
 	// reach the disk this soon after an append even when no more follow.
 	syncDelay = 100 * time.Millisecond
@@ -61,6 +76,8 @@ type Observer interface {
 // inject failures.
 type appender interface {
 	Append(store.Draft) (entry.Body, error)
+	Rekey(seal.Key) error
+	TakeNotes() []store.RecoveryNote
 	Sync() error
 	Close() error
 }
@@ -83,9 +100,12 @@ type Daemon struct {
 	lastAppend time.Time
 	lastBeat   time.Time
 	unsynced   bool
-	msgMax     atomic.Int64
-	refusals   throttle
-	syncErrs   throttle
+	// noting is set while the store's notes are being recorded, whose own
+	// appends must not start that again.
+	noting   bool
+	msgMax   atomic.Int64
+	refusals throttle
+	syncErrs throttle
 
 	reqs  chan *request
 	conns sync.WaitGroup
@@ -205,7 +225,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 // lockState takes the state directory lock for the daemon's lifetime.
 func lockState(dir string) (func(), error) {
-	f, err := os.OpenFile(filepath.Join(dir, lockFileName), os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // path is inside the configured state directory
+	f, err := os.OpenFile(filepath.Join(dir, LockFileName), os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // path is inside the configured state directory
 	if err != nil {
 		return nil, fmt.Errorf("open lock file: %w", err)
 	}
@@ -264,8 +284,15 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 					d.log.Printf("sync log: %v%s", err, heldNote(held))
 				}
 			}
+			d.storeNotes()
 		case s := <-sigs:
 			if s == syscall.SIGHUP {
+				// The pending key is taken before the reload, so the
+				// config_load entries the reload writes are the first under
+				// the new key: orangebox rekey confirms the handover from
+				// one of them, and a configuration that fails to load cannot
+				// hold up the rekey.
+				d.takePendingKey()
 				d.reload()
 				break
 			}
@@ -372,6 +399,167 @@ func (d *Daemon) reload() {
 	}
 }
 
+// pendingHook is nil except in tests, which set it to act between the read
+// of a pending key and its removal.
+var pendingHook func()
+
+// processUID is the daemon's own uid, which orangebox rekey gives the
+// pending key file; tests replace it.
+var processUID = os.Geteuid
+
+// takePendingKey starts a new chain with the key orangebox rekey left in
+// the state directory, if there is one. A key that is not used is recorded
+// as a critical finding and the current key stays in force.
+func (d *Daemon) takePendingKey() {
+	path := filepath.Join(d.cfg.StateDir, RekeyPendingName)
+	li, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	var fi fs.FileInfo
+	var st seal.State
+	if err == nil && li.Mode().IsRegular() {
+		fi, st, err = readPending(path)
+	}
+	if pendingHook != nil {
+		pendingHook()
+	}
+	// The removal is the handover. orangebox rekey withdraws a key it gave
+	// up waiting for by removing the same file, so exactly one of the two
+	// removals succeeds, and a key the daemon uses is always one that rekey
+	// is still there to print. Removing it before use also keeps the root
+	// key off the disk.
+	if rerr := os.Remove(path); rerr != nil {
+		if errors.Is(rerr, fs.ErrNotExist) {
+			d.log.Printf("rekey: %s was withdrawn before it could be used", RekeyPendingName)
+			return
+		}
+		d.rejectRekey(fmt.Sprintf("%s could not be removed, so its key was not used: %v", RekeyPendingName, rerr))
+		return
+	}
+	if err == nil && !li.Mode().IsRegular() {
+		err = errors.New("it is not a regular file")
+	}
+	if err == nil {
+		err = checkPending(fi, st)
+	}
+	if err != nil {
+		d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
+		return
+	}
+	err = d.st.Rekey(st.Key)
+	switch {
+	case errors.Is(err, store.ErrRekeyNotStarted):
+		d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
+		return
+	case errors.Is(err, store.ErrRekeyUnfinished):
+		// The new chain is in force and the store keeps retrying the step
+		// that failed and those after it.
+		msg := d.unfinishedRekey(err)
+		d.log.Printf("rekey: %s", msg)
+		d.append(findingDraft(detect.Finding{Rule: store.RuleRekeyIncomplete, Severity: detect.Critical, Message: msg, Evidence: store.NextKeyFileName}))
+	case err != nil:
+		d.log.Printf("rekey: %v", err)
+		return
+	}
+	d.lastAppend = time.Now()
+	d.storeNotes()
+}
+
+// unfinishedRekey says what a rekey that took effect but is not finished
+// needs from the owner, which depends on the step that failed. Only once
+// the key file is switched is the temporary key file of no more use.
+func (d *Daemon) unfinishedRekey(err error) string {
+	side := filepath.Join(d.cfg.StateDir, store.NextKeyFileName)
+	switch {
+	case errors.Is(err, store.ErrRekeyEntryNotSynced):
+		return fmt.Sprintf("%v; orangeboxd retries on the next entries. Until the entry is on disk a power loss undoes the rekey, and the old key then stays in force; "+
+			"check the disk that holds %s. Do not delete %s: a restart needs it", err, d.cfg.StateDir, side)
+	case errors.Is(err, store.ErrRekeyKeyFileNotSwitched):
+		return fmt.Sprintf("%v; orangeboxd retries on the next entries, and a restart finishes the switch from %s, so do not delete it; "+
+			"check that %s can be written and the disk that holds it", err, side, filepath.Join(d.cfg.StateDir, store.KeyFileName))
+	}
+	return fmt.Sprintf("%v; the daemon keeps retrying, and if this persists delete %s by hand: until it is gone, whoever can read it can derive every key of the new chain",
+		err, side)
+}
+
+// storeNotes records what the store found or finished while it worked: a
+// retried rekey that is now complete, something moved out of a new
+// segment's way.
+func (d *Daemon) storeNotes() {
+	if d.noting {
+		return
+	}
+	d.noting = true
+	defer func() { d.noting = false }()
+	for {
+		notes := d.st.TakeNotes()
+		if len(notes) == 0 {
+			return
+		}
+		for _, n := range notes {
+			d.log.Printf("log: %s", n.Message)
+			d.append(recoveryFinding(n, 0))
+		}
+	}
+}
+
+// readPending reads the pending key through one descriptor, opened without
+// following a link and without blocking on a FIFO, so what is checked is
+// what is read.
+func readPending(path string) (fs.FileInfo, seal.State, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // the pending key in the configured state directory
+	if err != nil {
+		return nil, seal.State{}, fmt.Errorf("it could not be opened: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, seal.State{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return fi, seal.State{}, errors.New("it is not a regular file")
+	}
+	if fi.Size() != pendingBytes {
+		return fi, seal.State{}, fmt.Errorf("it is %d bytes, not %d", fi.Size(), pendingBytes)
+	}
+	// The descriptor's own link in /proc reopens the same file whatever
+	// happens to its name.
+	st, err := seal.LoadState("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))) //nolint:gosec // descriptors fit in an int
+	if err != nil {
+		return fi, seal.State{}, errors.New("it is not a valid key file")
+	}
+	return fi, st, nil
+}
+
+// checkPending confirms that the pending key is what orangebox rekey
+// writes: mode 0600, owned by the daemon's uid, recent, at seq 1.
+func checkPending(fi fs.FileInfo, st seal.State) error {
+	sys, ok := fi.Sys().(*syscall.Stat_t)
+	switch {
+	case fi.Mode().Perm() != 0o600:
+		return fmt.Errorf("it has mode %04o, not 0600", fi.Mode().Perm())
+	case !ok || int(sys.Uid) != processUID():
+		owner := "unknown"
+		if ok {
+			owner = strconv.FormatUint(uint64(sys.Uid), 10)
+		}
+		return fmt.Errorf("it is owned by uid %s, not the daemon's uid %d", owner, processUID())
+	case time.Since(fi.ModTime()) > rekeyPendingMaxAge:
+		return fmt.Errorf("it was written %s ago, longer than orangebox rekey waits, so nobody was shown its key",
+			time.Since(fi.ModTime()).Round(time.Second))
+	case st.Seq != 1:
+		return fmt.Errorf("it does not hold a root key: it is at seq %d, not 1", st.Seq)
+	}
+	return nil
+}
+
+func (d *Daemon) rejectRekey(why string) {
+	msg := why + "; the current key stays in force"
+	d.log.Printf("rekey: %s", msg)
+	d.append(findingDraft(detect.Finding{Rule: RuleRekeyRejected, Severity: detect.Critical, Message: msg, Evidence: RekeyPendingName}))
+}
+
 // reloadConfig applies a new config. Directories and the segment size
 // stay as they were until a restart; on a load error nothing changes.
 func (d *Daemon) reloadConfig() {
@@ -401,6 +589,7 @@ func (d *Daemon) append(dr store.Draft) (entry.Body, bool) {
 			d.log.Printf("entry %d stored, then: %v%s", b.Seq, err, heldNote(held))
 		}
 	}
+	d.storeNotes()
 	return b, true
 }
 
@@ -435,13 +624,17 @@ func heldNote(held int) string {
 
 const powerLossHint = "A power loss within the last sync window can also cause this."
 
-// recoveryFinding turns a store recovery note into a finding linked to the
-// daemon_start entry. What an ordinary crash leaves behind is low; anything
+// recoveryFinding turns a store note into a finding linked to the entry
+// the note is about, or else to ref, the daemon_start entry for what was
+// found at start. What an ordinary crash leaves behind is low; anything
 // that may be tampering is critical.
 func recoveryFinding(n store.RecoveryNote, ref uint64) store.Draft {
+	if n.Ref != 0 {
+		ref = n.Ref
+	}
 	f := detect.Finding{Rule: n.Rule, Severity: detect.Critical, Message: n.Message, Ref: ref}
 	switch n.Rule {
-	case store.RuleTornTail, store.RuleKeyRecovered:
+	case store.RuleTornTail, store.RuleKeyRecovered, store.RuleRekeyCompleted, store.RuleRekeyAbandoned:
 		f.Severity = detect.Low
 	case store.RuleKeyLogMismatch:
 		if n.KeyAhead {

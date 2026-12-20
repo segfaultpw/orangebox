@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -18,11 +19,57 @@ import (
 const (
 	// KeyFileName is the name of the key file inside the log directory.
 	KeyFileName = "seal.key"
+	// NextKeyFileName holds the first state of the new chain while a rekey
+	// is in progress, so a crash in the middle of it can be finished or
+	// undone from what is on disk.
+	NextKeyFileName = "seal.key.next"
 	// DefaultSegmentMaxBytes is the size at which a segment is rotated.
 	DefaultSegmentMaxBytes int64 = 256 << 20
 
 	tsLayout     = "2006-01-02T15:04:05.000000000Z07:00"
 	syncInterval = 100 * time.Millisecond
+)
+
+// ErrRekeyNotStarted wraps a Rekey failure that came before the rekey
+// entry was written: nothing changed and the current chain stays in force.
+var ErrRekeyNotStarted = errors.New("the rekey was not started")
+
+// ErrRekeyUnfinished matches every Rekey failure after the rekey entry was
+// written: the new chain is in force, but a later step of the switch
+// failed. The store retries that step and the ones after it with a backoff
+// on later appends, syncs and Close. On its own it is the failure of the
+// last step: NextKeyFileName, which holds the new chain's first key, could
+// not be removed, and until it is gone whoever can read it can derive every
+// key of the new chain. ErrRekeyEntryNotSynced and
+// ErrRekeyKeyFileNotSwitched are the failures of the steps before it.
+var ErrRekeyUnfinished = errors.New("the rekey took effect but its temporary key file " + NextKeyFileName + " could not be removed")
+
+// ErrRekeyEntryNotSynced is the ErrRekeyUnfinished of a rekey entry that
+// was written but could not be synced. The key file is not switched before
+// the entry is on disk, so a power loss until then undoes the rekey.
+var ErrRekeyEntryNotSynced error = &unfinishedStep{"the rekey entry was written but could not be synced to disk"}
+
+// ErrRekeyKeyFileNotSwitched is the ErrRekeyUnfinished of a key file that
+// could not take the new chain's state. A restart finishes the switch from
+// NextKeyFileName.
+var ErrRekeyKeyFileNotSwitched error = &unfinishedStep{"the rekey took effect but the key file " + KeyFileName + " could not be switched to the new key"}
+
+type unfinishedStep struct{ msg string }
+
+func (e *unfinishedStep) Error() string { return e.msg }
+
+func (e *unfinishedStep) Is(target error) bool { return target == ErrRekeyUnfinished }
+
+// The steps of a rekey that are still to do once its entry is written.
+const (
+	finishSync = iota
+	finishKeyFile
+	finishRemove
+)
+
+const (
+	finishBackoffMin = time.Second
+	finishBackoffMax = time.Minute
 )
 
 // Options configures Open.
@@ -71,6 +118,18 @@ type Store struct {
 
 	closed bool
 	broken error
+
+	// finishing is set from the rekey entry's append until NextKeyFileName
+	// is removed, and by Open when it could not remove the file; finishStep
+	// is the step to do next and finishAt when the next attempt is due.
+	// finishDone is the note to leave when a retry gets there.
+	finishing     bool
+	finishStep    int
+	finishAt      time.Time
+	finishBackoff time.Duration
+	finishDone    RecoveryNote
+
+	notes []RecoveryNote
 }
 
 // Open opens the log in o.Dir, repairing what a crash can leave behind and
@@ -135,6 +194,7 @@ func (s *Store) Append(d Draft) (entry.Body, error) {
 	if err := s.usable(); err != nil {
 		return entry.Body{}, err
 	}
+	s.retryFinish()
 	now := s.now()
 	if err := s.prepare(now); err != nil {
 		return entry.Body{}, err
@@ -145,30 +205,177 @@ func (s *Store) Append(d Draft) (entry.Body, error) {
 // Rekey appends a rekey entry sealed by the current chain, then continues
 // with next as the key for the following entry. The rekey entry's data names
 // the first seq of the new chain.
+//
+// The switch has four steps, each synced before the next, so Open can
+// finish or undo it after a crash at any point: the new chain's first
+// state goes to NextKeyFileName; the rekey entry is appended; the key file
+// takes the new state; NextKeyFileName is removed.
 func (s *Store) Rekey(next seal.Key) error {
+	notStarted := func(err error) error { return fmt.Errorf("%w: %w", ErrRekeyNotStarted, err) }
 	if err := s.usable(); err != nil {
-		return err
+		return notStarted(err)
+	}
+	s.retryFinish()
+	if s.finishing {
+		return notStarted(fmt.Errorf("%s from the previous rekey is still there", NextKeyFileName))
 	}
 	now := s.now()
 	if err := s.prepare(now); err != nil {
+		return notStarted(err)
+	}
+	pending := seal.State{Seq: s.state.Seq + 1, Key: next}
+	if err := s.writeNextKey(pending); err != nil {
+		return notStarted(err)
+	}
+	if err := rekeyStop(1); err != nil {
 		return err
 	}
 	data, err := json.Marshal(struct {
 		NextSeq uint64 `json:"next_seq"`
-	}{s.state.Seq + 1})
+	}{pending.Seq})
 	if err != nil {
-		return fmt.Errorf("encode rekey data: %w", err)
+		return notStarted(errors.Join(fmt.Errorf("encode rekey data: %w", err), s.removeNextKey()))
 	}
-	b, werr := s.write(now, Draft{Kind: entry.KindRekey, Data: data})
+	// The old chain's next state is not written to the key file: step 3
+	// overwrites it anyway, and written before the segment is synced it
+	// could reach the disk ahead of the entry.
+	b, werr := s.writeEntry(now, Draft{Kind: entry.KindRekey, Data: data}, false)
 	if b.Seq == 0 {
-		return werr
+		return notStarted(errors.Join(werr, s.removeNextKey()))
 	}
-	s.state = seal.State{Seq: b.Seq + 1, Key: next}
+	// From here the rekey entry is in the log, so the new chain is in force
+	// in this process whatever fails. On disk it is in force once the entry
+	// is synced: Open then finishes the switch from NextKeyFileName, and
+	// without the entry it undoes it.
+	s.state = pending
 	s.dirty = true
-	if err := seal.WriteState(s.keyFile, s.state); err != nil {
-		return errors.Join(werr, err)
+	s.finishing = true
+	s.finishStep = finishSync
+	s.finishBackoff = 0
+	s.finishDone = RecoveryNote{}
+	return errors.Join(werr, s.finishRekey())
+}
+
+// finishRekey does what is left of a rekey after its entry is written:
+// sync the entry, write the current state to the key file, remove
+// NextKeyFileName. The key file is not touched before the entry is on disk,
+// or a power loss could leave it on a chain no entry hands over to. On
+// failure the next attempt is put off by a growing backoff.
+func (s *Store) finishRekey() error {
+	err := s.finishSteps()
+	if err != nil {
+		if s.finishDone.Rule == "" {
+			s.finishDone = RecoveryNote{
+				Rule: RuleRekeyCompleted,
+				Message: fmt.Sprintf("the rekey that was left unfinished is now complete: its entry is on disk, %s holds the new key and %s is removed; nothing is left to do by hand",
+					KeyFileName, NextKeyFileName),
+			}
+		}
+		s.finishBackoff = min(max(2*s.finishBackoff, finishBackoffMin), finishBackoffMax)
+		s.finishAt = s.mono().Add(s.finishBackoff)
+		return err
 	}
-	return errors.Join(werr, s.Sync())
+	s.finishing = false
+	if s.finishDone.Rule != "" {
+		s.notes = append(s.notes, s.finishDone)
+		s.finishDone = RecoveryNote{}
+	}
+	return rekeyStop(4)
+}
+
+func (s *Store) finishSteps() error {
+	if s.finishStep == finishSync {
+		err := s.datasync(s.seg)
+		if stop := rekeyStop(2); stop != nil {
+			return stop
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrRekeyEntryNotSynced, err)
+		}
+		s.finishStep = finishKeyFile
+	}
+	if s.finishStep == finishKeyFile {
+		err := seal.WriteState(s.keyFile, s.state)
+		if err == nil {
+			err = s.datasync(s.keyFile)
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrRekeyKeyFileNotSwitched, err)
+		}
+		s.finishStep = finishRemove
+		if stop := rekeyStop(3); stop != nil {
+			return stop
+		}
+	}
+	if err := s.removeNextKey(); err != nil {
+		return fmt.Errorf("%w: %w", ErrRekeyUnfinished, err)
+	}
+	return nil
+}
+
+// TakeNotes returns what the store found or finished inside Append, Rekey
+// and Sync since the last call, for the caller to record: a retried rekey
+// that is now complete, or something moved out of the way of a new segment.
+func (s *Store) TakeNotes() []RecoveryNote {
+	notes := s.notes
+	s.notes = nil
+	return notes
+}
+
+// retryFinish retries finishRekey when an attempt is due. Its failure is
+// already known to the caller of Rekey, so it is not reported again.
+func (s *Store) retryFinish() {
+	if s.finishing && !s.mono().Before(s.finishAt) {
+		_ = s.finishRekey()
+	}
+}
+
+// rekeyStep is nil except in tests, which return an error from it to stop
+// Rekey after the given step, as a crash there would.
+var rekeyStep func(step int) error
+
+func rekeyStop(step int) error {
+	if rekeyStep == nil {
+		return nil
+	}
+	return rekeyStep(step)
+}
+
+// writeNextKey creates NextKeyFileName with st, mode 0600, and syncs it and
+// the directory. The create is exclusive, so a file or a link already at
+// the name makes it fail instead of being written through.
+func (s *Store) writeNextKey(st seal.State) error {
+	f, err := s.root.OpenFile(NextKeyFileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("%s is left from an interrupted rekey; inspect and remove it to rekey", NextKeyFileName)
+	}
+	if err != nil {
+		return fmt.Errorf("create %s: %w", NextKeyFileName, err)
+	}
+	err = seal.WriteState(f, st)
+	if err == nil {
+		err = f.Chmod(0o600)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = syncRootDir(s.root)
+	}
+	if err != nil {
+		return errors.Join(fmt.Errorf("write %s: %w", NextKeyFileName, err), s.removeNextKey())
+	}
+	return nil
+}
+
+func (s *Store) removeNextKey() error {
+	if err := s.root.Remove(NextKeyFileName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", NextKeyFileName, err)
+	}
+	return syncRootDir(s.root)
 }
 
 // Last returns the seq, hash and time of the newest entry in the log. It
@@ -183,7 +390,11 @@ func (s *Store) Last() (seq uint64, hash string, ts time.Time) {
 // before the segment data, so after a power loss the key can be ahead of the
 // log as well as behind it. Open handles both.
 func (s *Store) Sync() error {
-	if s.closed || !s.dirty {
+	if s.closed {
+		return nil
+	}
+	s.retryFinish()
+	if !s.dirty {
 		return nil
 	}
 	if s.seg != nil {
@@ -204,7 +415,11 @@ func (s *Store) Close() error {
 	if s.closed {
 		return nil
 	}
-	err := s.Sync()
+	var ferr error
+	if s.finishing {
+		ferr = s.finishRekey()
+	}
+	err := errors.Join(ferr, s.Sync())
 	s.closeFiles()
 	s.closed = true
 	return err
@@ -235,8 +450,7 @@ func (s *Store) usable() error {
 func (s *Store) prepare(now time.Time) error {
 	date := utcDate(now)
 	if s.seg == nil || date != s.segDate || s.segSize >= s.maxBytes {
-		name := segmentName(date, s.state.Seq)
-		f, err := createSegment(s.root, name)
+		f, name, err := s.newSegment(date)
 		if err != nil {
 			return err
 		}
@@ -271,6 +485,13 @@ func (s *Store) prepare(now time.Time) error {
 }
 
 func (s *Store) write(now time.Time, d Draft) (entry.Body, error) {
+	return s.writeEntry(now, d, true)
+}
+
+// writeEntry appends d. advanceKey writes the next state to the key file,
+// which every append does except the rekey entry's and those that follow
+// it before it is synced.
+func (s *Store) writeEntry(now time.Time, d Draft, advanceKey bool) (entry.Body, error) {
 	now = now.UTC().Round(0)
 	body := entry.Body{
 		Seq:     s.state.Seq,
@@ -301,6 +522,11 @@ func (s *Store) write(now time.Time, d Draft) (entry.Body, error) {
 	s.lastSeq, s.lastHash, s.lastTS = body.Seq, line.Hash, now
 	s.state = seal.State{Seq: body.Seq + 1, Key: seal.Next(s.state.Key)}
 	s.dirty = true
+	// While a rekey entry is not on disk yet the key file stays on the old
+	// chain, as the rekey entry's own append leaves it.
+	if !advanceKey || (s.finishing && s.finishStep == finishSync) {
+		return body, nil
+	}
 	if err := seal.WriteState(s.keyFile, s.state); err != nil {
 		return body, fmt.Errorf("entry %d written but the key file was not advanced: %w", body.Seq, err)
 	}

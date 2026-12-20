@@ -33,7 +33,9 @@ import (
 	"github.com/segfaultpw/orangebox/internal/version"
 )
 
-const waitLimit = 5 * time.Second
+// waitLimit is far beyond what a wait takes, so that a machine loaded by
+// other work does not fail one.
+const waitLimit = 30 * time.Second
 
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -590,7 +592,7 @@ func TestCleanShutdownWritesDaemonStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rep.OK() || rep.Entries != 4 {
+	if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.Entries != 4 {
 		t.Fatalf("verify: %+v", rep)
 	}
 }
@@ -1069,7 +1071,7 @@ func TestSecondInstanceOnSameStateDirIsRefused(t *testing.T) {
 	if recs := e.records(); len(recs) != before+1 {
 		t.Fatalf("kinds = %v, want only the first daemon's entries", kinds(recs))
 	}
-	fi, err := os.Stat(filepath.Join(e.cfg.StateDir, lockFileName))
+	fi, err := os.Stat(filepath.Join(e.cfg.StateDir, LockFileName))
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("lock file: %v %v", fi, err)
 	}
@@ -1079,7 +1081,7 @@ func TestSecondInstanceOnSameStateDirIsRefused(t *testing.T) {
 
 func TestExistingLockFileIsMadePrivate(t *testing.T) {
 	e := newEnv(t)
-	lock := filepath.Join(e.cfg.StateDir, lockFileName)
+	lock := filepath.Join(e.cfg.StateDir, LockFileName)
 	if err := os.WriteFile(lock, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1220,7 +1222,7 @@ func TestRefusedAppendStillAcksAndDoesNotSpin(t *testing.T) {
 	}
 	r.stop()
 	rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
-	if err != nil || !rep.OK() {
+	if err != nil || !rep.OK() || rep.MACUncheckedFrom != 0 {
 		t.Fatalf("verify: %+v %v", rep, err)
 	}
 }

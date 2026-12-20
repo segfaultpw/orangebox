@@ -21,10 +21,21 @@ commands:
                  [--session <id>] [--since <t>] [--until <t>] [--cwd <dir>]
   tail           print the last entries and follow new ones [-n <count>]
   head           print the newest entry as seq=<n> ts=<time> hash=<hex>
+                 exit status 3: printed, but unreadable lines were seen; a
+                 partial last line of the newest segment is a write in
+                 progress, not damage, and leaves the status at 0
   verify         check the hash chain, the signatures and the time gaps
                  [--key-file <path> | --no-key] [--max-ratchet <steps>]
                  exit status 0: passed, 1: failed, 2: passed with unclean gaps
   status         check the daemon, the log, the hooks and the notifier
+  init           as root: create the key, print it once, add the sudo user
+                 to group orangebox and enable the units
+                 [--state-dir <path>] [--no-systemd]
+  rekey          as root: start a new chain with a new key and print it once;
+                 orangeboxd must be running [--state-dir <path>] [--no-systemd]
+                 if rekey is killed after writing <state_dir>/rekey.pending,
+                 wait 30 seconds before reloading orangeboxd, which then
+                 discards the file, or remove the file and run rekey again
   hook --harness <name> [--socket <path>]
                  send one hook event from stdin to orangeboxd; always exits 0
                  and prints nothing
@@ -33,12 +44,18 @@ commands:
 
 Commands that read the log take --dir <path> (default: state_dir from the
 configuration) and --config <path> (default: /etc/orangebox/config.toml).
+init and rekey take --config too.
 <t> is a duration before now, such as 90m, 2d or 1w, or an RFC 3339 time.
 `
 
 // Main runs the command line with args (without the program name) and
 // returns the exit status.
 func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return MainWith(args, stdin, stdout, stderr, newHostSystem())
+}
+
+// MainWith is Main with the machine access of init and rekey given by sys.
+func MainWith(args []string, stdin io.Reader, stdout, stderr io.Writer, sys System) int {
 	if len(args) == 0 {
 		_, _ = io.WriteString(stderr, usage)
 		return 2
@@ -63,6 +80,10 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runVerify(rest, stdin, stdout, stderr)
 	case "status":
 		return runStatus(rest, stdout, stderr)
+	case "init":
+		return runInit(rest, sys, stdout, stderr)
+	case "rekey":
+		return runRekey(rest, sys, stdout, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "orangebox %s\n", version.String())
 		return 0
