@@ -19,10 +19,11 @@ const (
 const (
 	// maxContentBytes is how much of one content is analysed: all of it
 	// up to this size, and past it the first headBytes and the last
-	// tailBytes.
+	// tailBytes, a line break between them: maxParseBytes together, so
+	// that the parser reads it, which no time limit cuts short.
 	maxContentBytes = 256 << 10
 	headBytes       = 192 << 10
-	tailBytes       = maxContentBytes - headBytes
+	tailBytes       = maxContentBytes - headBytes - 1
 	// maxStoredFindings bounds the findings kept for one reading of a file.
 	maxStoredFindings = 64
 	// maxEventContents bounds the different contents one event may have
@@ -58,9 +59,8 @@ const (
 	// tracked files it runs.
 	maxInspectDepth = 3
 	// maxEventLines bounds the commands of one event that are analysed
-	// one by one, each being not complete in itself or leaving something
-	// behind; past it such a command gets the text rules only, and its
-	// file is marked. The lines of the files read whole as shell text have
+	// one by one, each being not complete in itself; past it such a
+	// command gets the text rules only, and its file is marked. The lines of the files read whole as shell text have
 	// the same allowance, apart: they are no commands, and take nothing
 	// from those that are.
 	maxEventLines = 256
@@ -116,6 +116,10 @@ const (
 	// gapLong: the text is not kept, and the file is used by a program
 	// whose reading of it was not made when the text was dropped.
 	gapLong
+	// gapBase: the text is not kept, and the reading made when it was
+	// dropped has the file's commands run in another directory than the
+	// program that uses it now does.
+	gapBase
 	// gapCommands: the file holds more commands than are read.
 	gapCommands
 	// gapIncludes, gapPattern, gapPatterns, gapClosure: the file includes

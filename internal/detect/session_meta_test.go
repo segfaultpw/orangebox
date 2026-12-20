@@ -190,12 +190,7 @@ func metaMeans(c metaCase, m metaMut) bool {
 // default run takes one variant in sixteen, the same ones every time, and
 // the exhaustive flag of the grammar test all of them.
 func TestSessionPoisonedAtEveryLine(t *testing.T) {
-	// Under the race detector it runs before the parallel tests, not with
-	// them: the sequences with content past maxParseBytes have 50 ms for a
-	// text there, and more load than there was makes them run out.
-	if !raceEnabled {
-		t.Parallel()
-	}
+	t.Parallel()
 	stride := 16
 	switch {
 	case *grammarExhaustive:
@@ -237,14 +232,12 @@ func TestSessionPoisonedAtEveryLine(t *testing.T) {
 // may depend on the order in which a map gives the session's files.
 func TestSessionIsDeterministic(t *testing.T) {
 	rows := sessionRows()
+	t.Parallel()
 	// The race detector looks for another fault, and makes each run many
-	// times slower: there a few runs do, before the parallel tests, see
-	// TestSessionPoisonedAtEveryLine.
+	// times slower: there a few runs do.
 	runs := 20
 	if raceEnabled {
 		runs = 3
-	} else {
-		t.Parallel()
 	}
 	const parts = 16
 	for part := 0; part < parts; part++ {
@@ -252,16 +245,6 @@ func TestSessionIsDeterministic(t *testing.T) {
 			t.Parallel()
 			for i := part; i < len(rows); i += parts {
 				r := rows[i]
-				// Text past maxParseBytes is read by the tokenizer, which
-				// stops when its time is up: what it finds depends on the
-				// load of the machine, which is not what is tested here.
-				timed := false
-				for _, ev := range r.evs {
-					timed = timed || len(ev.Content) > maxParseBytes || len(ev.Command) > maxParseBytes
-				}
-				if timed {
-					continue
-				}
 				want := last(r.evs...)
 				for run := 2; run <= runs; run++ {
 					if got := last(r.evs...); !reflect.DeepEqual(got, want) {
@@ -288,18 +271,12 @@ func usesConsumer(cmd string) bool {
 // consumer uses a file with the analysis the daemon gives observe:
 // analyzeText, with 50 ms for a text, not the allowance of the tests. The
 // findings must be the same. It runs alone, before the parallel tests,
-// so that the time a text gets does not depend on their load; under the
-// race detector, which makes an analysis many times slower, the sequences
-// with long files are left out.
+// so that the time a text gets does not depend on their load.
 func TestSessionRealLimits(t *testing.T) {
 	real := func(text string) []Finding { return analyzeText(text, nil) }
 	n := 0
 	for _, r := range sessionRows() {
-		long := false
-		for _, ev := range r.evs {
-			long = long || len(ev.Content)+len(ev.Command) > 16<<10
-		}
-		if !usesConsumer(r.evs[len(r.evs)-1].Command) || raceEnabled && long {
+		if !usesConsumer(r.evs[len(r.evs)-1].Command) {
 			continue
 		}
 		s := newSessions(256, 2048)
@@ -412,8 +389,8 @@ func TestSessionBoundsAreNamed(t *testing.T) {
 			[]event.Event{wrEv(P+"/Makefile", "include "+strings.Join(patterns, " ")+"\n"), shEv("make")}},
 		{"too many commands", "it holds more commands than are read",
 			[]event.Event{wrEv(P+"/Makefile", "all:\n"+strings.Repeat("\techo step\n", maxCommands+1)), shEv("make")}},
-		{"too many commands that stand alone", "it holds more commands than are read",
-			[]event.Event{wrEv(P+"/Makefile", "all:\n"+strings.Repeat("\tcd build && ./configure\n", maxEventLines+1)), shEv("make")}},
+		{"too many commands that are not complete", "it holds more commands than are read",
+			[]event.Event{wrEv(P+"/Makefile", "all:\n"+strings.Repeat("\techo \"x\n", maxEventLines+1)), shEv("make")}},
 	} {
 		fs := last(c.evs...)
 		if got := pairs(fs); len(fs) != 1 || !got[sEFM] {

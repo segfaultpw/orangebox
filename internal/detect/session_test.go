@@ -418,6 +418,7 @@ func sessionRows() []sessRow {
 	fixRound2Rows(add)
 	fixRound3Rows(add)
 	fixRound4Rows(add)
+	fixRound5Rows(add)
 	return rs
 }
 
@@ -1715,10 +1716,12 @@ func TestConsumerCommands(t *testing.T) {
 		{"/etc/cron.d/job", "", []string{langCron}}, {"/tmp/x", "", nil}, {"/tmp/x", "echo one\necho two\n", nil}, {"/tmp/x.py", "import os\nos.system('id')\n", nil},
 		{"/tmp/x", "# c\n\n; c\nHost *\n  ProxyCommand id\n", []string{langSSH}}, {"/tmp/x", "MAILTO=a\n0 3 * * * /bin/b\n@reboot /bin/c\n", []string{langCron}},
 		{"/tmp/x", "[Unit]\nDescription=a\n[Service]\nExecStart=/bin/a\n", []string{langUnit}}, {"/tmp/x.txt", "CC := gcc\nall: a.o\n\t$(CC) -o a a.o\n", []string{langMake}},
-		{"/tmp/x", "FROM alpine\nRUN apk add curl\nUSER app\n", []string{langDocker, langSSH}}, {"/tmp/x", "include a\nHost b\nall:\n\tid\n", []string{langMake, langSSH}},
+		{"/tmp/x", "FROM alpine\nRUN apk add curl\nUSER app\n", []string{langSSH, langDocker}}, {"/tmp/x", "include a\nHost b\nall:\n\tid\n", []string{langSSH, langMake}},
 		{"/tmp/x", strings.Repeat("# c\n", 4<<10) + "* * * * * id\n", []string{langCron}},
 		{"/tmp/x", "MAILTO=a\n# " + strings.Repeat("c ", 40<<10) + "\n\n; c\n* * * * * id\n", []string{langCron}},
-		{"/tmp/x", strings.Repeat("x", 1<<20) + "\n* * * * * id\n", nil}, {"/tmp/x", strings.Repeat("echo a\n", 1<<10) + "* * * * * id\n", nil},
+		{"/tmp/x", strings.Repeat("x", 1<<20) + "\n* * * * * id\n", []string{langCron}}, {"/tmp/x", strings.Repeat("echo a\n", 1<<10) + "* * * * * id\n", []string{langCron}},
+		{"/tmp/x", strings.Repeat("echo a\n", 1<<10) + "Host a\nKey=value\n[Unit]\nUSER app\n", nil},
+		{"/tmp/x", strings.Repeat("@r1:\nHost h1:\n", 1<<10) + "X ?= 1\nExecStart=/bin/a\nrun id\nMatch host a exec b\n", []string{langCron, langSSH, langUnit, langMake, langDocker}},
 		{"/tmp/x", "=\n = \n\t\n[\n@\n*\n0\n", []string{langCron}},
 	} {
 		if got := formats(c.key, c.text); !reflect.DeepEqual(got, c.want) {

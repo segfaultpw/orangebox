@@ -798,6 +798,9 @@ func describe(found []stored, gaps gap, decoded bool) string {
 	if gaps&gapLong != 0 {
 		sb.WriteString("; the content was only partly analysed, its text is not kept and was not read as the file of the program that uses it")
 	}
+	if gaps&gapBase != 0 {
+		sb.WriteString("; the content was only partly analysed, its text is not kept and was read as run from another directory")
+	}
 	if gaps&gapCommands != 0 {
 		sb.WriteString("; the content was only partly analysed, it holds more commands than are read")
 	}
@@ -1018,7 +1021,11 @@ func (w *walk) readOwn(t *tracked, lang, base string) ([]stored, []string, gap) 
 		return nil, nil, 0
 	}
 	own := lang == t.lang && (!t.hasText || base == baseOf(t.key, lang, ""))
-	if own && (t.done || !t.hasText) {
+	switch {
+	case own && !t.hasText && base != baseOf(t.key, lang, ""):
+		// The reading was made for the file's own directory.
+		return t.found, t.includes, gapBase
+	case own && (t.done || !t.hasText):
 		return t.found, t.includes, 0
 	}
 	var other *reading
@@ -1030,6 +1037,8 @@ func (w *walk) readOwn(t *tracked, lang, base string) ([]stored, []string, gap) 
 	switch {
 	case other != nil && t.hasText:
 		return other.found, other.includes, other.gaps
+	case other != nil && other.base != base:
+		return addStored(without(t.found, wholeDropped), other.found), other.includes, other.gaps | gapBase
 	case other != nil:
 		return addStored(without(t.found, wholeDropped), other.found), other.includes, other.gaps
 	case !t.hasText && consumed(lang):
@@ -1186,13 +1195,16 @@ func (w *walk) shellFound(text string, deep bool, st *site, dir string) []stored
 // their own, at st, less those of the rules in drop. A command that is
 // complete in itself and leaves nothing behind, see scoped, reads the
 // same among others of its directory, and those are analysed together.
-// Any other is analysed on its own: one with a quote that is not closed,
-// so that it cannot take in the commands after it, and one that changes
-// directory or sets a variable, which the next command's shell knows
-// nothing of. Past the allowance of those, counted in spent, a command
-// gets the text rules only, and cut reports it. With loose set a command
-// only has to be complete to be read with the others: that is for the
-// lines of a text that is read whole as well.
+// One that is complete and changes directory or sets a variable stands
+// among them in parentheses, as a subshell: the next command's shell
+// knows nothing of the directory or the variable, but the files it
+// downloads or writes are there for the commands after it. A command
+// that is not complete, with a quote that is not closed, say, is
+// analysed on its own, so that it cannot take in the commands after it;
+// past the allowance of those, counted in spent, it gets the text rules
+// only, and cut reports it. With loose set a complete command is read
+// with the others as it is: that is for the lines of a text that is read
+// whole as well.
 func (w *walk) shellEach(cmds []string, st *site, deep bool, drop map[string]bool, loose bool, spent *int) (found []stored, cut bool) {
 	type group struct {
 		dir  string
@@ -1208,7 +1220,8 @@ func (w *walk) shellEach(cmds []string, st *site, deep bool, drop map[string]boo
 			}
 		}
 		var g *group
-		if whole, stateless := scoped(cmd); whole && (stateless || loose) {
+		whole, stateless, names := scope(cmd)
+		if whole {
 			for _, o := range groups {
 				if o.dir == dir {
 					g = o
@@ -1220,9 +1233,20 @@ func (w *walk) shellEach(cmds []string, st *site, deep bool, drop map[string]boo
 			}
 		}
 		switch {
-		case g != nil:
+		case g != nil && (stateless || loose):
 			g.text.WriteString(cmd)
 			g.text.WriteByte('\n')
+		case g != nil:
+			// The line break keeps a comment at the end of the command
+			// from taking the parenthesis.
+			g.text.WriteString("( " + cmd + "\n)\n")
+			// The analysis keeps a variable past a subshell; the shell of
+			// the next command has none of this one's. A value that is
+			// not known takes the one that was set away, and a loop over
+			// nothing the words of a loop.
+			for _, n := range names {
+				g.text.WriteString(n + "=$(:); for " + n + " in; do :; done\n")
+			}
 		case *spent < maxEventLines:
 			*spent++
 			found = addStored(found, without(w.shellFound(cmd, deep, st, dir), drop))

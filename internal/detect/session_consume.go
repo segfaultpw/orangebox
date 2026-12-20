@@ -253,11 +253,25 @@ func selfContained(cmd string) bool {
 // stateless reports that it also leaves nothing behind that the analysis
 // would carry to the command on the next line, where the program's next
 // shell knows nothing of it: it changes no directory, sets no variable and
-// loops over none. Such commands are analysed together; any other is
-// analysed alone.
+// loops over none. Such commands are analysed together as they are; one
+// that is complete and leaves something behind is put among them as a
+// subshell, and one that is not complete is analysed alone, see
+// shellEach.
 func scoped(cmd string) (whole, stateless bool) {
+	whole, stateless, _ = scope(cmd)
+	return whole, stateless
+}
+
+// maxScopeNames bounds the variables of one command that are taken away
+// again after it.
+const maxScopeNames = 16
+
+// scope is scoped, with the variables the command sets or loops over:
+// the analysis keeps those past a subshell, so the reading of the
+// commands after it has to take them away, see shellEach.
+func scope(cmd string) (whole, stateless bool, names []string) {
 	if strings.HasSuffix(cmd, "\\") || strings.Contains(cmd, "<<") {
-		return false, false
+		return false, false, nil
 	}
 	first, _, _ := strings.Cut(strings.TrimLeft(cmd, " \t"), " ")
 	if !strings.ContainsAny(cmd, "'\"`$(){}\\|&;\n#") && !reservedWords[first] {
@@ -267,30 +281,39 @@ func scoped(cmd string) (whole, stateless bool) {
 		_, wraps := precommands[baseName(first)]
 		if !strings.Contains(cmd, "cd") && !strings.Contains(cmd, "pushd") && !strings.Contains(cmd, "popd") &&
 			(strings.IndexByte(cmd, '=') < 0 || strings.IndexByte(first, '=') < 0 && !wraps && !declarations[first]) {
-			return true, true
+			return true, true, nil
 		}
 	}
 	if len(cmd) > maxFileText {
-		return false, false
+		return false, false, nil
 	}
 	s, ok := parseRecovered(cmd)
 	if !ok {
-		return false, false
+		return false, false, nil
 	}
-	if len(s.loops) > 0 {
-		return true, false
+	stateless = true
+	name := func(n string) {
+		if stateless = false; len(names) < maxScopeNames && isAssignment(n+"=") {
+			names = append(names, n)
+		}
+	}
+	for _, l := range s.loops {
+		name(l.name)
 	}
 	for _, p := range s.Pipelines {
 		for i := range p {
 			switch b := baseName(p[i].Name); {
 			case b == "cd" || b == "pushd" || b == "popd":
-				return true, false
-			case len(p[i].Assigns) > 0 && (b == "" || declarations[b]):
-				return true, false
+				stateless = false
+			case b == "" || declarations[b]:
+				for _, a := range p[i].Assigns {
+					n, _, _ := strings.Cut(a, "=")
+					name(strings.TrimSuffix(n, "+"))
+				}
 			}
 		}
 	}
-	return true, true
+	return true, stateless, names
 }
 
 // afterUser is cmd without its first word when that word may be the user
@@ -514,7 +537,8 @@ func namedByMake(cmd string) bool {
 			}
 			first, end = false, min(end+1, len(cmd))
 		case ch == '"':
-			first, quoted = false, !quoted
+			// A name may be quoted: the place stays what it was.
+			quoted = !quoted
 		case ch == '`':
 			first, word = true, end
 		case ch == ' ' || ch == '\t':
@@ -841,9 +865,15 @@ const sniffBytes = 4 << 10
 
 // formats says which consumers' file the file with the key k and the
 // content text plausibly is, for the readings kept when its text is not:
-// the one its name says, and for any other name at most two that its first
+// the one its name says, and for any other name every one that its first
 // lines look like, sniffBytes of them, comments and empty lines not
-// counted: a comment says nothing of the format, however long it is.
+// counted, with every one that a line anywhere in the text has the
+// unmistakable shape of: a rule, a recipe, an assignment by := or an
+// include of a Makefile, an Exec line of a unit, a FROM or RUN step, an
+// ssh option that runs a command or includes a file, a crontab's
+// schedule. The first lines cannot steer the reading away from what the
+// file's program will find further down; what the readings cost is
+// bounded by the event's allowance.
 func formats(k, text string) []string {
 	base := baseName(k)
 	dot := max(strings.LastIndexByte(base, '.'), 0)
@@ -859,60 +889,66 @@ func formats(k, text string) []string {
 	case strings.Contains(strings.ToLower(base), "cron") || strings.Contains(k, "/cron"):
 		return []string{langCron}
 	}
-	// The order is the one a tie is settled in.
+	const cron, ssh, unit, mk, docker = 0, 1, 2, 3, 4
 	langs := [...]string{langCron, langSSH, langUnit, langMake, langDocker}
-	var score [len(langs)]int
-	for left := sniffBytes; len(text) > 0 && left > 0; {
+	var is [len(langs)]bool
+	for left := sniffBytes; len(text) > 0; {
 		l, rest, _ := strings.Cut(text, "\n")
 		text = rest
 		t := strings.TrimSpace(l)
 		if t == "" || t[0] == '#' || t[0] == ';' {
 			continue
 		}
-		left -= len(l) + 1
 		word := t
 		if end := strings.IndexAny(t, " \t="); end >= 0 {
 			word = t[:end]
 		}
+		if len(word) > 64 {
+			left -= len(l) + 1
+			continue
+		}
 		after := strings.TrimLeft(t[len(word):], " \t")
+		lower := strings.ToLower(word)
+		// The shapes that are one format's wherever they stand; a line
+		// may have that of a crontab and of a Makefile.
+		is[cron] = is[cron] || l[0] != '\t' && (t[0] == '@' || cronSchedule(t))
 		switch {
-		case l[0] == '\t':
-			score[3]++
+		case l[0] == '\t' || strings.HasSuffix(word, ":") && word != ":" || strings.HasPrefix(after, ":=") || strings.HasPrefix(after, "?=") ||
+			strings.HasPrefix(after, "+=") || word == "include" || word == "-include" || word == "sinclude":
+			is[mk] = true
+			is[ssh] = is[ssh] || word == "include"
+		case strings.HasPrefix(word, "Exec") && strings.HasPrefix(after, "="):
+			is[unit] = true
+		case (lower == "run" || lower == "from") && after != "":
+			is[docker] = true
+		case lower == "proxycommand" || lower == "localcommand" || lower == "knownhostscommand" || lower == "include" ||
+			lower == "match" && strings.Contains(strings.ToLower(after), "exec"):
+			is[ssh] = true
+		}
+		if left <= 0 {
+			continue
+		}
+		left -= len(l) + 1
+		// What the first lines look like besides.
+		switch {
+		case word == "":
 		case t[0] == '[' && t[len(t)-1] == ']':
-			score[2]++
-		case t[0] == '@' || cronSchedule(t):
-			score[0]++
-		case word == "" || len(word) > 64:
+			is[unit] = true
 		case strings.HasPrefix(after, "=") && word != strings.ToUpper(word) && word[0] >= 'A' && word[0] <= 'Z' && len(word) == len(t)-len(after):
 			// Key=value with a key in mixed case, as a unit's are.
-			score[2]++
-		case sniffMake[word] || strings.HasSuffix(word, ":") || strings.HasPrefix(after, ":=") || strings.HasPrefix(after, "?=") ||
-			strings.HasPrefix(after, "+=") || strings.HasPrefix(after, "= "):
-			score[3]++
-			if word == "include" {
-				score[1]++
-			}
+			is[unit] = true
+		case sniffMake[word] || strings.HasPrefix(after, "= "):
+			is[mk] = true
 		default:
-			if sniffDocker[strings.ToUpper(word)] && after != "" {
-				score[4]++
-			}
-			if sniffSSH[strings.ToLower(word)] {
-				score[1]++
-			}
+			is[docker] = is[docker] || sniffDocker[strings.ToUpper(word)] && after != ""
+			is[ssh] = is[ssh] || sniffSSH[lower]
 		}
 	}
 	var out []string
-	for len(out) < 2 {
-		at, top := 0, 0
-		for i, n := range score {
-			if n > top {
-				at, top = i, n
-			}
+	for i, yes := range is {
+		if yes {
+			out = append(out, langs[i])
 		}
-		if top == 0 {
-			break
-		}
-		out, score[at] = append(out, langs[at]), 0
 	}
 	return out
 }
