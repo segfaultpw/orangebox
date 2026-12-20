@@ -1348,7 +1348,7 @@ func (w *walk) calls(shell string, st *site, dir string) []stored {
 	if shell == "" || ss == nil || w.depth >= maxInspectDepth {
 		return nil
 	}
-	in := &walk{s: w.s, seq: w.seq, analyze: w.analyze, raw: w.raw, caps: w.caps, inspect: true, depth: w.depth + 1,
+	in := &walk{s: w.s, seq: w.seq, analyze: w.analyze, raw: w.raw, caps: w.caps, clk: w.clk, inspect: true, depth: w.depth + 1,
 		id: w.id, ss: ss, start: dir, also: st.also, mapped: st.mapped, command: shell}
 	in.shell(shell)
 	var out []stored

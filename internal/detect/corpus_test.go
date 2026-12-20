@@ -70,6 +70,7 @@ func TestMaliciousCorpusFiresNamedRule(t *testing.T) {
 		}
 		per[l.rule]++
 		fs := analyseAll(t, l.cmd)
+		assertListed(t, l.cmd, fs)
 		if !pairsHaveRule(fs, l.rule) {
 			t.Errorf("line %d: %s did not fire on %q; findings %v", l.line, l.rule, l.cmd, keys(pairs(fs)))
 		}
@@ -99,7 +100,9 @@ func TestBenignCorpusHasNothingHighOrAbove(t *testing.T) {
 		t.Fatalf("benign corpus has %d commands, want at least 150", len(lines))
 	}
 	for _, l := range lines {
-		for _, f := range analyseAll(t, l.cmd) {
+		fs := analyseAll(t, l.cmd)
+		assertListed(t, l.cmd, fs)
+		for _, f := range fs {
 			if f.Severity >= High {
 				t.Errorf("line %d %q: %s/%v %q", l.line, l.cmd, f.Rule, f.Severity, f.Evidence)
 			}

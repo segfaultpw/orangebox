@@ -721,12 +721,10 @@ func TestSizeLimit(t *testing.T) {
 // revTail is a real payload after a prefix built to slow a scan down.
 var revTail = "; echo '" + reverse(payload) + "' | rev | sh"
 
-// TestScansAreLinear feeds each scan its worst input of a few tens of KB.
-// A scan that restarts from every position runs out of budget on these
-// and loses the payload at the end.
-func TestScansAreLinear(t *testing.T) {
-	lim := DefaultLimits()
-	inputs := map[string]string{
+// scanShapes are the worst inputs of the scans of Unwrap, a few tens of KB
+// each.
+func scanShapes() map[string]string {
+	return map[string]string{
 		"su operands":          strings.Repeat("su ", 3500),
 		"shell option args":    "sh " + strings.Repeat("-o sh ", 6000),
 		"python option args":   "python3 " + strings.Repeat("-W python3 ", 4000),
@@ -747,6 +745,14 @@ func TestScansAreLinear(t *testing.T) {
 		"pipeline of cat":      "echo x " + strings.Repeat("| cat ", 4000) + "| sh",
 		"pipeline of echo -e":  strings.Repeat(`echo -e '\x41' | `, 1800) + "cat",
 	}
+}
+
+// TestScansAreLinear feeds each scan its worst input of a few tens of KB.
+// A scan that restarts from every position runs out of budget on these
+// and loses the payload at the end.
+func TestScansAreLinear(t *testing.T) {
+	lim := DefaultLimits()
+	inputs := scanShapes()
 	for name, prefix := range inputs {
 		t.Run(name, func(t *testing.T) {
 			if len(prefix) < 9<<10 {

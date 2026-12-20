@@ -161,11 +161,20 @@ func Unwrap(cmd string, lim Limits) (layers []Layer, exhausted bool) {
 // a panic is recovered: the result is layer 0 only, exhausted is true, and
 // err carries the panic value (without a stack) for the engine to report.
 func UnwrapChecked(cmd string, lim Limits) (layers []Layer, exhausted bool, err error) {
+	layers, why, failed := unwrapWhy(cmd, lim)
+	if failed != nil {
+		return layers, true, fmt.Errorf("unwrap panicked: %v", failed)
+	}
+	return layers, len(why) > 0, nil
+}
+
+// unwrapWhy is Unwrap that says which limits stopped the work, one phrase
+// for each, and returns the value of a panic, with layer 0 only, in
+// failed.
+func unwrapWhy(cmd string, lim Limits) (layers []Layer, why []string, failed any) {
 	defer func() {
 		if p := recover(); p != nil {
-			layers = []Layer{origLayer(cmd)}
-			exhausted = true
-			err = fmt.Errorf("unwrap panicked: %v", p)
+			layers, why, failed = []Layer{origLayer(cmd)}, nil, p
 		}
 	}()
 	def := DefaultLimits()
@@ -178,8 +187,9 @@ func UnwrapChecked(cmd string, lim Limits) (layers []Layer, exhausted bool, err 
 	if lim.Budget <= 0 {
 		lim.Budget = def.Budget
 	}
-	layers, exhausted = unwrap(cmd, newRun(lim))
-	return layers, exhausted, nil
+	r := newRun(lim)
+	layers, _ = unwrap(cmd, r)
+	return layers, r.stopped(), nil
 }
 
 // unwrapHook is nil except in tests, which set it to inject a panic.
@@ -301,6 +311,21 @@ type run struct {
 	// clock is read only every 256 ticks, so tests need this to stop a scan
 	// at any later step.
 	stopAt uint
+}
+
+// stopped says which limits stopped the run, one phrase for each.
+func (r *run) stopped() []string {
+	var why []string
+	if r.late {
+		why = append(why, "the "+r.lim.Budget.String()+" allowed for decoding ran out")
+	}
+	if r.full {
+		why = append(why, "the decoded layers are larger than "+strconv.Itoa(r.lim.MaxBytes)+" bytes together")
+	}
+	if r.deep {
+		why = append(why, "layers are nested deeper than "+strconv.Itoa(r.lim.MaxDepth))
+	}
+	return why
 }
 
 func newRun(lim Limits) *run {

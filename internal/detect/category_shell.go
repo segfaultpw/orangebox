@@ -53,6 +53,9 @@ type catState struct {
 	settingsWrite, claudeConfig bool
 	// fail, when set, is told of a rule family that panicked.
 	fail failFunc
+	// clk, when set, is the clock of the event: once it has run out the
+	// pipelines not yet read are left out.
+	clk *clock
 	// sess, when set, is the reading of an event for the session rules:
 	// the commands are then read for the files they run and write, in the
 	// directories this state tracks, and the category rules are not
@@ -173,6 +176,16 @@ type varUndo struct {
 	had   bool
 	val   string
 	words loopWords
+}
+
+// late reports that the time of the event is up, see clock; the caller
+// then leaves the rest of its loop out. It reads the time at every 64th
+// call.
+func (cs *catState) late() bool {
+	if cs.sess != nil {
+		return cs.clk.tick(cutSession)
+	}
+	return cs.clk.tick(cutCategory)
 }
 
 // place gives cs the scopes of s, which its pipelines are then read in.
@@ -411,6 +424,9 @@ func (cs *catState) pipeline(p []Cmd, m pipeMeta, placed bool) {
 	start := cs.budgets()
 	left := start
 	for _, d := range dirs {
+		if cs.late() {
+			break
+		}
 		cs.setBudgets(start)
 		cs.cwd = d
 		fed := false
@@ -489,6 +505,9 @@ func (cs *catState) files(v *view) {
 	}
 	cs.redirects(v)
 	for _, ref := range refs {
+		if cs.late() {
+			break
+		}
 		cs.touch(v, ref, v.evidence())
 	}
 	switch v.base {

@@ -556,7 +556,9 @@ func TestSessionReviewSequences(t *testing.T) {
 	seqs := append(append(append(rvAll(), rvOrdinaryMakefiles()...), rvEvasions()...), rvBudgets()...)
 	ordinary, malicious := 0, 0
 	for _, sq := range seqs {
-		got := rvFmt(last(sq.evs...), Low)
+		fs := last(sq.evs...)
+		assertListed(t, sq.name, fs)
+		got := rvFmt(fs, Low)
 		switch sq.class {
 		case "O":
 			ordinary++
@@ -571,7 +573,7 @@ func TestSessionReviewSequences(t *testing.T) {
 		default:
 			malicious++
 			fired := false
-			for _, f := range last(sq.evs...) {
+			for _, f := range fs {
 				fired = fired || f.Severity >= Medium
 			}
 			if fired == rvGaps[sq.name] {

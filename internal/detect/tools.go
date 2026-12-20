@@ -3,6 +3,7 @@ package detect
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/segfaultpw/orangebox/internal/event"
 )
@@ -41,21 +42,35 @@ func tool(ev event.Event) []Finding { return toolWith(ev, builtinIndicators) }
 //
 // A panic is recovered as in categoryWith: the findings made before it are
 // kept, with one analysis-error finding.
-func toolWith(ev event.Event, ind *indicators) (out []Finding) {
+//
+// When the analysis of the tool's shell command stops at a limit, one
+// analysis-limit finding says so.
+func toolWith(ev event.Event, ind *indicators) []Finding {
+	p := &pass{ind: ind}
+	out := toolPass(ev, p)
+	if len(p.limits) > 0 {
+		out = append(out, limitFinding(ev.Command, p.limits))
+	}
+	return out
+}
+
+// toolPass is toolWith as a step of the pass p, which keeps the limits it
+// ran into for the caller to report.
+func toolPass(ev event.Event, p *pass) (out []Finding) {
 	rs := &rules{category: true}
 	var shell []Finding
 	defer func() {
-		if p := recover(); p != nil {
-			out = append(mergeFindings(rs.out, shell), analysisError("tool rules", p, Layer{}))
+		if v := recover(); v != nil {
+			out = append(mergeFindings(rs.out, shell), analysisError("tool rules", v, Layer{}))
 		}
 	}()
-	return toolInto(rs, ev, ind, false, &shell)
+	return toolInto(rs, ev, p, &shell)
 }
 
 // toolRaw is tool without the recovers, for the fuzz targets.
 func toolRaw(ev event.Event) []Finding {
 	var shell []Finding
-	return toolInto(&rules{category: true}, ev, builtinIndicators, true, &shell)
+	return toolInto(&rules{category: true}, ev, &pass{ind: builtinIndicators, raw: true}, &shell)
 }
 
 // layerHook is nil except in tests, which set it to inject a panic while
@@ -69,7 +84,8 @@ const maxCommandString = 512
 // toolInto applies the tool rules into rs, and adds the findings of the
 // tool's shell command to shell layer by layer, so that a recover keeps
 // those of the layers read before a panic.
-func toolInto(rs *rules, ev event.Event, ind *indicators, raw bool, shell *[]Finding) []Finding {
+func toolInto(rs *rules, ev event.Event, p *pass, shell *[]Finding) []Finding {
+	ind := p.ind
 	if ind == nil {
 		ind = builtinIndicators
 	}
@@ -113,6 +129,9 @@ func toolInto(rs *rules, ev event.Event, ind *indicators, raw bool, shell *[]Fin
 			if s == ev.Command && s != "" {
 				continue
 			}
+			if p.clk.expired(cutTool) {
+				break
+			}
 			if categoryHook != nil {
 				categoryHook(s)
 			}
@@ -146,35 +165,94 @@ func toolInto(rs *rules, ev event.Event, ind *indicators, raw bool, shell *[]Fin
 		rs.hookSwitch(s, settings)
 	}
 	if ev.Command != "" && (ev.ToolKind == event.KindMCP || ev.ToolKind == event.KindOther) {
-		shellFindings(ev.Command, ind, raw, shell)
+		p.shell(ev.Command, shell)
 	}
 	return mergeFindings(rs.out, *shell)
 }
 
-// shellFindings runs the full shell analysis on cmd, as the engine does
-// for a Bash command, adding each layer's findings to out as it goes. raw
-// leaves out the recovers.
-func shellFindings(cmd string, ind *indicators, raw bool, out *[]Finding) {
-	var layers []Layer
-	if raw {
-		layers, _ = unwrap(cmd, newRun(DefaultLimits()))
-	} else {
-		layers, _ = Unwrap(cmd, DefaultLimits())
+// pass is one run of the full shell analysis of a text: Unwrap, then
+// ParseShell, structural and category on every layer. It is the one
+// analysis a command gets, whether it is the command of a shell tool, the
+// command another tool was given, or the shell text of a file.
+type pass struct {
+	// ind is the indicator list; nil means the built-in one.
+	ind *indicators
+	// raw leaves out the recovers, for the fuzz targets.
+	raw bool
+	// clk, when set, is the clock of the event the text belongs to.
+	clk *clock
+
+	// text is the text shell was given, layers its layers, and scripts the
+	// parsed form of each that is shell code and was reached before the
+	// clock ran out, where parsed says so: the session rules read the same
+	// layers and do not parse them again.
+	text    string
+	layers  []Layer
+	scripts []Script
+	parsed  []bool
+	// limits says which limits of Unwrap stopped the work, one phrase for
+	// each. What the clock cut is kept by the clock.
+	limits []string
+}
+
+// shell runs the analysis on cmd, adding each layer's findings to out as
+// it goes, so that a recover around it keeps those of the layers read
+// before a panic. A layer that is not shell code is not parsed: no rule
+// reads the shell structure of program text or of decoded data. Unwrap
+// gets what is left of the event's time when that is less than its own
+// allowance, and a panic inside it is one analysis-error finding, the
+// command then being read as it stands.
+func (p *pass) shell(cmd string, out *[]Finding) {
+	ind := p.ind
+	if ind == nil {
+		ind = builtinIndicators
 	}
-	for _, l := range layers {
+	lim := DefaultLimits()
+	if left, ok := p.clk.left(); ok {
+		lim.Budget = min(lim.Budget, max(left, time.Millisecond))
+	}
+	p.text = cmd
+	if p.raw {
+		r := newRun(lim)
+		p.layers, _ = unwrap(cmd, r)
+		p.limits = r.stopped()
+	} else {
+		var failed any
+		if p.layers, p.limits, failed = unwrapWhy(cmd, lim); failed != nil {
+			*out = append(*out, analysisError("unwrapping", failed, origLayer(cmd)))
+		}
+	}
+	p.scripts, p.parsed = make([]Script, len(p.layers)), make([]bool, len(p.layers))
+	for i, l := range p.layers {
+		if p.clk.expired(cutLayers) {
+			return
+		}
 		if layerHook != nil {
 			layerHook(l)
 		}
-		s := ParseShell(l.Text)
-		*out = append(*out, structural(l, s)...)
-		if raw {
+		var s Script
+		if isShellCode(l) {
+			s = ParseShell(l.Text)
+			p.scripts[i], p.parsed[i] = s, true
+		}
+		*out = append(*out, structuralTimed(l, s, p.clk)...)
+		if p.raw {
 			rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
-			categoryInto(rs, l, s, ind, nil)
+			categoryInto(rs, l, s, ind, nil, p.clk)
 			*out = append(*out, rs.out...)
 		} else {
-			*out = append(*out, categoryWith(l, s, ind)...)
+			*out = append(*out, categoryTimed(l, s, ind, p.clk)...)
 		}
 	}
+}
+
+// script is the parsed form of layer i of the text cmd, when p read that
+// text and parsed the layer.
+func (p *pass) script(cmd string, i int) (Script, bool) {
+	if p == nil || p.text != cmd || i >= len(p.parsed) || !p.parsed[i] {
+		return Script{}, false
+	}
+	return p.scripts[i], true
 }
 
 // mergeFindings adds more to fs, keeping one finding per rule and layer,

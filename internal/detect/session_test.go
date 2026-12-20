@@ -888,7 +888,9 @@ func TestSessionSeveritySnapshot(t *testing.T) {
 		t.Fatalf("%d sequences, want at least 40", len(rows))
 	}
 	for _, r := range rows {
-		got := pairs(last(r.evs...))
+		fs := last(r.evs...)
+		assertListed(t, r.name, fs)
+		got := pairs(fs)
 		want := map[string]bool{}
 		for _, w := range r.want {
 			want[w] = true
@@ -1345,6 +1347,66 @@ func sampled(name string, larger bool) bool {
 	return sum%3 == 0
 }
 
+// sessionShapes are hostile commands of about size bytes, each built to
+// make observe record, look up or analyse as much as it can.
+func sessionShapes(size int) map[string]string {
+	deep := strings.Repeat("a/", 500)
+	n := func(unit string) int { return size / len(unit) }
+	numbered := func(format string) string {
+		var sb strings.Builder
+		for i := 0; sb.Len() < size; i++ {
+			fmt.Fprintf(&sb, format, i)
+		}
+		return sb.String()
+	}
+	return map[string]string{
+		"literal writes":   numbered("echo x > f%d; "),
+		"same write":       strings.Repeat("echo x > f; ", n("echo x > f; ")),
+		"heredoc writes":   numbered("cat > f%d <<E\nx\nE\n"),
+		"runs":             numbered("bash f%d; "),
+		"runs of one":      strings.Repeat("bash deploy.sh; ", n("bash deploy.sh; ")),
+		"paths run":        numbered("./f%d; "),
+		"copies":           numbered("cp deploy.sh c%d; "),
+		"copy chain":       numbered("mv deploy.sh d; mv d deploy.sh; cp deploy.sh e%d; "),
+		"deletes":          numbered("rm -f f%d deploy.sh; "),
+		"downloads":        numbered("curl -o f%d https://example.com/x; "),
+		"clones":           numbered("git clone https://example.com/r%d; "),
+		"decoded":          numbered("base64 -d <<< eA== > f%d; "),
+		"tee operands":     "echo x | tee " + strings.Repeat("f ", n("f ")),
+		"long paths run":   strings.Repeat("bash /"+deep+"x; ", n("bash /"+deep+"x; ")),
+		"long paths write": strings.Repeat("echo x > /"+deep+"x; ", n("echo x > /"+deep+"x; ")),
+		"deep under clone": "git clone https://example.com/a; " + strings.Repeat("bash a/"+deep+"x; ", n("bash a/"+deep+"x; ")),
+		"units":            strings.Repeat("systemctl start a b c d; ", n("systemctl start a b c d; ")),
+		"hook dirs":        strings.Repeat("git config core.hooksPath d; ", n("git config core.hooksPath d; ")),
+		"make files":       strings.Repeat("make -f a -f b; docker build -f c .; ssh -F d h; crontab e; ", n("make -f a -f b; docker build -f c .; ssh -F d h; crontab e; ")),
+		"candidates":       "case $1 in a) cd /a ;; b) cd /b ;; c) cd c ;; esac; " + numbered("echo x > f%d; bash g%d; "),
+		"nested layers":    strings.Repeat("bash -c 'bash deploy.sh'; ", n("bash -c 'bash deploy.sh'; ")),
+		"big heredoc":      "cat > f <<'E'\n" + strings.Repeat(revShell+"\n", n(revShell+"\n")) + "E\n",
+		"cat copies":       numbered("cat deploy.sh f%d > g; "),
+		"cat joins":        "cat " + strings.Repeat("deploy.sh ", n("deploy.sh ")) + "> g",
+		"appends":          numbered("echo 'echo %d' >> deploy.sh; "),
+		"appends and runs": numbered("echo 'echo %d' >> a.sh; sh a.sh; "),
+		"find exec":        strings.Repeat("find . -name '*.sh' -exec bash {} \\; ; ", n("find . -name '*.sh' -exec bash {} \\; ; ")),
+		"find literal":     strings.Repeat("find . -name deploy.sh -exec bash {} + ; ", n("find . -name deploy.sh -exec bash {} + ; ")),
+		"xargs":            strings.Repeat("echo deploy.sh | xargs bash; find . -name x | xargs sh; ", n("echo deploy.sh | xargs bash; find . -name x | xargs sh; ")),
+		"git commits":      "git clone https://example.com/a; ln -s a b; " + strings.Repeat("git commit -m x; ", n("git commit -m x; ")),
+		"hook commits":     "echo id > .git/hooks/pre-commit; " + strings.Repeat("git commit -m x; ", n("git commit -m x; ")),
+		"links":            numbered("ln -s deploy.sh l%d; "),
+		"link chain":       numbered("ln -s l%d l0; ./l0/x; "),
+		"dir copies":       numbered("cp -r scripts c%d; bash c%d/x.sh; "),
+		"sed in place":     numbered("sed -i s/a/b/ deploy.sh f%d; "),
+		"dd":               numbered("echo x | dd of=f%d; dd if=deploy.sh of=g; "),
+		"plain make":       "echo x > Makefile; echo y > Dockerfile; " + strings.Repeat("make; docker build .; ", n("make; docker build .; ")),
+		"extractions":      "curl -LO https://example.com/a.tgz; " + numbered("tar xzf a.tgz -C d%d; "),
+		"other downloads":  numbered("aria2c -o f%d https://example.com/x; scp h:x f%d; "),
+		"python writes":    `python3 -c "` + strings.Repeat("open('f','w').write('x');", n("open('f','w').write('x');")) + `"`,
+		"python opens":     `python3 -c "` + strings.Repeat("open('f','w');", n("open('f','w');")) + `x.write('y')"`,
+		"python paths":     `python3 -c "` + strings.Repeat("Path('f');open(", n("Path('f');open(")) + `"`,
+		"bare names":       "cp deploy.sh /usr/local/bin/tool; " + strings.Repeat("tool; ", n("tool; ")),
+		"ssh local":        strings.Repeat("ssh localhost bash deploy.sh; ", n("ssh localhost bash deploy.sh; ")),
+	}
+}
+
 // TestSessionIsLinear gives observe hostile events of 256 KiB and 1 MiB,
 // each built to make it record, look up or analyse as much as it can.
 func TestSessionIsLinear(t *testing.T) {
@@ -1352,65 +1414,8 @@ func TestSessionIsLinear(t *testing.T) {
 	if raceEnabled {
 		bound = 5 * time.Second
 	}
-	deep := strings.Repeat("a/", 500)
-	shapes := func(size int) map[string]string {
-		n := func(unit string) int { return size / len(unit) }
-		numbered := func(format string) string {
-			var sb strings.Builder
-			for i := 0; sb.Len() < size; i++ {
-				fmt.Fprintf(&sb, format, i)
-			}
-			return sb.String()
-		}
-		return map[string]string{
-			"literal writes":   numbered("echo x > f%d; "),
-			"same write":       strings.Repeat("echo x > f; ", n("echo x > f; ")),
-			"heredoc writes":   numbered("cat > f%d <<E\nx\nE\n"),
-			"runs":             numbered("bash f%d; "),
-			"runs of one":      strings.Repeat("bash deploy.sh; ", n("bash deploy.sh; ")),
-			"paths run":        numbered("./f%d; "),
-			"copies":           numbered("cp deploy.sh c%d; "),
-			"copy chain":       numbered("mv deploy.sh d; mv d deploy.sh; cp deploy.sh e%d; "),
-			"deletes":          numbered("rm -f f%d deploy.sh; "),
-			"downloads":        numbered("curl -o f%d https://example.com/x; "),
-			"clones":           numbered("git clone https://example.com/r%d; "),
-			"decoded":          numbered("base64 -d <<< eA== > f%d; "),
-			"tee operands":     "echo x | tee " + strings.Repeat("f ", n("f ")),
-			"long paths run":   strings.Repeat("bash /"+deep+"x; ", n("bash /"+deep+"x; ")),
-			"long paths write": strings.Repeat("echo x > /"+deep+"x; ", n("echo x > /"+deep+"x; ")),
-			"deep under clone": "git clone https://example.com/a; " + strings.Repeat("bash a/"+deep+"x; ", n("bash a/"+deep+"x; ")),
-			"units":            strings.Repeat("systemctl start a b c d; ", n("systemctl start a b c d; ")),
-			"hook dirs":        strings.Repeat("git config core.hooksPath d; ", n("git config core.hooksPath d; ")),
-			"make files":       strings.Repeat("make -f a -f b; docker build -f c .; ssh -F d h; crontab e; ", n("make -f a -f b; docker build -f c .; ssh -F d h; crontab e; ")),
-			"candidates":       "case $1 in a) cd /a ;; b) cd /b ;; c) cd c ;; esac; " + numbered("echo x > f%d; bash g%d; "),
-			"nested layers":    strings.Repeat("bash -c 'bash deploy.sh'; ", n("bash -c 'bash deploy.sh'; ")),
-			"big heredoc":      "cat > f <<'E'\n" + strings.Repeat(revShell+"\n", n(revShell+"\n")) + "E\n",
-			"cat copies":       numbered("cat deploy.sh f%d > g; "),
-			"cat joins":        "cat " + strings.Repeat("deploy.sh ", n("deploy.sh ")) + "> g",
-			"appends":          numbered("echo 'echo %d' >> deploy.sh; "),
-			"appends and runs": numbered("echo 'echo %d' >> a.sh; sh a.sh; "),
-			"find exec":        strings.Repeat("find . -name '*.sh' -exec bash {} \\; ; ", n("find . -name '*.sh' -exec bash {} \\; ; ")),
-			"find literal":     strings.Repeat("find . -name deploy.sh -exec bash {} + ; ", n("find . -name deploy.sh -exec bash {} + ; ")),
-			"xargs":            strings.Repeat("echo deploy.sh | xargs bash; find . -name x | xargs sh; ", n("echo deploy.sh | xargs bash; find . -name x | xargs sh; ")),
-			"git commits":      "git clone https://example.com/a; ln -s a b; " + strings.Repeat("git commit -m x; ", n("git commit -m x; ")),
-			"hook commits":     "echo id > .git/hooks/pre-commit; " + strings.Repeat("git commit -m x; ", n("git commit -m x; ")),
-			"links":            numbered("ln -s deploy.sh l%d; "),
-			"link chain":       numbered("ln -s l%d l0; ./l0/x; "),
-			"dir copies":       numbered("cp -r scripts c%d; bash c%d/x.sh; "),
-			"sed in place":     numbered("sed -i s/a/b/ deploy.sh f%d; "),
-			"dd":               numbered("echo x | dd of=f%d; dd if=deploy.sh of=g; "),
-			"plain make":       "echo x > Makefile; echo y > Dockerfile; " + strings.Repeat("make; docker build .; ", n("make; docker build .; ")),
-			"extractions":      "curl -LO https://example.com/a.tgz; " + numbered("tar xzf a.tgz -C d%d; "),
-			"other downloads":  numbered("aria2c -o f%d https://example.com/x; scp h:x f%d; "),
-			"python writes":    `python3 -c "` + strings.Repeat("open('f','w').write('x');", n("open('f','w').write('x');")) + `"`,
-			"python opens":     `python3 -c "` + strings.Repeat("open('f','w');", n("open('f','w');")) + `x.write('y')"`,
-			"python paths":     `python3 -c "` + strings.Repeat("Path('f');open(", n("Path('f');open(")) + `"`,
-			"bare names":       "cp deploy.sh /usr/local/bin/tool; " + strings.Repeat("tool; ", n("tool; ")),
-			"ssh local":        strings.Repeat("ssh localhost bash deploy.sh; ", n("ssh localhost bash deploy.sh; ")),
-		}
-	}
 	for _, size := range []int{256 << 10, 1 << 20} {
-		for name, cmd := range shapes(size) {
+		for name, cmd := range sessionShapes(size) {
 			if !sampled(name, size > 256<<10) {
 				continue
 			}
@@ -1493,6 +1498,11 @@ func TestSessionIsLinear(t *testing.T) {
 		"step assignments":    {sessCWD + "/Dockerfile", "RUN " + many + "\nRUN bash $f\n", "docker build ."},
 		"crontab assignments": {"/tmp/cron", "* * * * * " + many + "; bash $f\n", "crontab /tmp/cron"},
 	} {
+		// Under the race detector the first, which the review measured, and
+		// a sample of the others.
+		if raceEnabled && name != "recipe assignments" && !sampled(name, true) {
+			continue
+		}
 		t.Run("content "+name+" 250000", func(t *testing.T) {
 			s := newSessions(256, 2048)
 			s.observe(1, wrEv(sessCWD+"/deploy.sh", flagged), fullAnalysis)
@@ -2145,7 +2155,7 @@ func checkSessionFindings(t *testing.T, seq uint64, fs []Finding) {
 // rawAnalysis is fullAnalysis without the recovers.
 func rawAnalysis(text string) []Finding {
 	var out []Finding
-	shellFindings(text, builtinIndicators, true, &out)
+	(&pass{ind: builtinIndicators, raw: true}).shell(text, &out)
 	return out
 }
 

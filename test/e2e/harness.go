@@ -6,6 +6,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -91,6 +92,7 @@ type Instance struct {
 	t          *testing.T
 	StateDir   string
 	RunDir     string
+	RulesDir   string
 	ConfigPath string
 	Root       seal.Key
 
@@ -117,6 +119,7 @@ func Prepare(t *testing.T, extra string) *Instance {
 		t:          t,
 		StateDir:   filepath.Join(base, "state"),
 		RunDir:     filepath.Join(base, "run"),
+		RulesDir:   filepath.Join(base, "rules.d"),
 		ConfigPath: filepath.Join(base, "config.toml"),
 	}
 	i.socket = filepath.Join(i.RunDir, "ingest.sock")
@@ -129,7 +132,7 @@ func Prepare(t *testing.T, extra string) *Instance {
 	if err := seal.SaveState(filepath.Join(i.StateDir, store.KeyFileName), seal.State{Seq: 1, Key: i.Root}); err != nil {
 		t.Fatal(err)
 	}
-	text := fmt.Sprintf("state_dir = %q\nrun_dir = %q\nrules_dir = %q\n", i.StateDir, i.RunDir, filepath.Join(base, "rules.d")) + extra
+	text := fmt.Sprintf("state_dir = %q\nrun_dir = %q\nrules_dir = %q\n", i.StateDir, i.RunDir, i.RulesDir) + extra
 	if err := os.WriteFile(i.ConfigPath, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +170,7 @@ func (i *Instance) Launch(cmd *exec.Cmd) {
 	if i.cmd != nil {
 		i.t.Fatal("daemon is already running")
 	}
-	before := i.lastSeq()
+	before := len(i.rulesLoads())
 	i.stderr = &syncBuffer{}
 	cmd.Stdout, cmd.Stderr = i.stderr, i.stderr
 	if err := cmd.Start(); err != nil {
@@ -180,8 +183,9 @@ func (i *Instance) Launch(cmd *exec.Cmd) {
 	}()
 	deadline := time.Now().Add(readyTimeout)
 	for {
-		recs := i.Log()
-		if n := len(recs); n > 0 && recs[n-1].Body.Seq > before && recs[n-1].Body.Kind == entry.KindConfigLoad {
+		// The load of the rules is the last thing a start records, with its
+		// findings after it.
+		if len(i.rulesLoads()) > before {
 			return
 		}
 		select {
@@ -197,12 +201,73 @@ func (i *Instance) Launch(cmd *exec.Cmd) {
 	}
 }
 
-func (i *Instance) lastSeq() uint64 {
-	recs := i.Log()
-	if len(recs) == 0 {
-		return 0
+// rulesLoads are the config_load entries of the rules directory.
+func (i *Instance) rulesLoads() []store.Record {
+	i.t.Helper()
+	var out []store.Record
+	for _, r := range i.Log() {
+		if r.Body.Kind != entry.KindConfigLoad {
+			continue
+		}
+		var data struct {
+			File string `json:"file"`
+		}
+		if err := json.Unmarshal(r.Body.Data, &data); err != nil {
+			i.t.Fatalf("config_load %d: %v", r.Body.Seq, err)
+		}
+		if data.File == "rules.d" {
+			out = append(out, r)
+		}
 	}
-	return recs[len(recs)-1].Body.Seq
+	return out
+}
+
+// WriteRule writes a file of the rules directory.
+func (i *Instance) WriteRule(name, text string) {
+	i.t.Helper()
+	if err := os.MkdirAll(i.RulesDir, 0o700); err != nil {
+		i.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(i.RulesDir, name), []byte(text), 0o600); err != nil {
+		i.t.Fatal(err)
+	}
+}
+
+// Reload sends SIGHUP and returns the config_load entry of the rules that
+// the daemon then writes.
+func (i *Instance) Reload() store.Record {
+	i.t.Helper()
+	if i.cmd == nil {
+		i.t.Fatal("daemon is not running")
+	}
+	before := len(i.rulesLoads())
+	if err := i.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		i.t.Fatal(err)
+	}
+	var loads []store.Record
+	i.WaitFor("the rules to load again", func() bool {
+		loads = i.rulesLoads()
+		return len(loads) > before
+	})
+	return loads[len(loads)-1]
+}
+
+// WaitFor polls cond until it holds, and fails the test after
+// readyTimeout or when the daemon exits.
+func (i *Instance) WaitFor(what string, cond func() bool) {
+	i.t.Helper()
+	deadline := time.Now().Add(readyTimeout)
+	for !cond() {
+		select {
+		case <-i.exited:
+			i.t.Fatalf("orangeboxd exited while waiting for %s: %v\n%s", what, i.err, i.stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			i.t.Fatalf("timed out waiting for %s\n%s", what, i.stderr.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // Stop sends SIGTERM and requires a clean exit.

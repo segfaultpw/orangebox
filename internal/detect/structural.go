@@ -32,7 +32,11 @@ const (
 // running the text would do, so on a Weak layer, which may never run, their
 // findings are capped at medium and say so. The rules on characters and
 // tokens apply to every layer at full severity.
-func structural(l Layer, s Script) []Finding {
+func structural(l Layer, s Script) []Finding { return structuralTimed(l, s, nil) }
+
+// structuralTimed is structural under the clock of an event: once it has
+// run out the pipelines not yet read are left out, and the clock says so.
+func structuralTimed(l Layer, s Script, clk *clock) []Finding {
 	rs := &rules{layer: l.Depth, weak: l.Weak}
 	rs.invisible(l.Text)
 	if !isShellCode(l) {
@@ -44,6 +48,9 @@ func structural(l Layer, s Script) []Finding {
 		rs.add(ruleUnparseable, Low, "the shell parser could not read the command; it was analysed as plain words", l.Text)
 	}
 	for _, p := range s.Pipelines {
+		if clk.tick(cutStructural) {
+			break
+		}
 		rs.pipeline(p)
 		for i := range p {
 			rs.command(&p[i])

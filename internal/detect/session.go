@@ -79,16 +79,29 @@ var sessionHook func(stage string)
 // the findings made before it are kept, with one analysis-error finding.
 // It is the analysis the engine gives a command, and the one observe is
 // given for the shell text of a file.
-func analyzeText(text string, ind *indicators) (out []Finding) {
+//
+// When the analysis stops at a limit, one analysis-limit finding says so:
+// a text that was not read in full is not a text that was found clean.
+func analyzeText(text string, ind *indicators) []Finding { return analyzeBounded(text, ind, nil) }
+
+// analyzeBounded is analyzeText under the clock of an event, nil for
+// none.
+func analyzeBounded(text string, ind *indicators, clk *clock) (out []Finding) {
 	defer func() {
 		if p := recover(); p != nil {
 			out = append(out, analysisError("analysis", p, origLayer(text)))
 		}
 	}()
-	if ind == nil {
-		ind = builtinIndicators
+	p := &pass{ind: ind, clk: clk}
+	skipped := clk.skips()
+	p.shell(text, &out)
+	why := p.limits
+	if clk.skips() > skipped {
+		why = append(why, "the "+eventBudget.String()+" allowed for one event ran out")
 	}
-	shellFindings(text, ind, false, &out)
+	if len(why) > 0 {
+		out = append(out, limitFinding(text, why))
+	}
 	return out
 }
 
@@ -591,8 +604,16 @@ func (s *sessions) resize(ss *session, delta int) {
 // session_end forgets the session. A panic is recovered: the findings
 // made before it are kept, with one analysis-error finding, and the state
 // stays usable.
-func (s *sessions) observe(seq uint64, ev event.Event, analyze func(text string) []Finding) (out []Finding) {
-	w := &walk{s: s, seq: seq, analyze: analyze, caps: &eventCaps{}}
+func (s *sessions) observe(seq uint64, ev event.Event, analyze func(text string) []Finding) []Finding {
+	return s.observeTimed(seq, ev, analyze, nil, nil)
+}
+
+// observeTimed is observe under the clock of the event, nil for none:
+// once it has run out the layers and pipelines not yet read are left out,
+// and the clock says so. pre, when set, is the pass that analysed the
+// event's command, whose layers are read here as they are.
+func (s *sessions) observeTimed(seq uint64, ev event.Event, analyze func(text string) []Finding, clk *clock, pre *pass) (out []Finding) {
+	w := &walk{s: s, seq: seq, analyze: analyze, caps: &eventCaps{}, clk: clk, pre: pre}
 	defer func() {
 		if p := recover(); p != nil {
 			w.fail("session", p)
@@ -655,6 +676,10 @@ type walk struct {
 	analyze func(text string) []Finding
 	raw     bool
 	caps    *eventCaps
+	// clk, when set, is the clock of the event, and pre the pass that
+	// analysed its command, see observeTimed.
+	clk *clock
+	pre *pass
 	// inspect is set when the text of a file is read for what it runs:
 	// nothing is recorded then. depth counts such readings in progress.
 	inspect bool
@@ -848,9 +873,12 @@ func (w *walk) shell(cmd string) {
 		return
 	}
 	var layers []Layer
-	if w.raw {
+	switch {
+	case w.pre != nil && w.pre.text == cmd && w.pre.layers != nil:
+		layers = w.pre.layers
+	case w.raw:
 		layers, _ = unwrap(cmd, newRun(DefaultLimits()))
-	} else {
+	default:
 		layers, _ = Unwrap(cmd, DefaultLimits())
 	}
 	// The text echo and printf print is bounded by the command, not by a
@@ -885,12 +913,18 @@ func (w *walk) shell(cmd string) {
 		if !isShellCode(l) {
 			continue
 		}
-		sc := ParseShell(l.Text)
+		if w.clk.expired(cutSession) {
+			break
+		}
+		sc, ok := w.pre.script(cmd, i)
+		if !ok {
+			sc = ParseShell(l.Text)
+		}
 		cs := newCatState(&rules{category: true}, w.s.ind, len(l.Text))
 		if cs.ind == nil {
 			cs.ind = builtinIndicators
 		}
-		cs.sess = w
+		cs.sess, cs.clk = w, w.clk
 		cs.place(sc)
 		if !w.raw {
 			cs.fail = w.fail

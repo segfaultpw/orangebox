@@ -58,6 +58,8 @@ type env struct {
 	cfgPath string
 	root    seal.Key
 	wrap    func(*store.Store) appender
+	// detect has start enable the detection engine.
+	detect bool
 }
 
 // newEnv prepares a state directory with a fresh key, a run directory that
@@ -112,6 +114,9 @@ func (e *env) start(observers ...Observer) *running {
 	r := &running{env: e, d: New(e.cfg, e.cfgPath), logs: &syncBuffer{}, errc: make(chan error, 1)}
 	r.d.log = log.New(r.logs, "orangeboxd: ", 0)
 	r.d.wrap = e.wrap
+	if e.detect {
+		r.d.EnableDetection()
+	}
 	for _, o := range observers {
 		r.d.AddObserver(o)
 	}
@@ -126,8 +131,14 @@ func (e *env) start(observers ...Observer) *running {
 			}
 		}
 	})
+	loads := len(rulesLoads(e.t, e.records()))
 	r.waitFor("daemon ready", func() bool {
 		recs := e.records()
+		if e.detect {
+			// The load of the rules is the last thing a start records, with
+			// its findings after it.
+			return len(rulesLoads(e.t, recs)) > loads
+		}
 		return len(recs) > before && recs[len(recs)-1].Body.Kind == entry.KindConfigLoad
 	})
 	return r

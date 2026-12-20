@@ -281,12 +281,36 @@ func TestRestartContinuesChain(t *testing.T) {
 	i.Stop()
 
 	recs := i.Log()
+	// Each start records the config file and then the rules. The findings
+	// are those of the three commands, one each; a clean restart has no
+	// recovery finding, which would refer to its daemon_start entry.
 	want := []entry.Kind{
-		entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent, entry.KindEvent, entry.KindDaemonStop,
-		entry.KindDaemonStart, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent, entry.KindEvent, entry.KindDaemonStop,
+		entry.KindDaemonStart, entry.KindConfigLoad, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent, entry.KindEvent, entry.KindDaemonStop,
+		entry.KindDaemonStart, entry.KindConfigLoad, entry.KindConfigLoad, entry.KindEvent, entry.KindEvent, entry.KindEvent, entry.KindDaemonStop,
 	}
-	if got := kinds(recs); !reflect.DeepEqual(got, want) {
-		t.Fatalf("kinds = %v, want %v (a clean restart has no recovery findings)", got, want)
+	var got []entry.Kind
+	found := 0
+	isEvent := map[uint64]bool{}
+	for _, r := range recs {
+		if r.Body.Kind != entry.KindFinding {
+			got = append(got, r.Body.Kind)
+			isEvent[r.Body.Seq] = r.Body.Kind == entry.KindEvent
+			continue
+		}
+		found++
+		var f struct {
+			Rule string `json:"rule"`
+			Ref  uint64 `json:"ref"`
+		}
+		if err := json.Unmarshal(r.Body.Data, &f); err != nil {
+			t.Fatal(err)
+		}
+		if f.Rule != "pipe-to-shell" || !isEvent[f.Ref] {
+			t.Fatalf("finding %s refers to entry %d, want only those of the three commands (a clean restart has no recovery findings)", f.Rule, f.Ref)
+		}
+	}
+	if !reflect.DeepEqual(got, want) || found != 3 {
+		t.Fatalf("kinds without the %d findings = %v, want %v", found, got, want)
 	}
 	assertSeqsContinuous(t, recs)
 	assertVerified(t, i, len(recs))

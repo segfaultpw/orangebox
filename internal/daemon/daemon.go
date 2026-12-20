@@ -21,6 +21,7 @@ import (
 	// The Claude Code adapter registers itself with the event package.
 	_ "github.com/segfaultpw/orangebox/internal/adapter/claudecode"
 	"github.com/segfaultpw/orangebox/internal/config"
+	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
 	"github.com/segfaultpw/orangebox/internal/seal"
@@ -72,7 +73,11 @@ type Daemon struct {
 	cfg        config.Config
 	configPath string
 	observers  []Observer
-	log        *log.Logger
+	// det, when set, is the detection engine's observer, and rules the
+	// rule set in force, see EnableDetection.
+	det   *detector
+	rules detect.RuleSet
+	log   *log.Logger
 	// wrap, when set, replaces the opened store; tests use it.
 	wrap func(*store.Store) appender
 
@@ -127,9 +132,12 @@ func (d *Daemon) AddObserver(o Observer) {
 
 // Run runs a daemon with cfg until ctx is done or SIGTERM or SIGINT
 // arrives. configPath is the file cfg was loaded from; its hash is recorded
-// and SIGHUP reloads it.
+// and SIGHUP reloads it. Every stored event is analysed by the detection
+// engine, with the rules of cfg.RulesDir.
 func Run(ctx context.Context, cfg config.Config, configPath string) error {
-	return New(cfg, configPath).Run(ctx)
+	d := New(cfg, configPath)
+	d.EnableDetection()
+	return d.Run(ctx)
 }
 
 // Run runs d as the package-level Run describes. A Daemon runs once.
@@ -298,6 +306,9 @@ func (d *Daemon) startEntries(notes []store.RecoveryNote) {
 		d.append(recoveryFinding(n, ref))
 	}
 	d.configLoad(false)
+	if d.det != nil {
+		d.rulesLoad(false)
+	}
 }
 
 // configLoad hashes the config file and records the result, a load error
@@ -330,9 +341,19 @@ func (d *Daemon) configLoad(reload bool) (cfg config.Config, ok bool) {
 	return cfg, ok
 }
 
-// reload applies a new config on SIGHUP. Directories and the segment size
-// stay as they were until a restart; on a load error nothing changes.
+// reload reads the config file and then the rules again, on SIGHUP. Each
+// is recorded and applied on its own: a config file that does not load
+// does not keep new rules out.
 func (d *Daemon) reload() {
+	d.reloadConfig()
+	if d.det != nil {
+		d.rulesLoad(true)
+	}
+}
+
+// reloadConfig applies a new config. Directories and the segment size
+// stay as they were until a restart; on a load error nothing changes.
+func (d *Daemon) reloadConfig() {
 	next, ok := d.configLoad(true)
 	if !ok {
 		return
@@ -391,31 +412,20 @@ func heldNote(held int) string {
 	return fmt.Sprintf(" (%d more since the last message)", held)
 }
 
-// finding is the Data of a finding entry. Detection defines the same keys.
-type finding struct {
-	Rule     string `json:"rule"`
-	Severity string `json:"severity"`
-	Message  string `json:"message"`
-	Layer    int    `json:"layer"`
-	Evidence string `json:"evidence"`
-	Ref      uint64 `json:"ref"`
-}
-
 const powerLossHint = "A power loss within the last sync window can also cause this."
 
 // recoveryFinding turns a store recovery note into a finding linked to the
 // daemon_start entry. What an ordinary crash leaves behind is low; anything
 // that may be tampering is critical.
 func recoveryFinding(n store.RecoveryNote, ref uint64) store.Draft {
-	f := finding{Rule: n.Rule, Severity: "critical", Message: n.Message, Ref: ref}
+	f := detect.Finding{Rule: n.Rule, Severity: detect.Critical, Message: n.Message, Ref: ref}
 	switch n.Rule {
 	case store.RuleTornTail, store.RuleKeyRecovered:
-		f.Severity = "low"
+		f.Severity = detect.Low
 	case store.RuleKeyLogMismatch:
 		if n.KeyAhead {
 			f.Message += ". " + powerLossHint
 		}
 	}
-	data, _ := json.Marshal(f) // plain strings and numbers always encode
-	return store.Draft{Kind: entry.KindFinding, Data: data}
+	return findingDraft(f)
 }

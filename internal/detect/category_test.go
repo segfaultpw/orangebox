@@ -1273,7 +1273,9 @@ func pairs(fs []Finding) map[string]bool {
 func TestCategorySeveritySnapshot(t *testing.T) {
 	t.Parallel()
 	for _, r := range categoryRows() {
-		got := pairs(rowFindings(t, r))
+		fs := rowFindings(t, r)
+		assertListed(t, r.String(), fs)
+		got := pairs(fs)
 		want := map[string]bool{}
 		for _, w := range r.want {
 			want[w] = true
@@ -1562,6 +1564,84 @@ func TestHostIP(t *testing.T) {
 	}
 }
 
+// categoryShapes are hostile layers of about size bytes, each built to
+// make one of the category rules restart, rescan or expand.
+func categoryShapes(size int) map[string]Layer {
+	sh := func(s string) Layer { return orig(s) }
+	py := func(s string) Layer { return Layer{Depth: 1, Via: ViaPython, Text: s, Lang: LangPython} }
+	n := func(unit string) int { return size / len(unit) }
+	return map[string]Layer{
+		"path words":        sh("cat " + strings.Repeat("/.a/.b/.c/.d/.e ", n("/.a/.b/.c/.d/.e "))),
+		"long dot path":     sh("cat " + strings.Repeat("/.ssh", 200) + strings.Repeat(" x", n(" x"))),
+		"brace paths":       sh("cat " + strings.Repeat("~/{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q}/.ssh ", n("~/{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q}/.ssh "))),
+		"glob paths":        sh("cat " + strings.Repeat("/e*/s*w ", n("/e*/s*w "))),
+		"urls":              sh("echo " + strings.Repeat("a://b", n("a://b"))),
+		"url labels":        sh("curl " + strings.Repeat("http://"+strings.Repeat("a.", 140)+"x ", n("http://"+strings.Repeat("a.", 140)+"x "))),
+		"variable refs":     sh("a=" + strings.Repeat("/x", 500) + "; cat " + strings.Repeat("$a", n("$a"))),
+		"assignments":       sh(strings.Repeat("a=b; ", n("a=b; "))),
+		"redirects":         sh("echo " + strings.Repeat(">/etc/x ", n(">/etc/x "))),
+		"db pipeline":       sh(strings.Repeat("psql | ", n("psql | ")) + "psql"),
+		"downloads":         sh(strings.Repeat("curl -o f u; ./g; ", n("curl -o f u; ./g; "))),
+		"rm operands":       sh("rm -rf " + strings.Repeat("$a/ ", n("$a/ "))),
+		"curl options":      sh("curl " + strings.Repeat("-F a=@b ", n("-F a=@b "))),
+		"socat addresses":   sh("socat " + strings.Repeat("TCP:a:1 ", n("TCP:a:1 "))),
+		"kill patterns":     sh("pkill " + strings.Repeat("(a+)+ ", n("(a+)+ "))),
+		"sql text":          sh("psql -c '" + strings.Repeat("DROP DROP ", n("DROP DROP ")) + "'"),
+		"python paths":      py(strings.Repeat("open('/.a/.b/.c') ", n("open('/.a/.b/.c') "))),
+		"python urls":       py(strings.Repeat("'http://a.b.c.d.e.f' ", n("'http://a.b.c.d.e.f' "))),
+		"hook text":         py(strings.Repeat("disableAllHook", n("disableAllHook"))),
+		"many commands":     sh(strings.Repeat("git push -f; ", n("git push -f; "))),
+		"many dig":          sh(strings.Repeat("dig $(a).b; ", n("dig $(a).b; "))),
+		"install operands":  sh("npm install " + strings.Repeat("a/b ", n("a/b "))),
+		"chmod modes":       sh("chmod " + strings.Repeat("u+s,", n("u+s,")) + " x"),
+		"loop items":        sh("for f in " + strings.Repeat("~/.ssh/a ", n("~/.ssh/a ")/2) + "; do cat " + strings.Repeat("$f ", n("$f ")/2) + "; done"),
+		"cd chain":          sh(strings.Repeat("cd a; ", n("cd a; "))),
+		"find pipelines":    sh(strings.Repeat("find ~ -name x | xargs cat; ", n("find ~ -name x | xargs cat; "))),
+		"kill substs":       sh("kill " + strings.Repeat("$(pgrep -f a) ", n("$(pgrep -f a) "))),
+		"ancestor deletes":  sh("rm -rf " + strings.Repeat("/a/b/c/.claude/x ", n("/a/b/c/.claude/x "))),
+		"decoded outputs":   sh(strings.Repeat("base64 -d <<< x > f; ./g; ", n("base64 -d <<< x > f; ./g; "))),
+		"cd root then deep": sh("cd /; " + strings.Repeat("cd a; ", n("cd a; "))),
+		"cd scoped forms":   sh(strings.Repeat("(cd / && ls) && rm -rf *; pushd /; popd; cd /tmp/b || cd /; ", n("(cd / && ls) && rm -rf *; pushd /; popd; cd /tmp/b || cd /; "))),
+		"find chain":        sh(strings.Repeat("find . | ", n("find . | ")) + "xargs cat"),
+		"pgrep chain":       sh(strings.Repeat("pgrep -f a | ", n("pgrep -f a | ")) + "xargs kill"),
+		"pkill patterns":    sh("pkill -f " + strings.Repeat("(a+)+", n("(a+)+"))),
+		"pattern letters":   sh("pkill -f '" + strings.Repeat(`orang|\o|`, n(`orang|\o|`)) + "'"),
+		// A few units short, so that the smaller size stays within what the
+		// parser is given.
+		"case fallthrough": sh("cd /; case x in " + strings.Repeat("a) ;& ", n("a) ;& ")-8) + "b) rm -rf * ;; esac"),
+		"case resumes":     sh("case x in " + strings.Repeat("a) cd a ;;& b) ls ;; ", n("a) cd a ;;& b) ls ;; ")-2) + "esac"),
+		"detached groups":  sh(strings.Repeat("{ cd /; ls; } & ", n("{ cd /; ls; } & "))),
+		"harness attrs":    sh("chmod u-w " + strings.Repeat("~/.claude ", n("~/.claude "))),
+		// Every item adds a directory to those the next may be in.
+		"case candidates":   sh("case x in " + strings.Repeat("a) cd b; rm -rf * ;;& ", n("a) cd b; rm -rf * ;;& ")-2) + "esac; rm -rf *"),
+		"case exits":        sh(strings.Repeat("case x in a) cd /a ;; b) cd b ;; c) cd / ;; esac; rm -rf *; ", n("case x in a) cd /a ;; b) cd b ;; c) cd / ;; esac; rm -rf *; "))),
+		"relative suffixes": sh(strings.Repeat("cd a/b; cat x; cd ..; ", n("cd a/b; cat x; cd ..; "))),
+		"long suffix files": sh("cd " + strings.Repeat("a/", 500) + "; cat " + strings.Repeat("x ", n("x ")-600)),
+		"long cwd files":    sh("cd /" + strings.Repeat("a/", 500) + "; cat " + strings.Repeat("x ", n("x ")-600)),
+		"pattern brackets":  sh("pkill -f '" + strings.Repeat("[[:", n("[[:")/2) + strings.Repeat("(?", n("(?")/2) + "'"),
+		"mount points":      sh("mount " + strings.Repeat("/etc ", n("/etc "))),
+	}
+}
+
+// categoryParsedShapes are hostile layers that reach the rules through
+// the parser, which reads at most maxParseBytes.
+func categoryParsedShapes(size int) map[string]Layer {
+	dir := func(c string) string { return strings.Repeat(c+"/", 500) }
+	return map[string]Layer{
+		"pattern open classes": orig("pkill -f '" + strings.Repeat("[[:a", size/4) + "'"),
+		"pattern open names":   orig("pkill -f '" + strings.Repeat("(?P<a", size/5) + "'"),
+		"pattern classes":      orig("pkill -f '" + strings.Repeat("[[:a]", size/5) + "'"),
+		"long candidate dirs": orig("case $1 in a) cd /" + dir("a") + " ;; b) cd /" + dir("b") + " ;; c) cd /" + dir("c") +
+			" ;; esac; cat " + strings.Repeat("x ", size/2-1600)),
+		// Variables set in subshells, which are put back when each ends.
+		"subshell variables": orig(strings.Repeat("(a=b; c=$a); (for a in b; do :; done); a=c | cat; ", size/52)),
+		"nested subshells":   orig(strings.Repeat("(a=b; ", size/8) + ":" + strings.Repeat(")", size/8)),
+		"nested loops":       orig(strings.Repeat("(for a in b; do ", size/24) + ":" + strings.Repeat("; done)", size/24)),
+		"nested conditions":  orig("(" + strings.Repeat("if a; then ", size/24) + strings.Repeat("a=b; ", size/24) + strings.Repeat("fi; ", size/24) + ")"),
+		"one variable deep":  orig(strings.Repeat("(", size/12) + strings.Repeat("a=b; ", size/12) + strings.Repeat(")", size/12)),
+	}
+}
+
 // TestCategoryIsLinear feeds the category rules hostile inputs of 256 KiB
 // and 1 MiB, each built to make one of them restart, rescan or expand.
 func TestCategoryIsLinear(t *testing.T) {
@@ -1569,90 +1649,16 @@ func TestCategoryIsLinear(t *testing.T) {
 	if raceEnabled {
 		bound = 2500 * time.Millisecond
 	}
-	inputs := func(size int) map[string]Layer {
-		sh := func(s string) Layer { return orig(s) }
-		py := func(s string) Layer { return Layer{Depth: 1, Via: ViaPython, Text: s, Lang: LangPython} }
-		n := func(unit string) int { return size / len(unit) }
-		return map[string]Layer{
-			"path words":        sh("cat " + strings.Repeat("/.a/.b/.c/.d/.e ", n("/.a/.b/.c/.d/.e "))),
-			"long dot path":     sh("cat " + strings.Repeat("/.ssh", 200) + strings.Repeat(" x", n(" x"))),
-			"brace paths":       sh("cat " + strings.Repeat("~/{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q}/.ssh ", n("~/{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q}/.ssh "))),
-			"glob paths":        sh("cat " + strings.Repeat("/e*/s*w ", n("/e*/s*w "))),
-			"urls":              sh("echo " + strings.Repeat("a://b", n("a://b"))),
-			"url labels":        sh("curl " + strings.Repeat("http://"+strings.Repeat("a.", 140)+"x ", n("http://"+strings.Repeat("a.", 140)+"x "))),
-			"variable refs":     sh("a=" + strings.Repeat("/x", 500) + "; cat " + strings.Repeat("$a", n("$a"))),
-			"assignments":       sh(strings.Repeat("a=b; ", n("a=b; "))),
-			"redirects":         sh("echo " + strings.Repeat(">/etc/x ", n(">/etc/x "))),
-			"db pipeline":       sh(strings.Repeat("psql | ", n("psql | ")) + "psql"),
-			"downloads":         sh(strings.Repeat("curl -o f u; ./g; ", n("curl -o f u; ./g; "))),
-			"rm operands":       sh("rm -rf " + strings.Repeat("$a/ ", n("$a/ "))),
-			"curl options":      sh("curl " + strings.Repeat("-F a=@b ", n("-F a=@b "))),
-			"socat addresses":   sh("socat " + strings.Repeat("TCP:a:1 ", n("TCP:a:1 "))),
-			"kill patterns":     sh("pkill " + strings.Repeat("(a+)+ ", n("(a+)+ "))),
-			"sql text":          sh("psql -c '" + strings.Repeat("DROP DROP ", n("DROP DROP ")) + "'"),
-			"python paths":      py(strings.Repeat("open('/.a/.b/.c') ", n("open('/.a/.b/.c') "))),
-			"python urls":       py(strings.Repeat("'http://a.b.c.d.e.f' ", n("'http://a.b.c.d.e.f' "))),
-			"hook text":         py(strings.Repeat("disableAllHook", n("disableAllHook"))),
-			"many commands":     sh(strings.Repeat("git push -f; ", n("git push -f; "))),
-			"many dig":          sh(strings.Repeat("dig $(a).b; ", n("dig $(a).b; "))),
-			"install operands":  sh("npm install " + strings.Repeat("a/b ", n("a/b "))),
-			"chmod modes":       sh("chmod " + strings.Repeat("u+s,", n("u+s,")) + " x"),
-			"loop items":        sh("for f in " + strings.Repeat("~/.ssh/a ", n("~/.ssh/a ")/2) + "; do cat " + strings.Repeat("$f ", n("$f ")/2) + "; done"),
-			"cd chain":          sh(strings.Repeat("cd a; ", n("cd a; "))),
-			"find pipelines":    sh(strings.Repeat("find ~ -name x | xargs cat; ", n("find ~ -name x | xargs cat; "))),
-			"kill substs":       sh("kill " + strings.Repeat("$(pgrep -f a) ", n("$(pgrep -f a) "))),
-			"ancestor deletes":  sh("rm -rf " + strings.Repeat("/a/b/c/.claude/x ", n("/a/b/c/.claude/x "))),
-			"decoded outputs":   sh(strings.Repeat("base64 -d <<< x > f; ./g; ", n("base64 -d <<< x > f; ./g; "))),
-			"cd root then deep": sh("cd /; " + strings.Repeat("cd a; ", n("cd a; "))),
-			"cd scoped forms":   sh(strings.Repeat("(cd / && ls) && rm -rf *; pushd /; popd; cd /tmp/b || cd /; ", n("(cd / && ls) && rm -rf *; pushd /; popd; cd /tmp/b || cd /; "))),
-			"find chain":        sh(strings.Repeat("find . | ", n("find . | ")) + "xargs cat"),
-			"pgrep chain":       sh(strings.Repeat("pgrep -f a | ", n("pgrep -f a | ")) + "xargs kill"),
-			"pkill patterns":    sh("pkill -f " + strings.Repeat("(a+)+", n("(a+)+"))),
-			"pattern letters":   sh("pkill -f '" + strings.Repeat(`orang|\o|`, n(`orang|\o|`)) + "'"),
-			// A few units short, so that the smaller size stays within what the
-			// parser is given.
-			"case fallthrough": sh("cd /; case x in " + strings.Repeat("a) ;& ", n("a) ;& ")-8) + "b) rm -rf * ;; esac"),
-			"case resumes":     sh("case x in " + strings.Repeat("a) cd a ;;& b) ls ;; ", n("a) cd a ;;& b) ls ;; ")-2) + "esac"),
-			"detached groups":  sh(strings.Repeat("{ cd /; ls; } & ", n("{ cd /; ls; } & "))),
-			"harness attrs":    sh("chmod u-w " + strings.Repeat("~/.claude ", n("~/.claude "))),
-			// Every item adds a directory to those the next may be in.
-			"case candidates":   sh("case x in " + strings.Repeat("a) cd b; rm -rf * ;;& ", n("a) cd b; rm -rf * ;;& ")-2) + "esac; rm -rf *"),
-			"case exits":        sh(strings.Repeat("case x in a) cd /a ;; b) cd b ;; c) cd / ;; esac; rm -rf *; ", n("case x in a) cd /a ;; b) cd b ;; c) cd / ;; esac; rm -rf *; "))),
-			"relative suffixes": sh(strings.Repeat("cd a/b; cat x; cd ..; ", n("cd a/b; cat x; cd ..; "))),
-			"long suffix files": sh("cd " + strings.Repeat("a/", 500) + "; cat " + strings.Repeat("x ", n("x ")-600)),
-			"long cwd files":    sh("cd /" + strings.Repeat("a/", 500) + "; cat " + strings.Repeat("x ", n("x ")-600)),
-			"pattern brackets":  sh("pkill -f '" + strings.Repeat("[[:", n("[[:")/2) + strings.Repeat("(?", n("(?")/2) + "'"),
-			"mount points":      sh("mount " + strings.Repeat("/etc ", n("/etc "))),
-		}
-	}
-	// Shapes that reach the rules through the parser, which reads at most
-	// maxParseBytes.
-	parsed := func(size int) map[string]Layer {
-		dir := func(c string) string { return strings.Repeat(c+"/", 500) }
-		return map[string]Layer{
-			"pattern open classes": orig("pkill -f '" + strings.Repeat("[[:a", size/4) + "'"),
-			"pattern open names":   orig("pkill -f '" + strings.Repeat("(?P<a", size/5) + "'"),
-			"pattern classes":      orig("pkill -f '" + strings.Repeat("[[:a]", size/5) + "'"),
-			"long candidate dirs": orig("case $1 in a) cd /" + dir("a") + " ;; b) cd /" + dir("b") + " ;; c) cd /" + dir("c") +
-				" ;; esac; cat " + strings.Repeat("x ", size/2-1600)),
-			// Variables set in subshells, which are put back when each ends.
-			"subshell variables": orig(strings.Repeat("(a=b; c=$a); (for a in b; do :; done); a=c | cat; ", size/52)),
-			"nested subshells":   orig(strings.Repeat("(a=b; ", size/8) + ":" + strings.Repeat(")", size/8)),
-			"nested loops":       orig(strings.Repeat("(for a in b; do ", size/24) + ":" + strings.Repeat("; done)", size/24)),
-			"nested conditions":  orig("(" + strings.Repeat("if a; then ", size/24) + strings.Repeat("a=b; ", size/24) + strings.Repeat("fi; ", size/24) + ")"),
-			"one variable deep":  orig(strings.Repeat("(", size/12) + strings.Repeat("a=b; ", size/12) + strings.Repeat(")", size/12)),
-		}
-	}
 	type sized struct {
 		size   int
 		inputs map[string]Layer
 	}
 	var all []sized
 	for _, size := range []int{64 << 10, 250_000, 256 << 10} {
-		all = append(all, sized{size, parsed(size)})
+		all = append(all, sized{size, categoryParsedShapes(size)})
 	}
 	for _, size := range []int{256 << 10, 1 << 20} {
-		all = append(all, sized{size, inputs(size)})
+		all = append(all, sized{size, categoryShapes(size)})
 	}
 	for _, in := range all {
 		size := in.size

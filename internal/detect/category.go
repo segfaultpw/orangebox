@@ -119,7 +119,11 @@ func category(l Layer, s Script) []Finding { return categoryWith(l, s, builtinIn
 // carries the panic value. A panic outside the families, in the reading
 // of the commands themselves, is recovered too; it ends the layer and
 // keeps the findings made before it.
-func categoryWith(l Layer, s Script, ind *indicators) (out []Finding) {
+func categoryWith(l Layer, s Script, ind *indicators) []Finding { return categoryTimed(l, s, ind, nil) }
+
+// categoryTimed is categoryWith under the clock of an event: once it has
+// run out the pipelines not yet read are left out, and the clock says so.
+func categoryTimed(l Layer, s Script, ind *indicators, clk *clock) (out []Finding) {
 	rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
 	var failed *Finding
 	fail := func(family string, p any) {
@@ -138,14 +142,14 @@ func categoryWith(l Layer, s Script, ind *indicators) (out []Finding) {
 			out = append(out, *failed)
 		}
 	}()
-	categoryInto(rs, l, s, ind, fail)
+	categoryInto(rs, l, s, ind, fail, clk)
 	return rs.out
 }
 
 // categoryRaw is category without the recovers, for the fuzz targets.
 func categoryRaw(l Layer, s Script) []Finding {
 	rs := &rules{layer: l.Depth, weak: l.Weak, data: l.Data, category: true}
-	categoryInto(rs, l, s, builtinIndicators, nil)
+	categoryInto(rs, l, s, builtinIndicators, nil, nil)
 	return rs.out
 }
 
@@ -160,8 +164,8 @@ func analysisError(what string, p any, l Layer) Finding {
 
 // categoryInto applies the category rules into rs. fail, when set, is
 // told of a rule family that panicked, see runFamily; nil lets the panic
-// through.
-func categoryInto(rs *rules, l Layer, s Script, ind *indicators, fail failFunc) {
+// through. clk, when set, is the clock of the event.
+func categoryInto(rs *rules, l Layer, s Script, ind *indicators, fail failFunc, clk *clock) {
 	if ind == nil {
 		ind = builtinIndicators
 	}
@@ -178,7 +182,7 @@ func categoryInto(rs *rules, l Layer, s Script, ind *indicators, fail failFunc) 
 		return
 	}
 	cs := newCatState(rs, ind, len(l.Text))
-	cs.fail = fail
+	cs.fail, cs.clk = fail, clk
 	cs.place(s)
 	cs.read(s)
 	runFamily(fail, familyHooks, "", func() { rs.hookSwitch(l.Text, cs.settingsWrite || cs.claudeConfig) })
@@ -189,6 +193,13 @@ func (cs *catState) read(s Script) {
 	loops, joins := s.loops, s.joins
 	placed := len(s.meta) == len(s.Pipelines)
 	for i, p := range s.Pipelines {
+		what := cutCategory
+		if cs.sess != nil {
+			what = cutSession
+		}
+		if cs.clk.expired(what) {
+			return
+		}
 		for len(joins) > 0 && joins[0].at <= i {
 			cs.join(joins[0])
 			joins = joins[1:]
