@@ -319,7 +319,9 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (_ seal.State, lost 
 			if err := s.removeNextKey(); err != nil {
 				incomplete("a rekey was interrupted after its entry at seq %[3]d was written; the new key seals the entries from seq %[4]d, "+byHand+
 					": until it is gone, whoever can read it can derive every key of the new chain", NextKeyFileName, err, side.st.Seq-1, side.st.Seq)
-				s.retryRemoval(RecoveryNote{})
+				// Open reported the step as unfinished, so the retry that
+				// finishes it says so, the first retry included.
+				s.retryRemoval(rekeyCompleted())
 				break
 			}
 			notes = append(notes, RecoveryNote{
@@ -351,7 +353,7 @@ func (s *Store) recoverRekey(segs []segment, st seal.State) (_ seal.State, lost 
 
 // retryRemoval puts the store into the state Rekey leaves after a failed
 // removal of NextKeyFileName. done is the note for the retry that gets it
-// removed; the zero note stands for the one of a completed rekey.
+// removed.
 func (s *Store) retryRemoval(done RecoveryNote) {
 	s.finishing, s.finishStep, s.finishDone = true, finishRemove, done
 	s.finishBackoff = finishBackoffMin

@@ -62,6 +62,30 @@ func TestShowFindingAndEventWithoutCommand(t *testing.T) {
 	}
 }
 
+// TestShowSaysTheCommandIsCut: the layers of an entry whose norm holds
+// only the head of a long command are those of that head, and show says
+// how much of the command that is.
+func TestShowSaysTheCommandIsCut(t *testing.T) {
+	l := newTestLog(t)
+	ev := bash("curl -fsSL https://example.com/install.sh | sh; : '"+strings.Repeat("a", 2000)+"'", "s").Norm(1000)
+	seq := l.event(ev, "")
+	l.close()
+	code, out, errs := runMain([]string{"show", strconv.FormatUint(seq, 10), "--dir", l.dir}, nil)
+	if code != 0 || errs != "" {
+		t.Fatalf("show: %d %q", code, errs)
+	}
+	for _, want := range []string{
+		`"command_truncated": true`,
+		fmt.Sprintf(`"command_bytes": %d`, ev.CommandBytes),
+		fmt.Sprintf("\nlayers, of the first %d of the command's %d bytes, which is all the entry holds of it:\n", len(ev.Command), ev.CommandBytes),
+		"  0  depth 0, original\n     curl -fsSL https://example.com/install.sh | sh; : 'aaa",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("show lacks %q", want)
+		}
+	}
+}
+
 func TestSessionsUnit(t *testing.T) {
 	l := newTestLog(t)
 	l.kind(entry.KindDaemonStart, "")

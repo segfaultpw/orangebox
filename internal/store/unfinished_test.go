@@ -78,54 +78,63 @@ func TestOpenNeverFailsOnAnUnremovableSideFile(t *testing.T) {
 		},
 	}
 	for name, c := range cases {
-		t.Run(name, func(t *testing.T) {
-			l := newRekeyLog(t)
-			t.Cleanup(func() { _ = os.Chmod(l.dir, 0o750) })
-			c.arrange(t, l)
+		// The retry that removes the side file leaves the note that nothing
+		// is left to do by hand, whether it is the first retry or a later one.
+		for _, firstRetryFails := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, first retry fails %v", name, firstRetryFails), func(t *testing.T) {
+				l := newRekeyLog(t)
+				t.Cleanup(func() { _ = os.Chmod(l.dir, 0o750) })
+				c.arrange(t, l)
 
-			s, notes, err := store.Open(store.Options{Dir: l.dir, Now: func() time.Time { return l.now }})
-			if err != nil {
-				t.Fatalf("Open with a side file that cannot be removed: %v", err)
-			}
-			noKeyIn(t, notes, l.root, l.next)
-			want := []store.RecoveryNote{{Rule: store.RuleRekeyIncomplete, Message: c.wantNote}}
-			if fmt.Sprint(notes) != fmt.Sprint(want) {
-				t.Fatalf("recovery notes\n%+v\nwant\n%+v", notes, want)
-			}
-			clock := time.Now().Add(time.Hour)
-			store.SetMono(s, func() time.Time { return clock })
-			// The first append is a due retry that fails, and recording goes on.
-			l.events(s, 1)
-			if !present(l.path(side)) || len(s.TakeNotes()) != 0 {
-				t.Fatal("the side file went, or a note came, while the directory was read-only")
-			}
-			if err := s.Rekey(store.OfferNext(s, key(0x44))); !errors.Is(err, store.ErrRekeyNotStarted) {
-				t.Fatalf("a rekey with the side file still there: %v", err)
-			}
-			chmod(t, l.dir, 0o750)
-			l.events(s, 1)
-			if !present(l.path(side)) {
-				t.Fatal("retried before the backoff")
-			}
-			clock = clock.Add(time.Hour)
-			l.events(s, 1)
-			if present(l.path(side)) {
-				t.Fatal("the side file is still there after a due retry in a writable directory")
-			}
-			if got := s.TakeNotes(); fmt.Sprint(got) != fmt.Sprint([]store.RecoveryNote{c.wantDone}) {
-				t.Fatalf("notes after the retry %+v, want %+v", got, c.wantDone)
-			}
-			if got := s.TakeNotes(); len(got) != 0 {
-				t.Fatalf("notes taken twice: %+v", got)
-			}
-			if err := s.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if _, notes := l.open(); len(notes) != 0 {
-				t.Fatalf("recovery notes after the removal: %+v", notes)
-			}
-			l.verifyOutcome(c.tookEffect)
-		})
+				s, notes, err := store.Open(store.Options{Dir: l.dir, Now: func() time.Time { return l.now }})
+				if err != nil {
+					t.Fatalf("Open with a side file that cannot be removed: %v", err)
+				}
+				noKeyIn(t, notes, l.root, l.next)
+				want := []store.RecoveryNote{{Rule: store.RuleRekeyIncomplete, Message: c.wantNote}}
+				if fmt.Sprint(notes) != fmt.Sprint(want) {
+					t.Fatalf("recovery notes\n%+v\nwant\n%+v", notes, want)
+				}
+				clock := time.Now().Add(time.Hour)
+				store.SetMono(s, func() time.Time { return clock })
+				if firstRetryFails {
+					// The first append is a due retry that fails, and recording
+					// goes on.
+					l.events(s, 1)
+					if !present(l.path(side)) || len(s.TakeNotes()) != 0 {
+						t.Fatal("the side file went, or a note came, while the directory was read-only")
+					}
+					if err := s.Rekey(store.OfferNext(s, key(0x44))); !errors.Is(err, store.ErrRekeyNotStarted) {
+						t.Fatalf("a rekey with the side file still there: %v", err)
+					}
+					chmod(t, l.dir, 0o750)
+					l.events(s, 1)
+					if !present(l.path(side)) {
+						t.Fatal("retried before the backoff")
+					}
+					clock = clock.Add(time.Hour)
+				} else {
+					chmod(t, l.dir, 0o750)
+				}
+				l.events(s, 1)
+				if present(l.path(side)) {
+					t.Fatal("the side file is still there after a due retry in a writable directory")
+				}
+				if got := s.TakeNotes(); fmt.Sprint(got) != fmt.Sprint([]store.RecoveryNote{c.wantDone}) {
+					t.Fatalf("notes after the retry %+v, want %+v", got, c.wantDone)
+				}
+				if got := s.TakeNotes(); len(got) != 0 {
+					t.Fatalf("notes taken twice: %+v", got)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, notes := l.open(); len(notes) != 0 {
+					t.Fatalf("recovery notes after the removal: %+v", notes)
+				}
+				l.verifyOutcome(c.tookEffect)
+			})
+		}
 	}
 }
 

@@ -118,22 +118,45 @@ func TestEventOfIsTheEventOfTheDraft(t *testing.T) {
 	}
 	for name, r := range msgs {
 		dr, want, wrapped, received := d.draft(r)
-		o := observed{b: entry.Body{Seq: 1, Harness: dr.Harness, Norm: dr.Norm, Raw: dr.Raw}, unparsed: wrapped}
+		o := observed{b: entry.Body{Seq: 1, Harness: dr.Harness, Norm: dr.Norm, Raw: dr.Raw}, unparsed: wrapped, whole: wholeFor(dr.Raw, received, wrapped, false)}
 		if got := eventOf(&o); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s:\n got %+v\nwant %+v", name, got, want)
 		}
 		// An entry stored without its raw gives the same event.
 		marker := degradedMarker(received, wrapped, r.cut)
-		low := observed{b: entry.Body{Seq: 1, Harness: dr.Harness, Raw: marker}, unparsed: wrapped, whole: dr.Raw}
+		whole := wholeFor(dr.Raw, received, wrapped, true)
+		low := observed{b: entry.Body{Seq: 1, Harness: dr.Harness, Raw: marker}, unparsed: wrapped, whole: whole}
 		if got := eventOf(&low); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s, degraded:\n got %+v\nwant %+v", name, got, want)
 		}
-		if low.size() != len(dr.Raw)+len(marker) {
+		if low.size() != len(whole)+len(marker) {
 			t.Errorf("%s, degraded: size %d", name, low.size())
 		}
 		if o.size() != len(dr.Raw) {
 			t.Errorf("%s: size %d", name, o.size())
 		}
+	}
+
+	// With a cap the inputs are over, the raw holds only the head of each,
+	// and the event is still read whole, from the event as it came.
+	d.cfg.InputMaxBytes = 16
+	trimmed := 0
+	for name, r := range msgs {
+		dr, want, wrapped, received := d.draft(r)
+		whole := wholeFor(dr.Raw, received, wrapped, false)
+		if whole != nil {
+			trimmed++
+		}
+		o := observed{b: entry.Body{Seq: 1, Harness: dr.Harness, Norm: dr.Norm, Raw: dr.Raw}, unparsed: wrapped, whole: whole}
+		if got := eventOf(&o); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s, trimmed:\n got %+v\nwant %+v", name, got, want)
+		}
+		if o.size() != len(dr.Raw)+len(whole) {
+			t.Errorf("%s, trimmed: size %d", name, o.size())
+		}
+	}
+	if trimmed < 5 {
+		t.Fatalf("test setup: %d of the events were trimmed", trimmed)
 	}
 }
 

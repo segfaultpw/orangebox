@@ -516,13 +516,15 @@ func count(n uint64, one, many string) string {
 }
 
 // ago says how long ago an entry was written; a negative age is an entry
-// time ahead of this machine's clock.
+// time ahead of this machine's clock. Less than a second ahead is now: an
+// entry written while the log is read can carry a time just past the
+// reader's clock.
 func ago(d time.Duration) string {
 	switch {
+	case d > -time.Second && d < time.Second:
+		return "just now"
 	case d < 0:
 		return amount(-d) + " in the future, ahead of this machine's clock"
-	case d < time.Second:
-		return "just now"
 	}
 	return amount(d) + " ago"
 }

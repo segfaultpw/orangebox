@@ -137,7 +137,11 @@ func writeLayers(w io.Writer, b entry.Body) {
 		return
 	}
 	layers, exhausted := detect.Unwrap(ev.Command, showLimits)
-	_, _ = io.WriteString(w, "\nlayers:\n")
+	if ev.CommandTruncated {
+		_, _ = fmt.Fprintf(w, "\nlayers, of the first %d of the command's %d bytes, which is all the entry holds of it:\n", len(ev.Command), ev.CommandBytes)
+	} else {
+		_, _ = io.WriteString(w, "\nlayers:\n")
+	}
 	for i, l := range layers {
 		head := fmt.Sprintf("  %d  depth %d, %s", i, l.Depth, clean(l.Via))
 		if l.Parent >= 0 {
