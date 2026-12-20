@@ -1,0 +1,14 @@
+[Unit]
+Description=orangebox desktop notifications
+Documentation=https://github.com/segfaultpw/orangebox
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/orangebox notify
+Restart=on-failure
+# Long enough to ride out a daemon restart without hitting the start limit.
+RestartSec=5s
+
+[Install]
+WantedBy=graphical-session.target

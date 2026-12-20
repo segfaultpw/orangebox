@@ -1,0 +1,69 @@
+# orangeboxd configuration.
+#
+# Every setting below is commented out and shows its default value; uncomment
+# a line to change it. Apply changes with "sudo systemctl reload orangeboxd".
+# state_dir, run_dir, rules_dir and segment_max_bytes take effect only after
+# "sudo systemctl restart orangeboxd". Every load of this file is recorded in
+# the log together with the file's SHA-256.
+
+# Where the sealed log and the key live. The systemd unit creates
+# /var/lib/orangebox and only starts once /var/lib/orangebox/seal.key exists,
+# so the unit must change with it.
+# state_dir = "/var/lib/orangebox"
+
+# Where the daemon creates ingest.sock and alerts.sock when it does not run
+# under systemd. Under systemd the socket units decide the paths.
+# run_dir = "/run/orangebox"
+
+# Extra detection rules and suppressions, one TOML file per rule set.
+# rules_dir = "/etc/orangebox/rules.d"
+
+# A log segment is rotated when the UTC date changes or at this size, in
+# bytes.
+# segment_max_bytes = 268435456
+
+# With no other entries, a heartbeat is written this often, in seconds.
+# heartbeat_seconds = 60
+
+# tool_input is kept whole up to this size, in bytes.
+# input_max_bytes = 1048576
+
+# tool_response is truncated to this size, in bytes; the entry records the
+# full size and SHA-256 of the original.
+# response_max_bytes = 8192
+
+# Events larger than this, in bytes, are stored cut to this size and marked
+# as truncated.
+# message_max_bytes = 4194304
+
+# Segments older than this many days are pruned. 0 keeps the log forever.
+# retention_days = 0
+
+# Notifications for the same rule in the same session within this many
+# seconds collapse into one with a count. Every finding is still logged.
+# dedup_seconds = 60
+
+# A critical intake-flood finding is raised when one uid sends more than
+# events_per_second for sustain_seconds. Events are never dropped for rate.
+# max_conns_per_uid caps the connections one uid may hold open at once.
+# [flood]
+# events_per_second = 200
+# sustain_seconds = 5
+# max_conns_per_uid = 64
+
+# Below the larger of these two amounts of free space, the daemon raises a
+# critical storage-low finding and stops storing raw and tool_response bodies.
+# [storage]
+# floor_bytes = 536870912
+# floor_percent = 5
+
+# Lowest severity sent to desktop notifications: info, low, medium, high or
+# critical.
+# [desktop]
+# min_severity = "high"
+
+# Findings at or above min_severity are POSTed to url. An empty url disables
+# the webhook.
+# [webhook]
+# url = ""
+# min_severity = "high"

@@ -1,0 +1,7 @@
+post_install() {
+  echo 'Run "sudo orangebox init" to finish setup.'
+}
+
+post_remove() {
+  echo '/var/lib/orangebox, which holds the log and its key, was left in place.'
+}

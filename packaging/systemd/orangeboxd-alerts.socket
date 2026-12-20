@@ -1,0 +1,15 @@
+[Unit]
+Description=orangebox alert stream socket
+Documentation=https://github.com/segfaultpw/orangebox
+ConditionPathExists=/var/lib/orangebox/seal.key
+
+[Socket]
+ListenStream=/run/orangebox/alerts.sock
+FileDescriptorName=alerts
+SocketMode=0660
+SocketGroup=orangebox
+DirectoryMode=0755
+Service=orangeboxd.service
+
+[Install]
+WantedBy=sockets.target
