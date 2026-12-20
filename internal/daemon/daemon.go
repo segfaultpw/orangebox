@@ -74,6 +74,7 @@ type Observer interface {
 type appender interface {
 	Append(store.Draft) (entry.Body, error)
 	Rekey(seal.Key) error
+	TakeNotes() []store.RecoveryNote
 	Sync() error
 	Close() error
 }
@@ -101,9 +102,12 @@ type Daemon struct {
 	lastAppend time.Time
 	lastBeat   time.Time
 	unsynced   bool
-	msgMax     atomic.Int64
-	refusals   throttle
-	syncErrs   throttle
+	// noting is set while the store's notes are being recorded, whose own
+	// appends must not start that again.
+	noting   bool
+	msgMax   atomic.Int64
+	refusals throttle
+	syncErrs throttle
 
 	reqs   chan *request
 	conns  sync.WaitGroup
@@ -263,6 +267,7 @@ func (d *Daemon) loop(ctx context.Context, sigs <-chan os.Signal) string {
 					d.log.Printf("sync log: %v%s", err, heldNote(held))
 				}
 			}
+			d.storeNotes()
 		case s := <-sigs:
 			if s == syscall.SIGHUP {
 				// The pending key is taken before the reload, so the
@@ -427,10 +432,9 @@ func (d *Daemon) takePendingKey() {
 		d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
 		return
 	case errors.Is(err, store.ErrRekeyUnfinished):
-		// The new chain is in force and the store keeps trying to remove
-		// the file; until it is gone the file exposes the new chain.
-		msg := fmt.Sprintf("%v; delete %s by hand: until it is gone, whoever can read it can derive every key of the new chain",
-			err, filepath.Join(d.cfg.StateDir, store.NextKeyFileName))
+		// The new chain is in force and the store keeps retrying the step
+		// that failed and those after it.
+		msg := d.unfinishedRekey(err)
 		d.log.Printf("rekey: %s", msg)
 		d.append(findingDraft(detect.Finding{Rule: store.RuleRekeyIncomplete, Severity: detect.Critical, Message: msg, Evidence: store.NextKeyFileName}))
 	case err != nil:
@@ -438,6 +442,45 @@ func (d *Daemon) takePendingKey() {
 		return
 	}
 	d.lastAppend = time.Now()
+	d.storeNotes()
+}
+
+// unfinishedRekey says what a rekey that took effect but is not finished
+// needs from the owner, which depends on the step that failed. Only once
+// the key file is switched is the temporary key file of no more use.
+func (d *Daemon) unfinishedRekey(err error) string {
+	side := filepath.Join(d.cfg.StateDir, store.NextKeyFileName)
+	switch {
+	case errors.Is(err, store.ErrRekeyEntryNotSynced):
+		return fmt.Sprintf("%v; orangeboxd retries on the next entries. Until the entry is on disk a power loss undoes the rekey, and the old key then stays in force; "+
+			"check the disk that holds %s. Do not delete %s: a restart needs it", err, d.cfg.StateDir, side)
+	case errors.Is(err, store.ErrRekeyKeyFileNotSwitched):
+		return fmt.Sprintf("%v; orangeboxd retries on the next entries, and a restart finishes the switch from %s, so do not delete it; "+
+			"check that %s can be written and the disk that holds it", err, side, filepath.Join(d.cfg.StateDir, store.KeyFileName))
+	}
+	return fmt.Sprintf("%v; orangeboxd retries on the next entries. If that does not remove it, delete %s by hand: until it is gone, whoever can read it can derive every key of the new chain",
+		err, side)
+}
+
+// storeNotes records what the store found or finished while it worked: a
+// retried rekey that is now complete, something moved out of a new
+// segment's way.
+func (d *Daemon) storeNotes() {
+	if d.noting {
+		return
+	}
+	d.noting = true
+	defer func() { d.noting = false }()
+	for {
+		notes := d.st.TakeNotes()
+		if len(notes) == 0 {
+			return
+		}
+		for _, n := range notes {
+			d.log.Printf("log: %s", n.Message)
+			d.append(recoveryFinding(n, 0))
+		}
+	}
 }
 
 // readPending reads the pending key through one descriptor, opened without
@@ -525,6 +568,7 @@ func (d *Daemon) append(dr store.Draft) (entry.Body, bool) {
 			d.log.Printf("entry %d stored, then: %v%s", b.Seq, err, heldNote(held))
 		}
 	}
+	d.storeNotes()
 	return b, true
 }
 
@@ -559,10 +603,14 @@ func heldNote(held int) string {
 
 const powerLossHint = "A power loss within the last sync window can also cause this."
 
-// recoveryFinding turns a store recovery note into a finding linked to the
-// daemon_start entry. What an ordinary crash leaves behind is low; anything
+// recoveryFinding turns a store note into a finding linked to the entry
+// the note is about, or else to ref, the daemon_start entry for what was
+// found at start. What an ordinary crash leaves behind is low; anything
 // that may be tampering is critical.
 func recoveryFinding(n store.RecoveryNote, ref uint64) store.Draft {
+	if n.Ref != 0 {
+		ref = n.Ref
+	}
 	f := detect.Finding{Rule: n.Rule, Severity: detect.Critical, Message: n.Message, Ref: ref}
 	switch n.Rule {
 	case store.RuleTornTail, store.RuleKeyRecovered, store.RuleRekeyCompleted, store.RuleRekeyAbandoned:

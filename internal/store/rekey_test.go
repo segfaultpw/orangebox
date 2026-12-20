@@ -301,7 +301,7 @@ func TestRekeyUnfinishedIsRetried(t *testing.T) {
 // side files a crash leaves. Open never fails or blocks on them.
 func TestRekeySideFileRecovery(t *testing.T) {
 	const left = "; it was left in place for inspection and the current key stays in force"
-	missing := fmt.Sprintf("a rekey entry is on record at seq %d but its key file is missing; entries after seq %d cannot be verified until orangebox rekey is run again", rekeySeq, rekeySeq)
+	missing := fmt.Sprintf("a rekey entry is on record at seq %d but its key file is missing: the rekey did not take effect and the previous key seals the entries after it; a key orangebox rekey printed for it verifies nothing, so run orangebox rekey again", rekeySeq)
 	cases := map[string]struct {
 		// crashStep is the step of a rekey that stopped before the side
 		// file was planted; 0 means a log with two events and no rekey.
@@ -395,7 +395,7 @@ func TestRekeySideFileRecovery(t *testing.T) {
 			plant:     func(t *testing.T, l *rekeyLog) { l.write([]byte("not a key"), 0o600) },
 			want: []store.RecoveryNote{
 				{Rule: store.RuleRekeyIncomplete, Message: fmt.Sprintf("%s was found but it is 9 bytes, not 44, and a rekey entry at seq %d is on record%s", store.NextKeyFileName, rekeySeq, left)},
-				{Rule: store.RuleRekeyIncomplete, Message: missing},
+				{Rule: store.RuleRekeyIncomplete, Message: missing, Ref: rekeySeq},
 			},
 			kept: true,
 		},
@@ -404,7 +404,7 @@ func TestRekeySideFileRecovery(t *testing.T) {
 			plant:     func(t *testing.T, l *rekeyLog) { l.save(seal.State{Seq: 9, Key: l.next}) },
 			want: []store.RecoveryNote{
 				{Rule: store.RuleRekeyIncomplete, Message: fmt.Sprintf("%s names seq 9 but the rekey entry on record is at seq %d%s", store.NextKeyFileName, rekeySeq, left)},
-				{Rule: store.RuleRekeyIncomplete, Message: missing},
+				{Rule: store.RuleRekeyIncomplete, Message: missing, Ref: rekeySeq},
 			},
 			kept: true,
 		},
@@ -482,8 +482,8 @@ func chmod(t *testing.T, path string, mode os.FileMode) {
 
 // TestRekeyEntryWithoutItsKey is the state only tampering leaves: the
 // rekey entry is on record, the key file is still the old chain's and the
-// side file is gone. The store opens and records on, and verify does not
-// pass the entries after the rekey.
+// side file is gone. The store opens and records on with the old key, and
+// verify shows that the rekey did not take effect.
 func TestRekeyEntryWithoutItsKey(t *testing.T) {
 	l := newRekeyLog(t)
 	l.crashAt(2)
@@ -491,7 +491,7 @@ func TestRekeyEntryWithoutItsKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, notes := l.open()
-	want := fmt.Sprintf("a rekey entry is on record at seq %d but its key file is missing; entries after seq %d cannot be verified until orangebox rekey is run again", rekeySeq, rekeySeq)
+	want := fmt.Sprintf("a rekey entry is on record at seq %d but its key file is missing: the rekey did not take effect and the previous key seals the entries after it; a key orangebox rekey printed for it verifies nothing, so run orangebox rekey again", rekeySeq)
 	found := false
 	for _, n := range notes {
 		if n.Rule == store.RuleRekeyIncomplete && n.Message == want {
@@ -505,15 +505,16 @@ func TestRekeyEntryWithoutItsKey(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	both := l.verify(l.root, l.next)
-	if both.OK() || both.MACBadSeq != rekeySeq+1 {
-		t.Fatalf("verify with both keys: %+v", both)
-	}
-	// The report leaves the entries after the rekey unchecked, which
-	// orangebox verify prints as a failure.
-	old := l.verify(l.root)
-	if old.MACUncheckedFrom != rekeySeq+1 || old.BadMACCount != 0 {
-		t.Fatalf("verify with the old key: %+v", old)
+	// The old key, ratcheted on, verifies the entries after the rekey, and
+	// the report says the rekey did not take effect. No finding accounts
+	// for it here, where no daemon records the note, which orangebox
+	// verify prints as a failure.
+	for _, roots := range [][]seal.Key{{l.root, l.next}, {l.root}} {
+		rep := l.verify(roots...)
+		want := []verify.KeyChain{{Start: 1, End: rekeySeq, State: verify.ChainVerified}, {Start: rekeySeq + 1, End: rekeySeq + 2, State: verify.ChainContinued}}
+		if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.RekeyUnexplained != rekeySeq || fmt.Sprint(rep.KeyChains) != fmt.Sprint(want) {
+			t.Fatalf("verify with %d keys: %+v", len(roots), rep)
+		}
 	}
 }
 

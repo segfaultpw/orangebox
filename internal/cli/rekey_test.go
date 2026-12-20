@@ -103,7 +103,8 @@ func assertGone(t *testing.T, path string) {
 }
 
 func wantRekeyBlock(k seal.Key, before uint64) string {
-	return fmt.Sprintf("New verification key. Keep the old key too: it verifies entries before seq %d.\n\n", before) + keyBlock(k)
+	return fmt.Sprintf("New verification key. Keep the old key too: it verifies entries before seq %d.\n", before) +
+		"\"orangebox verify\" takes the keys in any order.\n\n" + keyBlock(k)
 }
 
 func TestRekeyRefusesWithoutRoot(t *testing.T) {
@@ -276,11 +277,14 @@ func TestRekeyInterruptDuringConfirmEndsTheWait(t *testing.T) {
 	if took := time.Since(start); took > 3*time.Second {
 		t.Fatalf("rekey took %v after the interrupt", took)
 	}
-	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
+	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\n\"orangebox verify\" takes the keys in any order.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
 	}
-	if !strings.HasPrefix(errs, "orangebox: orangeboxd took the new key but recorded no rekey within 5s.") {
-		t.Fatalf("stderr %q", errs)
+	want := "orangebox: interrupted before the log showed whether orangeboxd recorded the rekey; it took the new key. Keep the key above anyway: " +
+		"if the log later shows a rekey entry, it verifies the entries after it. Until then the old key is still in force. " +
+		"After orangeboxd restarts, \"orangebox verify\" with both keys shows whether the new key took effect.\n"
+	if errs != want {
+		t.Fatalf("stderr %q, want %q", errs, want)
 	}
 }
 
@@ -363,7 +367,7 @@ func TestRekeyTakenButNotRecordedStillPrintsKey(t *testing.T) {
 		}
 	})
 	code, out, errs := runAdmin(sys, r.args()...)
-	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
+	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\n\"orangebox verify\" takes the keys in any order.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
 	}
 	want := "orangebox: orangeboxd took the new key but recorded no rekey within 300ms. Keep the key above anyway: " +

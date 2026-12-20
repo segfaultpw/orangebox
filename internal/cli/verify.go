@@ -46,8 +46,8 @@ var (
 type keySet struct {
 	roots  []seal.Key
 	source string // where they came from, for the Signatures line
-	// fd is the terminal to ask for more keys on when the log turns out to
-	// have more rekeys than keys were given; -1 when there is none.
+	// fd is the terminal to ask for more keys on when no key given matches
+	// one of the log's key chains; -1 when there is none.
 	fd int
 }
 
@@ -64,7 +64,7 @@ func (k *keySet) describe() string {
 func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newFlagSet("verify", stderr)
 	c := addCommon(fs)
-	keyFile := fs.String("key-file", "", "file with the recovery codes, one per line, oldest first")
+	keyFile := fs.String("key-file", "", "file with the recovery codes, one per line, in any order")
 	noKey := fs.Bool("no-key", false, "check the hash chain only, not the signatures")
 	maxRatchet := fs.Uint64("max-ratchet", 0, fmt.Sprintf("ratchet steps allowed for seqs the log does not hold in order (default %d)", verify.DefaultMaxRatchet))
 	// Exit status 2 means the log passed with unclean gaps, so usage errors
@@ -118,9 +118,17 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		return failRead(stderr, dir, err)
 	}
-	for ks.fd >= 0 && rep.MACUncheckedFrom != 0 {
-		k, ok, err := promptKey(ks.fd, stderr,
-			fmt.Sprintf("The log was rekeyed. Recovery code for the chain from seq %d (Enter to stop): ", rep.MACUncheckedFrom), true)
+	// A key that matches no chain leaves the report as it was, so the same
+	// chain is asked for again, and the prompt says so.
+	for again := false; ks.fd >= 0 && rep.MACUncheckedFrom != 0; {
+		prompt := fmt.Sprintf("The log was rekeyed. Recovery code for the chain from seq %d (Enter to stop): ", rep.MACUncheckedFrom)
+		if rep.MACUncheckedFrom == rep.FirstSeq {
+			prompt = fmt.Sprintf("No key given matches the entries from seq %d. Another recovery code (Enter to stop): ", rep.MACUncheckedFrom)
+		}
+		if again {
+			prompt = "That key matches no entries either. " + prompt
+		}
+		k, ok, err := promptKey(ks.fd, stderr, prompt, true)
 		if err != nil {
 			return fail(stderr, "%v", err)
 		}
@@ -129,9 +137,11 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		ks.roots = append(ks.roots, k)
 		opts.Roots = ks.roots
+		before := rep.MACUncheckedFrom
 		if rep, err = verify.Run(opts); err != nil {
 			return failRead(stderr, dir, err)
 		}
+		again = rep.MACUncheckedFrom == before
 	}
 	before, err := gapKinds(dir, rep.Gaps)
 	if err != nil {
@@ -250,6 +260,11 @@ func promptKey(fd int, stderr io.Writer, prompt string, optional bool) (seal.Key
 // writeVerify prints the report in the layout of the spec and returns the
 // exit status: 0 when it passed, 1 when it failed, 2 when it passed with
 // unclean gaps. Errors surface at the caller's Flush.
+//
+// Signatures fail when an entry does not verify, when no key given matches
+// a key chain, and when a rekey did not take effect without a finding of
+// orangeboxd about it. A rekey the daemon recorded as not in effect passes:
+// the log says of itself what happened, and no key was printed for it.
 func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location, before map[uint64]entry.Kind) int {
 	line := func(label, text string) { _, _ = fmt.Fprintf(w, "%-*s%s\n", labelCol, label, text) }
 	more := func(text string) { _, _ = fmt.Fprintf(w, "%*s%s\n", labelCol, "", text) }
@@ -281,7 +296,7 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 
 	if !rep.MACChecked {
 		line("Signatures:", "not checked (no key supplied)")
-	} else if rep.MACOK && rep.MACBudgetExhaustedAt == 0 && rep.MACUncheckedFrom == 0 {
+	} else if rep.MACOK && rep.MACBudgetExhaustedAt == 0 && rep.MACUncheckedFrom == 0 && rep.RekeyUnexplained == 0 {
 		line("Signatures:", fmt.Sprintf("OK (%s) using %s", count(rep.Entries-rep.SeqZeroEntries, "entry", "entries"), keys))
 	} else {
 		failed = true
@@ -299,12 +314,31 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 			}
 			more(text)
 		}
-		if rep.MACUncheckedFrom != 0 {
-			more(fmt.Sprintf("signatures from seq %s on could not be checked: the log was rekeyed and a key is missing (give every key, oldest first)", thousands(rep.MACUncheckedFrom)))
+		for _, text := range uncheckedLines(rep) {
+			more(text)
+		}
+		if rep.RekeyUnexplained != 0 {
+			more(fmt.Sprintf("the rekey at seq %s did not take effect: the entries after it are sealed with the previous key, and orangeboxd recorded no finding about it in the 16 entries that follow",
+				thousands(rep.RekeyUnexplained)))
 		}
 		if rep.MACBudgetExhaustedAt != 0 {
 			more(clean(rep.MACBudgetReason))
 			more("raise --max-ratchet to check further, if the log is expected to start that late")
+		}
+	}
+
+	if rep.KeyChainCount > 1 {
+		shown := min(len(rep.KeyChains), listLimit)
+		for i, c := range rep.KeyChains[:shown] {
+			text := fmt.Sprintf("seq %s to %s: %s", thousands(c.Start), thousands(c.End), chainText(c))
+			if i == 0 {
+				line("Key chains:", text)
+			} else {
+				more(text)
+			}
+		}
+		if rep.KeyChainCount > uint64(shown) {
+			more("and " + thousands(rep.KeyChainCount-uint64(shown)) + " more")
 		}
 	}
 
@@ -354,6 +388,51 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 		return 2
 	}
 	return 0
+}
+
+// uncheckedLines says which signatures no key given could check. Only the
+// last chain of a rekeyed log is "from seq n on": a chain before it is
+// followed by chains that are matched to the keys again.
+func uncheckedLines(rep verify.Report) []string {
+	var lines []string
+	listed := 0
+	for i, c := range rep.KeyChains {
+		if c.State != verify.ChainUnchecked {
+			continue
+		}
+		listed++
+		switch {
+		case listed > listLimit:
+		case i > 0 && uint64(i) == rep.KeyChainCount-1:
+			lines = append(lines, fmt.Sprintf("signatures from seq %s on could not be checked: the log was rekeyed and a key is missing (give every key; the order does not matter)", thousands(c.Start)))
+		default:
+			lines = append(lines, fmt.Sprintf("signatures from seq %s to %s could not be checked: no key given matches them", thousands(c.Start), thousands(c.End)))
+		}
+	}
+	switch {
+	case listed > listLimit:
+		lines = append(lines, "and "+count(uint64(listed-listLimit), "more chain", "more chains")+" no key given matches")
+	case listed == 0 && rep.MACUncheckedFrom != 0:
+		// The chain is past the ones the report lists.
+		lines = append(lines, fmt.Sprintf("signatures from seq %s could not be checked: no key given matches the chain that starts there", thousands(rep.MACUncheckedFrom)))
+	}
+	return lines
+}
+
+func chainText(c verify.KeyChain) string {
+	switch c.State {
+	case verify.ChainBad:
+		return "FAILED, the first bad entry is seq " + thousands(c.BadSeq)
+	case verify.ChainUnchecked:
+		return "not checked, no key given matches"
+	case verify.ChainContinued:
+		text := fmt.Sprintf("verified with the previous key: the rekey at seq %s did not take effect, ", thousands(c.Start-1))
+		if c.NotedSeq == 0 {
+			return text + "and orangeboxd recorded no finding about it"
+		}
+		return text + "which orangeboxd recorded at seq " + thousands(c.NotedSeq)
+	}
+	return "verified"
 }
 
 // cleanSummary counts clean gaps as the spec sketch does, "2 clean

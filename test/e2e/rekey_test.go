@@ -116,16 +116,162 @@ func TestRekeyEndToEnd(t *testing.T) {
 		t.Fatalf("verify with only the old key: %+v", rep)
 	}
 
+	// The keys are matched to the chains, so their order does not matter.
+	swapped := i.CLI("verify", "--key-file", writeKeys(t, next, i.Root))
+	if swapped.Code != 0 || !strings.Contains(swapped.Stdout, "Signatures:  OK (") ||
+		!strings.Contains(swapped.Stdout, fmt.Sprintf("Key chains:  seq 1 to %d: verified\n             seq %d to ", rekeys[0], newFrom)) {
+		t.Fatalf("verify with the new key first: exit %d\n%s%s", swapped.Code, swapped.Stdout, swapped.Stderr)
+	}
+
+	// The new key alone leaves only the old chain unchecked.
 	onlyNew := i.CLI("verify", "--key-file", writeKeys(t, next))
-	if onlyNew.Code != 1 || !strings.Contains(onlyNew.Stdout, "the first at seq 1\n") {
+	if onlyNew.Code != 1 ||
+		!strings.Contains(onlyNew.Stdout, fmt.Sprintf("signatures from seq 1 to %d could not be checked: no key given matches them\n", rekeys[0])) ||
+		!strings.Contains(onlyNew.Stdout, fmt.Sprintf("Key chains:  seq 1 to %d: not checked, no key given matches\n             seq %d to ", rekeys[0], newFrom)) ||
+		strings.Contains(onlyNew.Stdout, "do not verify") {
 		t.Fatalf("verify with only the new key: exit %d\n%s%s", onlyNew.Code, onlyNew.Stdout, onlyNew.Stderr)
 	}
 	rep, err = verify.Run(verify.Options{Dir: i.StateDir, Roots: []seal.Key{next}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.FirstSeq != 1 || rep.MACBadSeq != 1 {
+	if rep.FirstSeq != 1 || rep.MACUncheckedFrom != 1 || rep.BadMACCount != 0 || len(rep.KeyChains) != 2 || rep.KeyChains[1].State != verify.ChainVerified {
 		t.Fatalf("verify with only the new key: %+v", rep)
+	}
+}
+
+// TestRekeyWhoseKeyIsLost: the daemon starts on a log that holds a rekey
+// entry whose key is gone, as a crash with a lost temporary key file leaves
+// it, goes on with the old key and says so. A later rekey works, and verify
+// passes with the two keys the owner holds, in either order.
+func TestRekeyWhoseKeyIsLost(t *testing.T) {
+	i := Start(t)
+	hook(t, i, "userpromptsubmit")
+	code, out, errs := i.rekey()
+	if code != 0 {
+		t.Fatalf("rekey: exit %d\n%s%s", code, out, errs)
+	}
+	i.Stop()
+	var lost uint64
+	recs := i.Log()
+	for _, r := range recs {
+		if r.Body.Kind == entry.KindRekey {
+			lost = r.Body.Seq
+		}
+	}
+	if lost == 0 {
+		t.Fatal("no rekey entry")
+	}
+	// The log is cut after the rekey entry and the key file put back on the
+	// old chain at that entry: the switch never reached the disk.
+	segs, err := filepath.Glob(filepath.Join(i.StateDir, "*.jsonl"))
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("segments %v %v", segs, err)
+	}
+	data, err := os.ReadFile(segs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(data), "\n")
+	if err := os.WriteFile(segs[0], []byte(strings.Join(lines[:lost], "")), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := seal.SaveState(filepath.Join(i.StateDir, "seal.key"), seal.State{Seq: lost, Key: seal.At(i.Root, lost)}); err != nil {
+		t.Fatal(err)
+	}
+
+	i.Restart()
+	hook(t, i, "pretooluse_bash")
+	code, out, errs = i.rekey()
+	if code != 0 || errs != "" {
+		t.Fatalf("second rekey: exit %d\n%s%s\ndaemon:\n%s", code, out, errs, i.Stderr())
+	}
+	codes := recoveryCode.FindAllString(out, -1)
+	if len(codes) != 1 {
+		t.Fatalf("rekey output:\n%s", out)
+	}
+	next, err := seal.DecodeRoot(codes[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook(t, i, "stop")
+	i.Stop()
+
+	var second uint64
+	for _, r := range i.Log() {
+		if r.Body.Kind == entry.KindRekey {
+			second = r.Body.Seq
+		}
+	}
+	for _, keys := range [][]seal.Key{{i.Root, next}, {next, i.Root}} {
+		r := i.CLI("verify", "--key-file", writeKeys(t, keys...))
+		want := fmt.Sprintf("Key chains:  seq 1 to %d: verified\n"+
+			"             seq %d to %d: verified with the previous key: the rekey at seq %d did not take effect, which orangeboxd recorded at seq ",
+			lost, lost+1, second, lost)
+		if r.Code != 0 || !strings.Contains(r.Stdout, "Signatures:  OK (") || !strings.Contains(r.Stdout, want) ||
+			!strings.Contains(r.Stdout, fmt.Sprintf("             seq %d to ", second+1)) {
+			t.Fatalf("verify with the two keys held: exit %d\n%s%s", r.Code, r.Stdout, r.Stderr)
+		}
+	}
+	rep, err := verify.Run(verify.Options{Dir: i.StateDir, Roots: []seal.Key{i.Root, next}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK() || rep.MACUncheckedFrom != 0 || rep.RekeyUnexplained != 0 || len(rep.KeyChains) != 3 ||
+		rep.KeyChains[1].State != verify.ChainContinued || rep.KeyChains[2].State != verify.ChainVerified {
+		t.Fatalf("verify: %+v", rep)
+	}
+}
+
+// TestDaemonStartsWithAnUnremovableTemporaryKeyFile: the temporary key
+// file of an interrupted rekey cannot be removed, and orangeboxd starts and
+// records all the same.
+func TestDaemonStartsWithAnUnremovableTemporaryKeyFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: root removes files from a read-only directory")
+	}
+	i := Start(t)
+	hook(t, i, "pretooluse_bash")
+	i.Stop()
+	recs := i.Log()
+	other, err := seal.NewRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	side := filepath.Join(i.StateDir, "seal.key.next")
+	if err := seal.SaveState(side, seal.State{Seq: recs[len(recs)-1].Body.Seq + 2, Key: other}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(i.StateDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(i.StateDir, 0o750) })
+
+	i.Restart()
+	hook(t, i, "pretooluse_bash")
+	i.Stop()
+	if err := os.Chmod(i.StateDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(i.Stderr(), "open log:") {
+		t.Fatalf("daemon: %s", i.Stderr())
+	}
+	found := false
+	events := 0
+	for _, r := range i.Log() {
+		if r.Body.Kind == entry.KindEvent {
+			events++
+		}
+		if r.Body.Kind == entry.KindFinding && strings.Contains(string(r.Body.Data), `"rule":"rekey-incomplete"`) &&
+			strings.Contains(string(r.Body.Data), "seal.key.next could not be removed") && strings.Contains(string(r.Body.Data), "must be deleted by hand") {
+			found = true
+		}
+	}
+	if !found || events != 2 {
+		t.Fatalf("finding about the temporary key file recorded: %v; events stored: %d, want 2", found, events)
+	}
+	if rep := i.Verify(); !rep.OK() || rep.MACUncheckedFrom != 0 {
+		t.Fatalf("verify: %+v", rep)
 	}
 }
 

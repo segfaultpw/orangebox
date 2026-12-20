@@ -14,6 +14,16 @@ func SetProcessUID(fn func() int) { processUID = fn }
 
 func SetNextKeyOpenHook(fn func()) { nextKeyOpenHook = fn }
 
+func SetSegmentOpenHook(fn func(name string)) { segmentOpenHook = fn }
+
+// SetDisplaceRename replaces the rename that moves a squatter aside and
+// returns a function that puts the real one back.
+func SetDisplaceRename(fn func(root *os.Root, from, to string) error) (restore func()) {
+	old := displaceRename
+	displaceRename = fn
+	return func() { displaceRename = old }
+}
+
 func SetDatasync(s *Store, fn func(*os.File) error) { s.datasync = fn }
 
 func SetMono(s *Store, fn func() time.Time) { s.mono = fn }

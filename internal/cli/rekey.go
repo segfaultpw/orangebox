@@ -196,6 +196,8 @@ type handover struct {
 	sealed, ok bool
 	rejected   string
 	readErr    error
+	// interrupted is set when a signal ended the wait before its time.
+	interrupted bool
 }
 
 // confirmRekey reads the entries the daemon writes after taking the key
@@ -212,6 +214,7 @@ func confirmRekey(fl *follower, next seal.Key, sigs <-chan os.Signal, stdout, st
 	if h.nextSeq != 0 {
 		first = fmt.Sprintf("New verification key. Keep the old key too: it verifies entries before seq %d.", h.nextSeq)
 	}
+	first += "\n\"orangebox verify\" takes the keys in any order."
 	code := printKey(first+"\n\n"+keyBlock(next), stdout, stderr)
 	var warning string
 	switch {
@@ -220,11 +223,19 @@ func confirmRekey(fl *follower, next seal.Key, sigs <-chan os.Signal, stdout, st
 	case h.sealed:
 		return code
 	case h.nextSeq != 0:
-		warning = fmt.Sprintf("warning: orangeboxd recorded the rekey at seq %d, but no entry under the new key appeared within %s to confirm it. "+
-			"Keep the key above: it verifies the entries from seq %d on.", h.rekeySeq, rekeyWait, h.nextSeq)
+		waited := fmt.Sprintf("no entry under the new key appeared within %s to confirm it", rekeyWait)
+		if h.interrupted {
+			waited = "rekey was interrupted before an entry under the new key confirmed it"
+		}
+		warning = fmt.Sprintf("warning: orangeboxd recorded the rekey at seq %d, but %s. "+
+			"Keep the key above: it verifies the entries from seq %d on.", h.rekeySeq, waited, h.nextSeq)
 	default:
-		warning = fmt.Sprintf("orangeboxd took the new key but recorded no rekey within %s. Keep the key above anyway: "+
-			"if the log later shows a rekey entry, it verifies the entries after it. Until then the old key is still in force.", rekeyWait)
+		waited := fmt.Sprintf("orangeboxd took the new key but recorded no rekey within %s.", rekeyWait)
+		if h.interrupted {
+			waited = "interrupted before the log showed whether orangeboxd recorded the rekey; it took the new key."
+		}
+		warning = waited + " Keep the key above anyway: " +
+			"if the log later shows a rekey entry, it verifies the entries after it. Until then the old key is still in force."
 	}
 	warning += " " + verifyBothKeys
 	return fail(stderr, "%s", warning)
@@ -268,14 +279,17 @@ func watchHandover(fl *follower, next seal.Key, sigs <-chan os.Signal) handover 
 	}()
 	timer := time.NewTimer(rekeyWait)
 	defer timer.Stop()
+	interrupted := false
 	select {
 	case <-done:
 	case <-timer.C:
 	case <-sigs:
+		interrupted = true
 	}
 	close(stop)
 	mu.Lock()
 	defer mu.Unlock()
+	h.interrupted = interrupted
 	return h
 }
 

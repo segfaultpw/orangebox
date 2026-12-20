@@ -350,23 +350,29 @@ func TestRekeyedLogNeedsBothRoots(t *testing.T) {
 
 	t.Run("wrong middle root", func(t *testing.T) {
 		r := l.verify(l.root, testRoot(0x99), r3)
-		if r.OK() || r.MACOK || r.MACBadSeq != 4 {
-			t.Fatalf("OK %v MACOK %v MACBadSeq %d, want a failure at 4", r.OK(), r.MACOK, r.MACBadSeq)
+		if !r.MACOK || r.BadMACCount != 0 || r.MACUncheckedFrom != 4 {
+			t.Fatalf("MACOK %v bad MACs %v unchecked from %d, want the middle chain unchecked from 4 and nothing bad",
+				r.MACOK, r.BadMACs, r.MACUncheckedFrom)
 		}
-		if !slices.Equal(r.BadMACs, []uint64{4, 5, 6}) || r.BadMACCount != 3 {
-			t.Fatalf("bad MACs = %v (%d), want [4 5 6]: the third root still checks 7 and 8", r.BadMACs, r.BadMACCount)
+		want := []KeyChain{{Start: 1, End: 3, State: ChainVerified}, {Start: 4, End: 6, State: ChainUnchecked}, {Start: 7, End: 8, State: ChainVerified}}
+		if !slices.Equal(r.KeyChains, want) {
+			t.Fatalf("key chains = %+v, want %+v: the third root still checks 7 and 8", r.KeyChains, want)
 		}
 		assertChainOK(t, r)
 	})
 }
 
-func TestWrongRootFailsAtFirstEntry(t *testing.T) {
+func TestWrongRootLeavesTheChainUnchecked(t *testing.T) {
 	l := newLog(t, 0)
 	l.events(4)
 	l.close()
 	r := l.verify(testRoot(0x99))
-	if r.OK() || r.MACOK || r.MACBadSeq != 1 {
-		t.Fatalf("OK %v MACOK %v MACBadSeq %d, want a failure at 1", r.OK(), r.MACOK, r.MACBadSeq)
+	if !r.MACChecked || !r.MACOK || r.BadMACCount != 0 || r.MACUncheckedFrom != 1 {
+		t.Fatalf("MACOK %v bad MACs %v unchecked from %d, want the chain unchecked from 1: the root is not its root",
+			r.MACOK, r.BadMACs, r.MACUncheckedFrom)
+	}
+	if want := []KeyChain{{Start: 1, End: 4, State: ChainUnchecked}}; !slices.Equal(r.KeyChains, want) {
+		t.Fatalf("key chains = %+v, want %+v", r.KeyChains, want)
 	}
 	assertChainOK(t, r)
 }

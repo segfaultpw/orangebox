@@ -38,10 +38,20 @@ func (e *LineError) Unwrap() error { return e.Err }
 // when the tests run as root.
 var openSegment = openRegular
 
-// openRegular opens a segment for reading. Root follows links inside the
-// directory and a FIFO would block the open, so the open does not block and
-// the file must be the regular file the name held before it, not a link.
+// segmentOpenHook is nil except in tests, which set it to act between the
+// lstat and the open of a segment.
+var segmentOpenHook func(name string)
+
+// openRegular opens a segment for reading.
 func openRegular(root *os.Root, name string) (*os.File, error) {
+	return openRegularFlag(root, name, os.O_RDONLY)
+}
+
+// openRegularFlag opens a segment. Root follows links inside the directory
+// and a FIFO would block the open, so the open does not block and the file
+// must be the regular file the name held before it, not a link. Nothing is
+// written or cut through a descriptor that fails this.
+func openRegularFlag(root *os.Root, name string, flag int) (*os.File, error) {
 	before, err := root.Lstat(name)
 	if err != nil {
 		return nil, err
@@ -49,7 +59,10 @@ func openRegular(root *os.Root, name string) (*os.File, error) {
 	if !before.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", name)
 	}
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if segmentOpenHook != nil {
+		segmentOpenHook(name)
+	}
+	f, err := root.OpenFile(name, flag|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

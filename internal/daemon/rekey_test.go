@@ -366,6 +366,16 @@ func (f *faultyStore) Rekey(k seal.Key) error {
 			return err
 		}
 		return fmt.Errorf("%w: injected: remove %s: permission denied", store.ErrRekeyUnfinished, store.NextKeyFileName)
+	case "unsynced-rekey":
+		if err := f.Store.Rekey(k); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: injected: input/output error", store.ErrRekeyEntryNotSynced)
+	case "unswitched-rekey":
+		if err := f.Store.Rekey(k); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: injected: input/output error", store.ErrRekeyKeyFileNotSwitched)
 	}
 	return f.Store.Rekey(k)
 }

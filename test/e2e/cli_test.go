@@ -649,8 +649,11 @@ func TestVerifyExitCodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A key that is not the log's key matches none of its entries, which
+	// leaves them unchecked: that is a failure, but not a bad signature.
 	if r := i.CLI("verify", "--key-file", writeKeyFile(t, wrong)); r.Code != 1 || !strings.Contains(r.Stdout, "Signatures:  FAILED") ||
-		!strings.Contains(r.Stdout, fmt.Sprintf("%d entries do not verify, the first at seq 1", entries)) {
+		!strings.Contains(r.Stdout, fmt.Sprintf("signatures from seq 1 to %d could not be checked: no key given matches them", entries)) ||
+		strings.Contains(r.Stdout, "do not verify") {
 		t.Fatalf("wrong key: %+v", r)
 	}
 	if r := i.CLI("verify", "--key-file", keys, "--no-key"); r.Code != 1 {

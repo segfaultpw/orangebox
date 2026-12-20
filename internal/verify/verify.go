@@ -4,6 +4,7 @@
 package verify
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -32,6 +33,13 @@ const (
 	// maxCheckpoints bounds checkpoint memory; past it every other key is
 	// dropped and the spacing doubles.
 	maxCheckpoints = 1 << 16
+	// noteWindow is how many entries after a rekey entry a finding of
+	// orangeboxd can account for a rekey that did not take effect. The
+	// daemon records it at its next start, a few entries on.
+	noteWindow = 16
+	// ruleRekeyRejected is the daemon's rule for a key it did not use. The
+	// daemon package cannot be imported here: its tests use this package.
+	ruleRekeyRejected = "rekey-rejected"
 	// maxJump bounds how far one entry may move the ratchet ahead of the
 	// last checked entry. The store never skips more than a crash leaves
 	// behind, so a longer jump is a forgery, rejected without ratcheting.
@@ -41,8 +49,9 @@ const (
 // Options configures Run.
 type Options struct {
 	Dir string
-	// Roots are the chain roots in order: the one from init, then one for
-	// each rekey entry. With none, MACs are not checked.
+	// Roots are the chain roots, the one from init and one for each rekey,
+	// in any order: each chain is matched to the root that verifies it. A
+	// root that matches no chain is ignored. With none, MACs are not checked.
 	Roots     []seal.Key
 	Heartbeat time.Duration    // DefaultHeartbeat when zero or negative
 	Now       func() time.Time // time.Now when nil
@@ -51,7 +60,9 @@ type Options struct {
 	// that go backwards. Consecutive entries cost nothing from it. An honest
 	// log verifies when its history starts at or below MaxRatchet + 1 and the
 	// seqs it skips (key-ahead recovery after a crash, garbled lines) fit in
-	// what remains. A log that needs more fails, because anyone who can write
+	// what remains. Every root tried on a chain pays for its own steps, so
+	// a pruned log whose first chain's root is given after others needs the
+	// start of the history once for each root tried before it. A log that needs more fails, because anyone who can write
 	// the log could otherwise make verification run for years.
 	// DefaultMaxRatchet when zero.
 	MaxRatchet uint64
@@ -85,10 +96,45 @@ type Break struct {
 	Reason string
 }
 
+// ChainState is what checking the MACs of one key chain came to.
+type ChainState string
+
+const (
+	// ChainVerified: a supplied root verifies every entry of the chain.
+	ChainVerified ChainState = "verified"
+	// ChainBad: an entry does not verify under the chain's key.
+	ChainBad ChainState = "bad"
+	// ChainUnchecked: no supplied root verifies any entry of the chain.
+	ChainUnchecked ChainState = "unchecked"
+	// ChainContinued: the rekey before the chain did not take effect, and
+	// the previous chain's key, ratcheted on, verifies every entry.
+	ChainContinued ChainState = "continued"
+)
+
+// KeyChain is a run of entries sealed from one root: from the start of the
+// log, or the entry after a rekey entry, up to the next rekey entry.
+type KeyChain struct {
+	// Start is the first seq of the chain: the seq after the rekey entry
+	// before it, or for the first chain the first seq the log holds.
+	Start uint64
+	// End is the last entry checked in it.
+	End   uint64
+	State ChainState
+	// BadSeq is the first entry that does not verify, when State is
+	// ChainBad.
+	BadSeq uint64
+	// NotedSeq is the finding entry in which orangeboxd recorded that the
+	// rekey before the chain did not take effect, or 0. It is looked for in
+	// the noteWindow entries after the rekey entry. Such an entry cannot be
+	// forged without failing a MAC check itself.
+	NotedSeq uint64
+}
+
 // Report is the result of Run.
 //
 // The flags and counts (ChainOK, BreakCount, MACOK, BadMACCount,
-// SeqZeroEntries, ClockStepCount) are authoritative. A seq field is 0 when
+// SeqZeroEntries, ClockStepCount, KeyChainCount, MACUncheckedFrom,
+// RekeyUnexplained) are authoritative. A seq field is 0 when
 // there is nothing to name: ChainBreakSeq is 0 when the first break has no
 // usable seq (see Break). MACBadSeq is never 0 when BadMACCount is not,
 // because entries with seq 0 are chain breaks and are not MAC-checked.
@@ -111,9 +157,19 @@ type Report struct {
 	MACBadSeq   uint64 // the first entry whose MAC does not verify
 	BadMACs     []uint64
 	BadMACCount uint64
-	// MACUncheckedFrom is the first seq whose MAC was not checked because
-	// the log has more rekeys than Options.Roots supplied, or 0.
+	// MACUncheckedFrom is the start of the first chain that none of
+	// Options.Roots verifies, or 0. Only that chain is unchecked: the chains
+	// after it are matched to the roots again.
 	MACUncheckedFrom uint64
+	// KeyChains lists the key chains, the first ones up to a limit, and
+	// KeyChainCount counts all of them. A chain is ChainBad exactly when
+	// one of the BadMACs is in it.
+	KeyChains     []KeyChain
+	KeyChainCount uint64
+	// RekeyUnexplained is the seq of the first rekey entry that did not
+	// take effect (the chain after it is ChainContinued) without a finding
+	// of orangeboxd that accounts for it, or 0.
+	RekeyUnexplained uint64
 	// MACBudgetExhaustedAt is the seq at which MaxRatchet ran out and MAC
 	// checking stopped, or 0. MACBudgetReason explains it.
 	MACBudgetExhaustedAt uint64
@@ -128,8 +184,10 @@ type Report struct {
 	Rekeys         []uint64 // seqs of rekey entries
 }
 
-// OK reports whether the chain holds and, when MACs were checked, all of
-// them verify within the MaxRatchet budget.
+// OK reports whether the chain holds and, when MACs were checked, no key
+// chain is ChainBad and the MaxRatchet budget sufficed. A chain that no
+// supplied root verifies is unchecked, not bad, and does not fail OK;
+// MACUncheckedFrom and RekeyUnexplained are for the caller to judge.
 func (r Report) OK() bool {
 	return r.ChainOK && (!r.MACChecked || (r.MACOK && r.MACBudgetExhaustedAt == 0))
 }
@@ -154,7 +212,7 @@ func Run(o Options) (Report, error) {
 	}
 	v := &verifier{maxPause: 3 * hb, r: Report{ChainOK: true}}
 	if len(o.Roots) > 0 {
-		v.mac = newMACChecker(o.Roots, budget)
+		v.mac = newKeyChains(o.Roots, budget, &v.r)
 		v.r.MACChecked = true
 	}
 	for rec, err := range store.Read(o.Dir) {
@@ -169,6 +227,7 @@ func Run(o Options) (Report, error) {
 		}
 	}
 	if v.r.MACChecked {
+		v.mac.finish()
 		v.r.MACOK = v.r.BadMACCount == 0
 	}
 	if v.timed {
@@ -180,7 +239,7 @@ func Run(o Options) (Report, error) {
 type verifier struct {
 	maxPause time.Duration
 	r        Report
-	mac      *macChecker
+	mac      *keyChains
 
 	// linked is false before the first entry and after an unusable line,
 	// where there is no previous entry to check prev and seq against.
@@ -234,7 +293,7 @@ func (v *verifier) entry(rec store.Record) {
 		v.r.Rekeys = append(v.r.Rekeys, b.Seq)
 	}
 	if v.mac != nil {
-		v.checkMAC(rec)
+		v.mac.entry(rec)
 	}
 	v.linked, v.havePrev, v.prevSeq, v.prevHash, v.skipped = true, true, b.Seq, rec.Line.Hash, 0
 }
@@ -292,31 +351,305 @@ func (v *verifier) observeTime(b entry.Body, ts time.Time) {
 	v.r.LastTS = ts
 }
 
-func (v *verifier) checkMAC(rec store.Record) {
-	if v.mac.exhausted || v.r.MACBudgetExhaustedAt != 0 {
+// keyChains checks MACs. It splits the log into key chains at the rekey
+// entries and finds each chain's root by trial among the supplied roots no
+// earlier chain used, so the order they are given in does not matter and a
+// missing root leaves only its own chain unchecked.
+//
+// The trial is made on every entry of a chain until one verifies, not only
+// on its first: one altered entry at the start of a chain must not turn the
+// whole chain from checked to unchecked. The entries seen before a root
+// verified one are then bad. The previous chain's key, ratcheted on, is
+// tried as well: when it verifies, the rekey did not take effect.
+type keyChains struct {
+	r      *Report
+	roots  []seal.Key
+	used   []bool
+	budget *ratchetBudget
+
+	cur *keyChain
+	// nextBase is the first seq of the chain the next entry opens and
+	// rekeySeq the rekey entry before it; prev is the ratchet of the chain
+	// that entry closed, when its root is known.
+	nextBase, rekeySeq uint64
+	prev               *macChecker
+	// windows are the chains after the rekey entries of the last noteWindow
+	// entries.
+	windows []*keyChain
+}
+
+// keyChain is the chain being checked, or one whose rekey can still be
+// accounted for.
+type keyChain struct {
+	KeyChain
+	idx   int // in Report.KeyChains, or -1 past the limit
+	rekey uint64
+	// window counts down the entries after the rekey entry.
+	window int
+	closed bool
+
+	// m is the ratchet of the root that verified an entry; until then
+	// cands are the ratchets still in the trial.
+	m         *macChecker
+	continued bool
+	cands     []candidate
+	bad       uint64
+
+	// Entries seen before any root verified one. Those in impossible have
+	// a seq no key of this chain can seal and are bad whatever the root;
+	// the rest are bad once a root is found and unchecked otherwise.
+	unmatched, impossible pendingSeqs
+}
+
+type candidate struct {
+	root int // index in roots, or -1 for the previous chain's ratchet
+	m    *macChecker
+}
+
+// pendingSeqs counts seqs and keeps the first ones up to maxListed.
+type pendingSeqs struct {
+	seqs  []uint64
+	count uint64
+}
+
+func (p *pendingSeqs) add(seq uint64) {
+	p.count++
+	if len(p.seqs) < maxListed {
+		p.seqs = append(p.seqs, seq)
+	}
+}
+
+func newKeyChains(roots []seal.Key, budget uint64, r *Report) *keyChains {
+	return &keyChains{
+		r:        r,
+		roots:    roots,
+		used:     make([]bool, len(roots)),
+		budget:   &ratchetBudget{left: budget, total: budget},
+		nextBase: 1,
+	}
+}
+
+func (k *keyChains) entry(rec store.Record) {
+	if k.r.MACBudgetExhaustedAt != 0 {
 		return
 	}
 	seq := rec.Body.Seq
-	key, res := v.mac.keyFor(seq)
-	switch {
-	case res == keyOverBudget:
-		v.r.MACBudgetExhaustedAt = seq
-		v.r.MACBudgetReason = fmt.Sprintf(
+	if k.cur == nil {
+		k.open(seq)
+	}
+	k.note(rec)
+	c := k.cur
+	if !k.check(c, rec) {
+		k.r.MACBudgetExhaustedAt = seq
+		k.r.MACBudgetReason = fmt.Sprintf(
 			"the log claims an implausible sequence jump to seq %d, more than the MaxRatchet budget of %d ratchet steps allows; MACs from seq %d on were not checked",
-			seq, v.mac.total, seq)
+			seq, k.budget.total, seq)
 		return
-	case res == keyImpossible || !rec.Line.MACOK(key):
-		if v.r.BadMACCount == 0 {
-			v.r.MACBadSeq = seq
-		}
-		v.r.BadMACCount++
-		if len(v.r.BadMACs) < maxListed {
-			v.r.BadMACs = append(v.r.BadMACs, seq)
+	}
+	c.End = seq
+	if rec.Body.Kind == entry.KindRekey {
+		k.close()
+		k.nextBase, k.rekeySeq = seq+1, seq
+	}
+}
+
+// open starts the chain whose first entry present has seq. Only the first
+// chain may face a long first jump, from pruned history. After a rekey the
+// store seals the next entry at exactly the chain's base, so maxJump
+// applies from the start.
+func (k *keyChains) open(seq uint64) {
+	first := k.rekeySeq == 0
+	c := &keyChain{KeyChain: KeyChain{Start: k.nextBase}, idx: -1, rekey: k.rekeySeq}
+	if first {
+		c.Start = seq
+	} else {
+		c.window = noteWindow
+		k.windows = append(k.windows, c)
+	}
+	for i, root := range k.roots {
+		if !k.used[i] {
+			c.cands = append(c.cands, candidate{root: i, m: newRatchet(root, k.nextBase, !first, k.budget)})
 		}
 	}
-	if rec.Body.Kind == entry.KindRekey && !v.mac.rekey(seq+1) {
-		v.r.MACUncheckedFrom = seq + 1
+	if k.prev != nil {
+		c.cands = append(c.cands, candidate{root: -1, m: k.prev})
 	}
+	k.prev = nil
+	k.r.KeyChainCount++
+	if len(k.r.KeyChains) < maxListed {
+		c.idx = len(k.r.KeyChains)
+		k.r.KeyChains = append(k.r.KeyChains, c.KeyChain)
+	}
+	k.cur = c
+}
+
+// check verifies one entry of c and reports whether the budget sufficed.
+func (k *keyChains) check(c *keyChain, rec store.Record) bool {
+	seq := rec.Body.Seq
+	// A seq before the chain is impossible for a new root, and for the
+	// previous chain's ratchet it must be too: that entry belongs before
+	// the rekey entry.
+	if c.m != nil {
+		if c.continued && seq < c.Start {
+			k.badMAC(c, seq)
+			return true
+		}
+		key, res := c.m.keyFor(seq)
+		switch {
+		case res == keyOverBudget:
+			return false
+		case res == keyImpossible || !rec.Line.MACOK(key):
+			k.badMAC(c, seq)
+		}
+		return true
+	}
+	possible := false
+	for _, cand := range c.cands {
+		if cand.root < 0 && seq < c.Start {
+			continue
+		}
+		key, res := cand.m.keyFor(seq)
+		switch res {
+		case keyOverBudget:
+			return false
+		case keyImpossible:
+			continue
+		}
+		possible = true
+		if rec.Line.MACOK(key) {
+			k.matched(c, cand)
+			return true
+		}
+	}
+	c.unmatched.add(seq)
+	if !possible && len(c.cands) > 0 {
+		c.impossible.add(seq)
+	}
+	return true
+}
+
+// matched makes cand the chain's ratchet. What the chain held before the
+// entry that verified is bad.
+func (k *keyChains) matched(c *keyChain, cand candidate) {
+	c.m, c.cands = cand.m, nil
+	if cand.root >= 0 {
+		k.used[cand.root] = true
+	} else {
+		c.continued = true
+	}
+	k.flush(c, &c.unmatched)
+	c.impossible = pendingSeqs{}
+}
+
+func (k *keyChains) flush(c *keyChain, p *pendingSeqs) {
+	for _, seq := range p.seqs {
+		k.badMAC(c, seq)
+	}
+	more := p.count - uint64(len(p.seqs))
+	k.r.BadMACCount += more
+	c.bad += more
+	*p = pendingSeqs{}
+}
+
+func (k *keyChains) badMAC(c *keyChain, seq uint64) {
+	if k.r.BadMACCount == 0 {
+		k.r.MACBadSeq = seq
+	}
+	k.r.BadMACCount++
+	if len(k.r.BadMACs) < maxListed {
+		k.r.BadMACs = append(k.r.BadMACs, seq)
+	}
+	if c.bad == 0 {
+		c.BadSeq = seq
+	}
+	c.bad++
+}
+
+// close ends the current chain and settles its state.
+func (k *keyChains) close() {
+	c := k.cur
+	if c == nil {
+		return
+	}
+	k.cur = nil
+	if c.End == 0 {
+		// The budget ran out on its first entry, which MACBudgetExhaustedAt
+		// reports; nothing of the chain was checked or found unmatched.
+		k.r.KeyChainCount--
+		if c.idx >= 0 {
+			k.r.KeyChains = k.r.KeyChains[:c.idx]
+		}
+		c.idx, c.closed = -1, true
+		return
+	}
+	if c.m == nil {
+		k.flush(c, &c.impossible)
+	} else {
+		k.prev = c.m
+	}
+	switch {
+	case c.bad > 0:
+		c.State = ChainBad
+	case c.m == nil:
+		c.State = ChainUnchecked
+		if k.r.MACUncheckedFrom == 0 {
+			k.r.MACUncheckedFrom = c.Start
+		}
+	case c.continued:
+		c.State = ChainContinued
+	default:
+		c.State = ChainVerified
+	}
+	c.closed = true
+	k.settle(c)
+}
+
+// note looks at an entry for a finding that accounts for one of the last
+// rekeys, and moves their windows on.
+func (k *keyChains) note(rec store.Record) {
+	if len(k.windows) == 0 {
+		return
+	}
+	var f struct {
+		Rule string `json:"rule"`
+		Ref  uint64 `json:"ref"`
+	}
+	accounts := rec.Body.Kind == entry.KindFinding && json.Unmarshal(rec.Body.Data, &f) == nil &&
+		(f.Rule == store.RuleRekeyIncomplete || f.Rule == ruleRekeyRejected)
+	open := k.windows[:0]
+	for _, c := range k.windows {
+		if accounts && f.Ref == c.rekey && c.NotedSeq == 0 {
+			c.NotedSeq = rec.Body.Seq
+		}
+		c.window--
+		k.settle(c)
+		if c.window > 0 {
+			open = append(open, c)
+		}
+	}
+	k.windows = open
+}
+
+// settle writes c to the report. Whether a rekey that did not take effect
+// is unexplained is known once the chain is closed and its window is over.
+func (k *keyChains) settle(c *keyChain) {
+	if c.idx >= 0 {
+		k.r.KeyChains[c.idx] = c.KeyChain
+	}
+	if c.closed && c.window <= 0 && c.State == ChainContinued && c.NotedSeq == 0 &&
+		(k.r.RekeyUnexplained == 0 || c.rekey < k.r.RekeyUnexplained) {
+		k.r.RekeyUnexplained = c.rekey
+	}
+}
+
+// finish closes what the end of the log leaves open.
+func (k *keyChains) finish() {
+	k.close()
+	for _, c := range k.windows {
+		c.window = 0
+		k.settle(c)
+	}
+	k.windows = nil
 }
 
 type keyResult int
@@ -327,12 +660,15 @@ const (
 	keyOverBudget
 )
 
+// ratchetBudget is the MaxRatchet budget, shared by every ratchet of a run.
+type ratchetBudget struct {
+	left, total uint64
+}
+
+// macChecker is the ratchet of one root: the keys of its chain from base
+// on.
 type macChecker struct {
-	roots     []seal.Key
-	idx       int
-	exhausted bool
-	budget    uint64
-	total     uint64
+	budget *ratchetBudget
 
 	base     uint64
 	every    uint64
@@ -345,18 +681,15 @@ type macChecker struct {
 }
 
 func newMACChecker(roots []seal.Key, budget uint64) *macChecker {
-	m := &macChecker{roots: roots, budget: budget, total: budget, maxMarks: maxCheckpoints}
-	m.start(roots[0], 1, false)
-	return m
+	return newRatchet(roots[0], 1, false, &ratchetBudget{left: budget, total: budget})
 }
 
-// Only the first root may face a long first jump, from pruned history. After
-// a rekey the store seals the next entry at exactly base, so maxJump applies
-// from the start.
-func (m *macChecker) start(root seal.Key, base uint64, bounded bool) {
-	m.base, m.cur, m.curSeq, m.next, m.bounded = base, root, base, base, bounded
-	m.every = checkpointEvery
-	m.marks = append(m.marks[:0], root)
+func newRatchet(root seal.Key, base uint64, bounded bool, budget *ratchetBudget) *macChecker {
+	return &macChecker{
+		budget: budget, maxMarks: maxCheckpoints,
+		base: base, cur: root, curSeq: base, next: base, bounded: bounded,
+		every: checkpointEvery, marks: []seal.Key{root},
+	}
 }
 
 func (m *macChecker) keyFor(seq uint64) (seal.Key, keyResult) {
@@ -394,10 +727,10 @@ func (m *macChecker) keyFor(seq uint64) (seal.Key, keyResult) {
 }
 
 func (m *macChecker) spend(steps uint64) bool {
-	if steps > m.budget {
+	if steps > m.budget.left {
 		return false
 	}
-	m.budget -= steps
+	m.budget.left -= steps
 	return true
 }
 
@@ -412,16 +745,6 @@ func (m *macChecker) mark() {
 	}
 	m.marks = kept
 	m.every *= 2
-}
-
-func (m *macChecker) rekey(base uint64) bool {
-	m.idx++
-	if m.idx >= len(m.roots) {
-		m.exhausted = true
-		return false
-	}
-	m.start(m.roots[m.idx], base, true)
-	return true
 }
 
 func unusableLines(n uint64) string {
