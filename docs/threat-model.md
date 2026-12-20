@@ -14,10 +14,12 @@ limits are accepted.
   settings cannot remove or switch off. `PreToolUse` fires before any
   permission check, so a tool call is recorded whether or not it is then
   allowed.
-- The hook hands the event to `orangeboxd` over a Unix socket and, for
-  every event, waits until the daemon has written the entry. A command is
-  therefore on record before it runs, including a command that attacks the
-  recorder.
+- The hook hands the event to `orangeboxd` over a Unix socket and waits
+  up to 400 ms for the daemon to confirm the entry. Normally that takes a
+  few milliseconds, so a command is on record before it runs, including a
+  command that attacks the recorder. Past 400 ms the hook gives up so that
+  the agent is never held up, and the tool runs; the event, if it was sent,
+  is written after the tool may have started. See the accepted limits.
 - `orangeboxd` runs as its own system user, `orangebox`. The log lives in
   `/var/lib/orangebox/` (directory `0750`, files `0640`, owner
   `orangebox`), so members of group `orangebox` can read it and only the
@@ -40,6 +42,10 @@ It can:
 - Submit extra events to the intake socket, which accepts any local user.
   Each carries the sender's uid and pid, so a forged event adds noise and
   removes nothing.
+- Delay its own record. By flooding the intake with large messages it can
+  make the daemon take longer than the hook's 400 ms to confirm its next
+  event, so that the next command runs before it is on record, or, if the
+  hook cannot even send the event in time, is never recorded at all.
 - Flood the intake. Your hooks and the agent share a uid, so the daemon
   cannot tell them apart and does not drop events by rate. Flooding is made
   loud instead: a sustained rate above 200 events per second for 5 seconds
@@ -119,11 +125,17 @@ Root can do everything the daemon's account can, and also:
   log.
 - Cut off the newest entries and stop the daemon for good, so that the
   log simply ends at an earlier point. Only a copy of `orangebox head` kept
-  elsewhere shows what was lost.
+  elsewhere shows what was lost, and only up to the newest copy that left
+  the machine.
+- Read the raw device and look for old copies of the key file in freed
+  blocks, which SSDs and copy-on-write file systems can keep (see the
+  accepted limits). An old key recovered that way, the root key from just
+  after `init` included, lets root re-sign every entry from that key's
+  position on, so that changes there verify.
 
-Root cannot change or remove anything in the middle of the history, or
-recompute the signatures of entries written before it took over, without
-`orangebox verify` reporting it.
+Apart from that recovery, root cannot change or remove anything in the
+middle of the history, or recompute the signatures of entries written
+before it took over, without `orangebox verify` reporting it.
 
 ### Someone with the disk offline
 
@@ -146,7 +158,9 @@ The key for entry `s+1` is HMAC-SHA256 of the key for entry `s` and a fixed
 label. That function cannot be run backwards: holding one key gives every
 later key and none of the earlier ones. The daemon keeps only the key for
 the next entry, and overwrites the key file as soon as an entry is written,
-before it acknowledges the event.
+before it acknowledges the event. (Two exceptions are described in
+[protocol.md](protocol.md#one-connection-one-event): a key file that
+cannot be written, and the moment between a rekey entry and its sync.)
 
 Whoever takes the key at some moment therefore holds only the key for the
 entry after the newest one. To change an entry already written, they would
@@ -158,9 +172,11 @@ careless edits and a check with your root key is the one that counts.
 A key that changed with time instead, say every minute, would leave a
 window in which the key on disk could still sign entries already written:
 whoever took over in that minute could rewrite it. Changing the key with
-every entry leaves no such window. The `PreToolUse` hook returns only
-after the key that sealed its entry is gone, so the command that attacks
-the recorder is itself on record, sealed with a key its author never saw.
+every entry leaves no such window. When the daemon confirms a `PreToolUse`
+event within the hook's 400 ms, the hook returns only after the key that
+sealed its entry is gone, so the command that attacks the recorder is
+itself on record, sealed with a key its author never saw. When it does not
+(see the accepted limits), the command may run first.
 
 ## What verify checks
 
@@ -172,6 +188,12 @@ the recorder is itself on record, sealed with a key its author never saw.
   minutes by default), labelled clean when the daemon stopped or the machine
   suspended before it, and unclean otherwise (a crash, a power loss, a
   kill); and every time the clock stepped back.
+- Without a terminal: when standard input is not a terminal and neither
+  `--key-file` nor `--no-key` is given, `verify` asks for nothing, checks
+  only the hash chain, prints `Signatures:  not checked (no key supplied)`
+  and exits as a check without a key does: 0 for an intact chain with no
+  unclean gaps. Scripts and cron jobs must pass
+  `--key-file`.
 - With your keys (`--key-file`, or typed at the prompt): every signature,
   from the root key of each chain on. The keys may be given in any order,
   and every key must match a chain of the log. A key that matches nothing
@@ -206,9 +228,23 @@ key, because verify cannot know about a key it was never given.
 
 ## Accepted limits
 
+- **The hook waits at most 400 ms.** Past that it exits 0 and the tool
+  runs, so the agent is never held up. An event already sent is still
+  written, but after the tool may have started; one only partly sent is
+  stored as an unreadable message (harness `unknown`); one that could not
+  be sent at all is lost. The agent can cause this itself by flooding the
+  intake with large messages, which is one reason flooding is made loud:
+  the record of its next command can then come after the command ran, or
+  not at all.
 - **Root can cut the tail or replace everything.** The defences are a
   copy of `orangebox head` kept off the machine, on a schedule, and
-  `verify` with all your keys.
+  `verify` with all your keys. Entries written since the last copy left
+  the machine (up to the schedule's interval) can be removed by root
+  without a trace, and a daemon that root stops for good shows only as
+  copies that stop advancing.
+- **A log cut back to before a rekey passes verification if the later key
+  is not given.** `verify` cannot know about a key it was never given, so
+  keep every key and always give all of them.
 - **Key bytes on SSDs and copy-on-write file systems.** The key file is
   overwritten in place, but an SSD's flash translation layer or a
   copy-on-write file system (btrfs, ZFS) can keep the old bytes in freed
@@ -242,8 +278,11 @@ key, because verify cannot know about a key it was never given.
 - **The content of downloaded files is unseen.** The daemon never reads
   your files; it knows only what events tell it.
 - **A failing recorder fails open.** When the daemon is not running, the
-  hook exits 0 silently and the event is lost. Socket activation queues
-  events across a restart; a longer outage shows in `verify` as a gap.
+  hook exits 0 silently and the event is lost. Across a restart, systemd
+  keeps the socket open, so an event sent meanwhile waits in its queue and
+  is written once the daemon is back, after the tool has run if that took
+  longer than the hook's 400 ms. A longer outage shows in `verify` as a
+  gap.
 - **A retention prune by someone holding the current key is
   indistinguishable from a legitimate one.**
 - **Linux with systemd only.**

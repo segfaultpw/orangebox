@@ -426,13 +426,13 @@ func BuiltinRules() []RuleInfo {
 		{rulePermissionDenied, Info, "The harness denied a tool call."},
 		{ruleHarnessConfigChange, Medium, "The harness reports that its configuration changed."},
 		{"key-log-mismatch", Critical, "At start the key file and the log did not agree on where the log ends."},
-		{"log-corrupt", Critical, "At start the last entry of the log could not be used, or while running a file the daemon did not write was found at the name of the next segment; the log goes on in a new segment."},
+		{"log-corrupt", Critical, "At start the last entry of the log could not be used, or while running something the daemon did not put there, such as a file, a directory or a link, was in the way of the next segment; the log goes on in a new segment."},
 		{"torn-tail", Low, "At start the log ended in an incomplete line, as a crash leaves it."},
 		{"key-recovered", Low, "At start the key file was one entry behind the log, as a crash leaves it, and was advanced."},
 		{"rekey-rejected", Critical, "A key left by orangebox rekey was not a file rekey writes, or could not be taken, so it was not used; the current key stays in force."},
 		{"rekey-completed", Low, "A rekey whose entry was written but whose last steps were interrupted or failed was finished, at start or by the running daemon's retry; the new key seals the entries after it."},
 		{"rekey-abandoned", Low, "A rekey interrupted before its entry was written was undone at start, or its temporary key file, which could not be removed then, was removed later; the old key stays in force."},
-		{"rekey-incomplete", Critical, "A rekey's temporary key file could not be used or removed, or a rekey entry's key is missing; the message says what needs a person."},
+		{"rekey-incomplete", Critical, "A rekey did not finish: at start its temporary key file could not be used or removed, or a rekey entry's key is missing; while running its entry could not be synced, the key file could not be switched or the temporary key file could not be removed. The message says what needs a person."},
 		{"alert-subscribers-full", High, "A subscriber to the alert stream was refused because its uid, or the stream, had no slot left; the desktop notifier may be shut out."},
 	}
 }

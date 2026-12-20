@@ -4,11 +4,15 @@ A flight recorder for AI coding agents. An aircraft's flight recorder is
 not there to fly the plane; it keeps an account of what happened that
 nobody on board can edit afterwards. orangebox does the same for an agent
 such as Claude Code: every command it runs, every file it writes, every
-prompt and permission decision is written to a local, hash-chained log
-before the action happens, by a daemon running under its own system user.
-The agent works as your user, so it can add to the log but cannot change or
-delete what is in it, and a key that changes with every entry makes any
-later edit detectable, even one made with root.
+prompt and permission decision is written to a local, hash-chained log by a
+daemon running under its own system user. The hook waits up to 400 ms for
+the daemon to confirm the entry, so normally a command is on record before
+it runs; past that the hook gives up, so the agent is never held up, and
+the event, if it was sent, is written after the tool may have started (see
+[Limits](#limits)). The agent works as your user, so it can add to the log
+but cannot change or delete what is in it, and a key that changes with
+every entry makes any later edit detectable, even one made with root,
+unless an old key is recovered from the raw disk (see [Limits](#limits)).
 
 On top of the record, orangebox looks for dangerous, known-malicious and
 obfuscated activity, decodes what is hidden behind base64, `eval` or nested
@@ -45,7 +49,7 @@ the agent's context, and the hook always exits 0 and prints nothing.
 | Actor | Can | Cannot |
 |---|---|---|
 | Agent without root | Submit extra events; flood the intake (loud, see [Limits](#limits)); stop the desktop notifier | Modify, delete or reorder anything; unregister the hooks; change rules or config |
-| Agent with root | Delete the log; stop the daemon; cut off the newest entries; forge entries from the takeover onward | Change or remove anything in the middle of the history; cut the tail and leave a log that still verifies and keeps running |
+| Agent with root | Delete the log; stop the daemon; cut off the newest entries; forge entries from the takeover onward | Change or remove anything in the middle of the history (see [Limits](#limits)); cut the tail and leave a log that still verifies and keeps running |
 
 [docs/threat-model.md](docs/threat-model.md) explains each line, and who
 else is considered.
@@ -223,6 +227,13 @@ checks the whole log: the hash chain, the signatures, and the time gaps. It
 asks for your key without echoing it; `--key-file <path>` reads keys from a
 file instead, one per line, and `--no-key` checks only the hash chain.
 
+Without a terminal: when standard input is not a terminal and neither
+`--key-file` nor `--no-key` is given, `verify` asks for nothing, checks
+only the hash chain, prints `Signatures:  not checked (no key supplied)`
+and exits as a check without a key does: 0 for an intact chain with no
+unclean gaps. A script or cron job must pass
+`--key-file`, or it checks less than it seems to.
+
 ```text
 Hash chain:  OK (38 entries, 2026-12-20 to 2026-12-20)
 History:     starts at seq 1
@@ -279,7 +290,8 @@ sudo systemctl reload orangeboxd
 ```
 
 Each finding is sent as a JSON POST, retried twice. The daemon never writes
-the URL to the log or to its error messages, but the configuration file is
+the URL to the log, and its error messages name only the URL's scheme and
+host, but the configuration file is
 readable by your user, and so by the agent: a token in the URL lets the
 agent post to the endpoint too, though not stop the daemon's own posts. A
 real request body:
@@ -323,14 +335,34 @@ orangebox show 18 | grep '^hash:'
 `orangebox head` exits 3 when it printed the line but saw unreadable lines
 on the way, so a job that checks the status notices damage.
 
+A copy protects only what was written before it left the machine. Entries
+written since the last copy (up to the cron interval) can still be removed
+by root without a trace, and a daemon that is stopped for good shows only
+as copies that stop advancing.
+
 ## Limits
 
 These are accepted, and [docs/threat-model.md](docs/threat-model.md) covers
 each in more depth.
 
-- **Root can cut the tail or replace everything.** It cannot do either
-  unnoticed if you keep copies of `orangebox head` off the machine and run
-  `verify` with every key you hold.
+- **The hook waits at most 400 ms.** Normally the daemon confirms an entry
+  within a few milliseconds and the tool runs only after its call is on
+  record. Past 400 ms the hook gives up, exits 0 and the tool runs, so the
+  agent is never held up: an event already sent is still written, but after
+  the tool may have started; one only partly sent is stored as an
+  unreadable message; one that could not be sent at all is lost. The agent
+  can cause this itself: flooding the intake with large messages can delay
+  the record of its next command past the time it runs, or keep it out of
+  the log. That is one reason flooding is made loud.
+- **Root can cut the tail or replace everything.** Replacing the log, or
+  cutting it back past a copy of `orangebox head` that already left the
+  machine, shows when you compare the copies and run `verify` with every
+  key you hold. Entries written since the last copy left the machine (up to
+  your cron interval) can be removed by root without a trace, and a daemon
+  that root stops for good shows only as head copies that stop advancing.
+- **A log cut back to before a rekey passes if you leave out the later
+  key.** `verify` cannot know about a key it was never given, so keep every
+  key and always give all of them.
 - **Key bytes on SSDs and copy-on-write file systems.** The key file is
   overwritten in place, but an SSD or a file system such as btrfs or ZFS
   can keep old copies in freed blocks, including the root key from just

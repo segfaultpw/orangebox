@@ -43,7 +43,7 @@ if ! timeout 300 claude -p "run: echo $token" >"$out" 2>&1; then
 fi
 
 log=$(orangebox log --since "$since" --tool Bash --grep "$token" 2>&1) || true
-if grep -q "echo $token" <<<"$log"; then
+if grep -qF "$token" <<<"$log"; then
 	echo "ok: the log shows the Bash call"
 	printf '%s\n' "$log"
 else
@@ -52,12 +52,19 @@ else
 	failed=1
 fi
 
-if orangebox verify --no-key; then
-	echo "ok: orangebox verify --no-key exited 0"
-else
-	echo "orangebox verify --no-key exited $?" >&2
+verify_status=0
+orangebox verify --no-key || verify_status=$?
+case $verify_status in
+0) echo "ok: orangebox verify --no-key exited 0" ;;
+2)
+	echo "orangebox verify --no-key exited 2: the hash chain is intact, but the log has an unclean gap (a crash, a power loss or a kill); without a key, that is the only warning verify gives. See the report above. Counted as FAIL: this test needs a clean log." >&2
 	failed=1
-fi
+	;;
+*)
+	echo "orangebox verify --no-key exited $verify_status: the log did not verify; see the report above." >&2
+	failed=1
+	;;
+esac
 
 if ((failed)); then
 	echo FAIL
