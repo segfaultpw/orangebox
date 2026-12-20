@@ -39,6 +39,9 @@ type Config struct {
 	Desktop       Desktop `toml:"desktop"`
 	Webhook       Webhook `toml:"webhook"`
 	DedupSeconds  int     `toml:"dedup_seconds"`
+	// ManagedSettingsPath is the Claude Code managed settings drop-in that
+	// registers the hooks; orangebox status checks it.
+	ManagedSettingsPath string `toml:"managed_settings_path"`
 }
 
 // Flood sets when intake from one uid counts as a flood.
@@ -81,6 +84,8 @@ func Default() Config {
 		Desktop:          Desktop{MinSeverity: "high"},
 		Webhook:          Webhook{MinSeverity: "high"},
 		DedupSeconds:     60,
+
+		ManagedSettingsPath: "/etc/claude-code/managed-settings.d/50-orangebox.json",
 	}
 }
 
@@ -122,6 +127,7 @@ func Load(path string) (Config, [32]byte, error) {
 func (c Config) validate() error {
 	for _, p := range []struct{ key, val string }{
 		{"state_dir", c.StateDir}, {"run_dir", c.RunDir}, {"rules_dir", c.RulesDir},
+		{"managed_settings_path", c.ManagedSettingsPath},
 	} {
 		if !filepath.IsAbs(p.val) {
 			return fmt.Errorf("%s must be an absolute path, got %q", p.key, p.val)

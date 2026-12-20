@@ -343,6 +343,38 @@ func (i *Instance) Hook(fixture string) HookResult {
 	return RunHook(i.t, raw, "--harness", "claude-code", "--socket", i.socket)
 }
 
+// CLIResult is what one run of an orangebox command did.
+type CLIResult struct {
+	Code           int
+	Stdout, Stderr string
+}
+
+// RunCLI runs orangebox with args and stdin, which is not a terminal.
+func RunCLI(t *testing.T, stdin []byte, args ...string) CLIResult {
+	t.Helper()
+	trackSources(t)
+	cmd := exec.CommandContext(context.Background(), OrangeboxBin, args...) //nolint:gosec // the binary TestMain built
+	cmd.Stdin = bytes.NewReader(stdin)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	res := CLIResult{Stdout: stdout.String(), Stderr: stderr.String()}
+	var ee *exec.ExitError
+	switch {
+	case errors.As(err, &ee):
+		res.Code = ee.ExitCode()
+	case err != nil:
+		t.Fatalf("run orangebox %v: %v", args, err)
+	}
+	return res
+}
+
+// CLI runs an orangebox command on this instance's log and configuration.
+func (i *Instance) CLI(args ...string) CLIResult {
+	i.t.Helper()
+	return RunCLI(i.t, nil, append(args, "--dir", i.StateDir, "--config", i.ConfigPath)...)
+}
+
 // RunHook runs orangebox hook with the given stdin and arguments.
 func RunHook(t *testing.T, stdin []byte, args ...string) HookResult {
 	t.Helper()

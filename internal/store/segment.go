@@ -33,6 +33,30 @@ func utcDate(t time.Time) string {
 	return t.UTC().Format(dateLayout)
 }
 
+// Segment is one segment file of a log.
+type Segment struct {
+	Name string
+	// Date is the UTC date in the name, as YYYYMMDD.
+	Date string
+	// First is the seq of the first entry written to it.
+	First uint64
+}
+
+// ListSegments returns the segment files in dir in the order Read reads
+// them: by first seq, not by date, because the clock can step back across
+// midnight.
+func ListSegments(dir string) ([]Segment, error) {
+	segs, err := listSegments(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Segment, len(segs))
+	for i, sg := range segs {
+		out[i] = Segment{Name: sg.name, Date: sg.date, First: sg.first}
+	}
+	return out, nil
+}
+
 // listSegments returns the segment files in dir ordered by first seq. The
 // date in the name is not used for ordering because the clock can step back
 // across midnight.
