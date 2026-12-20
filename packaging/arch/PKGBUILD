@@ -1,0 +1,37 @@
+pkgname=orangebox
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Tamper-evident audit trail for AI coding agents'
+arch=('x86_64' 'aarch64')
+url='https://github.com/segfaultpw/orangebox'
+license=('Apache-2.0')
+makedepends=('git' 'go')
+backup=('etc/orangebox/config.toml')
+install=orangebox.install
+source=("git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname"
+  export GOFLAGS='-mod=readonly -modcacherw'
+  go mod download
+}
+
+build() {
+  cd "$pkgname"
+  export GOFLAGS='-mod=readonly -modcacherw'
+  local ldflags="-X github.com/segfaultpw/orangebox/internal/version.stamped=$pkgver"
+  CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o build/orangebox ./cmd/orangebox
+  CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o build/orangeboxd ./cmd/orangeboxd
+}
+
+check() {
+  cd "$pkgname"
+  export GOFLAGS='-mod=readonly -modcacherw'
+  go test ./...
+}
+
+package() {
+  cd "$pkgname"
+  make DESTDIR="$pkgdir" PREFIX=/usr BINARIES_DIR=build install
+}

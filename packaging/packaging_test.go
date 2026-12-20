@@ -1,0 +1,560 @@
+// Package packaging checks the files that install orangebox on a system:
+// the systemd units, the default configuration, the Claude Code managed
+// settings drop-in and the Makefile install targets.
+package packaging
+
+import (
+	"bytes"
+	"encoding/json"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/segfaultpw/orangebox/internal/config"
+)
+
+// hookEvents are the Claude Code events the spec registers the hook on.
+var hookEvents = []string{
+	"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+	"PostToolUseFailure", "PermissionRequest", "PermissionDenied", "SubagentStart",
+	"SubagentStop", "ConfigChange", "Stop", "PreCompact",
+}
+
+// noMatcherEvents are the events Claude Code fires without a matcher; one
+// set on them is ignored, so the drop-in leaves it out.
+var noMatcherEvents = []string{"UserPromptSubmit", "Stop"}
+
+const hookCommand = "/usr/bin/orangebox hook --harness claude-code"
+
+var (
+	systemUnits = []string{"orangeboxd.service", "orangeboxd.socket", "orangeboxd-alerts.socket"}
+	userUnits   = []string{"orangebox-notify.service"}
+)
+
+type hookHandler struct {
+	Type    string `json:"type"`
+	Command string `json:"command"`
+	Timeout int    `json:"timeout"`
+}
+
+type hookGroup struct {
+	Matcher *string       `json:"matcher"`
+	Hooks   []hookHandler `json:"hooks"`
+}
+
+func TestManagedSettingsIsValidAndCoversEveryEvent(t *testing.T) {
+	data := readFile(t, "claude-code/50-orangebox.json")
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		t.Fatalf("drop-in is not a JSON object: %v", err)
+	}
+	if _, ok := top["allowManagedHooksOnly"]; ok {
+		t.Fatal("drop-in sets allowManagedHooksOnly, which would disable the user's own hooks")
+	}
+	if keys := mapKeys(top); !slices.Equal(keys, []string{"hooks"}) {
+		t.Fatalf("top-level keys = %v, want only hooks", keys)
+	}
+
+	var settings struct {
+		Hooks map[string][]hookGroup `json:"hooks"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	// Extra handler fields such as onFailure or async would change how the
+	// hook runs or fails; it must run synchronously and fail open.
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&settings); err != nil {
+		t.Fatalf("decode drop-in: %v", err)
+	}
+
+	want := slices.Clone(hookEvents)
+	slices.Sort(want)
+	if got := mapKeys(settings.Hooks); !slices.Equal(got, want) {
+		t.Fatalf("registered events = %v, want %v", got, want)
+	}
+	for _, ev := range hookEvents {
+		groups := settings.Hooks[ev]
+		if len(groups) != 1 {
+			t.Errorf("%s: %d matcher groups, want 1", ev, len(groups))
+			continue
+		}
+		g := groups[0]
+		switch {
+		case slices.Contains(noMatcherEvents, ev) && g.Matcher != nil:
+			t.Errorf("%s: matcher %q set on an event that takes none", ev, *g.Matcher)
+		case !slices.Contains(noMatcherEvents, ev) && (g.Matcher == nil || *g.Matcher != "*"):
+			t.Errorf("%s: matcher = %v, want \"*\"", ev, g.Matcher)
+		}
+		want := []hookHandler{{Type: "command", Command: hookCommand, Timeout: 2}}
+		if !reflect.DeepEqual(g.Hooks, want) {
+			t.Errorf("%s: handlers = %+v, want %+v", ev, g.Hooks, want)
+		}
+	}
+}
+
+func TestDefaultConfigLoadsToDefaults(t *testing.T) {
+	cfg, sum, err := config.Load("config.toml")
+	if err != nil {
+		t.Fatalf("load packaged config: %v", err)
+	}
+	if sum == [32]byte{} {
+		t.Fatal("config.Load did not find packaging/config.toml")
+	}
+	if !reflect.DeepEqual(cfg, config.Default()) {
+		t.Fatalf("packaged config loads to\n%+v\nwant the defaults\n%+v", cfg, config.Default())
+	}
+
+	// Every key is shipped commented out with its default value, so the
+	// file documents the defaults without pinning them across upgrades.
+	// Uncommented, it must still load to the defaults and name every key.
+	uncommented := uncommentSettings(readFile(t, "config.toml"))
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, uncommented, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err = config.Load(path)
+	if err != nil {
+		t.Fatalf("load uncommented config: %v\n%s", err, uncommented)
+	}
+	if !reflect.DeepEqual(cfg, config.Default()) {
+		t.Fatalf("uncommented config loads to\n%+v\nwant the defaults\n%+v", cfg, config.Default())
+	}
+
+	var shipped map[string]any
+	if _, err := toml.Decode(string(uncommented), &shipped); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(config.Default()); err != nil {
+		t.Fatal(err)
+	}
+	var all map[string]any
+	if _, err := toml.Decode(buf.String(), &all); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := flatKeys("", shipped), flatKeys("", all); !slices.Equal(got, want) {
+		t.Fatalf("commented settings name keys\n%v\nwant every config key\n%v", got, want)
+	}
+}
+
+// settingLine matches a commented-out setting or table header, as opposed
+// to a prose comment.
+var settingLine = regexp.MustCompile(`^# ?([a-z_]+ = .+|\[[a-z_]+\])$`)
+
+func uncommentSettings(data []byte) []byte {
+	var out []string
+	for line := range strings.Lines(string(data)) {
+		line = strings.TrimRight(line, "\n")
+		if m := settingLine.FindStringSubmatch(line); m != nil {
+			line = m[1]
+		}
+		out = append(out, line)
+	}
+	return []byte(strings.Join(out, "\n") + "\n")
+}
+
+func flatKeys(prefix string, m map[string]any) []string {
+	var keys []string
+	for k, v := range m {
+		if sub, ok := v.(map[string]any); ok {
+			keys = append(keys, flatKeys(prefix+k+".", sub)...)
+			continue
+		}
+		keys = append(keys, prefix+k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func TestUnitsDeclareRequiredSettings(t *testing.T) {
+	cases := map[string][]string{
+		"systemd/orangeboxd.service": {
+			"Requires=orangeboxd.socket orangeboxd-alerts.socket",
+			"After=orangeboxd.socket orangeboxd-alerts.socket",
+			"ConditionPathExists=/var/lib/orangebox/seal.key",
+			"ExecStart=/usr/bin/orangeboxd",
+			"ExecReload=/bin/kill -HUP $MAINPID",
+			"Restart=always",
+			"User=orangebox",
+			"Group=orangebox",
+			"StateDirectory=orangebox",
+			"StateDirectoryMode=0750",
+			"RuntimeDirectory=orangebox",
+			"RuntimeDirectoryPreserve=yes",
+			"UMask=0027",
+			"ProtectSystem=strict",
+			"ProtectHome=yes",
+			"NoNewPrivileges=yes",
+			"PrivateTmp=yes",
+			"RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+		},
+		"systemd/orangeboxd.socket": {
+			"ConditionPathExists=/var/lib/orangebox/seal.key",
+			"ListenStream=/run/orangebox/ingest.sock",
+			"FileDescriptorName=ingest",
+			"SocketMode=0666",
+			"Service=orangeboxd.service",
+			"WantedBy=sockets.target",
+		},
+		"systemd/orangeboxd-alerts.socket": {
+			"ConditionPathExists=/var/lib/orangebox/seal.key",
+			"ListenStream=/run/orangebox/alerts.sock",
+			"FileDescriptorName=alerts",
+			"SocketMode=0660",
+			"SocketGroup=orangebox",
+			"Service=orangeboxd.service",
+			"WantedBy=sockets.target",
+		},
+		"systemd/orangebox-notify.service": {
+			"ExecStart=/usr/bin/orangebox notify",
+			"Restart=on-failure",
+			"WantedBy=graphical-session.target",
+		},
+	}
+	for file, want := range cases {
+		lines := strings.Split(string(readFile(t, file)), "\n")
+		for _, w := range want {
+			if !slices.Contains(lines, w) {
+				t.Errorf("%s: missing line %q", file, w)
+			}
+		}
+		for _, l := range lines {
+			if strings.HasPrefix(l, "PrivateNetwork=") {
+				t.Errorf("%s: %q would cut the daemon off from the webhook and D-Bus", file, l)
+			}
+		}
+	}
+}
+
+func TestUnitsPassSystemdAnalyze(t *testing.T) {
+	analyze, err := exec.LookPath("systemd-analyze")
+	if err != nil {
+		t.Skip("systemd-analyze is not installed")
+	}
+	bin := buildBinaries(t)
+	// verify reports an ExecStart binary that does not exist, so the units
+	// are checked as copies that point at freshly built binaries.
+	dir := t.TempDir()
+	copyUnit := func(name string) string {
+		data := strings.ReplaceAll(string(readFile(t, filepath.Join("systemd", name))), "/usr/bin/", bin+"/")
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	var system, user []string
+	for _, u := range systemUnits {
+		system = append(system, copyUnit(u))
+	}
+	for _, u := range userUnits {
+		user = append(user, copyUnit(u))
+	}
+	for _, args := range [][]string{
+		append([]string{"verify", "--man=no"}, system...),
+		append([]string{"--user", "verify", "--man=no"}, user...),
+	} {
+		out, err := exec.CommandContext(t.Context(), analyze, args...).CombinedOutput()
+		if err != nil || len(bytes.TrimSpace(out)) > 0 {
+			t.Errorf("systemd-analyze %s: err=%v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+}
+
+func TestSysusersAndTmpfilesEntriesApply(t *testing.T) {
+	for _, tool := range []string{"systemd-sysusers", "systemd-tmpfiles"} {
+		help, err := exec.CommandContext(t.Context(), tool, "--help").Output()
+		if err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+		// --dry-run reached systemd-tmpfiles in version 256.
+		if !bytes.Contains(help, []byte("--dry-run")) {
+			t.Skipf("%s has no --dry-run", tool)
+		}
+	}
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "etc/passwd"), "root:x:0:0::/root:/bin/sh\n")
+	writeFile(t, filepath.Join(root, "etc/group"), "root:x:0:\n")
+
+	out, err := exec.CommandContext(t.Context(), "systemd-sysusers", "--root="+root, "--dry-run", "sysusers.d/orangebox.conf").CombinedOutput()
+	if err != nil {
+		t.Fatalf("systemd-sysusers: %v\n%s", err, out)
+	}
+	for _, want := range []string{"Creating group 'orangebox'", "Creating user 'orangebox'"} {
+		if !bytes.Contains(out, []byte(want)) {
+			t.Errorf("systemd-sysusers output lacks %q:\n%s", want, out)
+		}
+	}
+
+	// tmpfiles resolves owners in the root's account files, as they will
+	// be once sysusers has run.
+	writeFile(t, filepath.Join(root, "etc/passwd"), "root:x:0:0::/root:/bin/sh\norangebox:x:900:900::/var/lib/orangebox:/usr/bin/nologin\n")
+	writeFile(t, filepath.Join(root, "etc/group"), "root:x:0:\norangebox:x:900:\n")
+	out, err = exec.CommandContext(t.Context(), "systemd-tmpfiles", "--root="+root, "--dry-run", "--create", "tmpfiles.d/orangebox.conf").CombinedOutput()
+	if err != nil {
+		t.Fatalf("systemd-tmpfiles: %v\n%s", err, out)
+	}
+	for _, want := range []string{"/var/lib/orangebox", "/run/orangebox"} {
+		if !bytes.Contains(out, []byte("Would create directory "+root+want+"\n")) {
+			t.Errorf("systemd-tmpfiles would not create %s:\n%s", want, out)
+		}
+	}
+}
+
+// installed is one path make install creates, relative to DESTDIR with the
+// default PREFIX of /usr.
+type installed struct {
+	path string
+	mode fs.FileMode
+	// src is the file in packaging/ the installed file must match, or the
+	// name of a built binary.
+	src string
+}
+
+var installedFiles = []installed{
+	{"usr/bin/orangebox", 0o755, "bin:orangebox"},
+	{"usr/bin/orangeboxd", 0o755, "bin:orangeboxd"},
+	{"usr/lib/systemd/system/orangeboxd.service", 0o644, "systemd/orangeboxd.service"},
+	{"usr/lib/systemd/system/orangeboxd.socket", 0o644, "systemd/orangeboxd.socket"},
+	{"usr/lib/systemd/system/orangeboxd-alerts.socket", 0o644, "systemd/orangeboxd-alerts.socket"},
+	{"usr/lib/systemd/user/orangebox-notify.service", 0o644, "systemd/orangebox-notify.service"},
+	{"usr/lib/sysusers.d/orangebox.conf", 0o644, "sysusers.d/orangebox.conf"},
+	{"usr/lib/tmpfiles.d/orangebox.conf", 0o644, "tmpfiles.d/orangebox.conf"},
+	{"etc/orangebox/config.toml", 0o644, "config.toml"},
+	{"etc/claude-code/managed-settings.d/50-orangebox.json", 0o644, "claude-code/50-orangebox.json"},
+}
+
+var installedDirs = []installed{
+	{path: "etc/orangebox", mode: 0o755},
+	{path: "etc/orangebox/rules.d", mode: 0o755},
+}
+
+func TestMakeInstallIntoDestdir(t *testing.T) {
+	bin := buildBinaries(t)
+	dest := t.TempDir()
+	runMake(t, "install", "DESTDIR="+dest, "BINARIES_DIR="+bin)
+
+	var wantFiles []string
+	for _, f := range installedFiles {
+		wantFiles = append(wantFiles, f.path)
+		got := filepath.Join(dest, f.path)
+		checkMode(t, got, f.mode)
+		want := filepath.Join(bin, strings.TrimPrefix(f.src, "bin:"))
+		if !strings.HasPrefix(f.src, "bin:") {
+			want = f.src
+		}
+		if !bytes.Equal(readFile(t, got), readFile(t, want)) {
+			t.Errorf("%s differs from %s", f.path, want)
+		}
+	}
+	for _, d := range installedDirs {
+		checkMode(t, filepath.Join(dest, d.path), d.mode|fs.ModeDir)
+	}
+	if entries, err := os.ReadDir(filepath.Join(dest, "etc/orangebox/rules.d")); err != nil || len(entries) != 0 {
+		t.Errorf("rules.d after install: %v entries, err %v; want an empty directory", len(entries), err)
+	}
+	slices.Sort(wantFiles)
+	if got := regularFiles(t, dest); !slices.Equal(got, wantFiles) {
+		t.Errorf("installed files\n%v\nwant\n%v", got, wantFiles)
+	}
+}
+
+func TestMakeInstallWithPrefixRewritesBinaryPaths(t *testing.T) {
+	bin := buildBinaries(t)
+	dest := t.TempDir()
+	runMake(t, "install", "DESTDIR="+dest, "BINARIES_DIR="+bin, "PREFIX=/usr/local")
+
+	for _, f := range installedFiles {
+		path := filepath.Join(dest, strings.Replace(f.path, "usr/", "usr/local/", 1))
+		checkMode(t, path, f.mode)
+	}
+	for file, want := range map[string]string{
+		"usr/local/lib/systemd/system/orangeboxd.service":       "ExecStart=/usr/local/bin/orangeboxd",
+		"usr/local/lib/systemd/user/orangebox-notify.service":   "ExecStart=/usr/local/bin/orangebox notify",
+		"etc/claude-code/managed-settings.d/50-orangebox.json":  `"command": "/usr/local/bin/orangebox hook --harness claude-code"`,
+		"usr/local/lib/systemd/system/orangeboxd-alerts.socket": "Service=orangeboxd.service",
+		"usr/local/lib/systemd/system/orangeboxd.socket":        "ListenStream=/run/orangebox/ingest.sock",
+		"usr/local/lib/tmpfiles.d/orangebox.conf":               "d /var/lib/orangebox 0750 orangebox orangebox -",
+	} {
+		data := string(readFile(t, filepath.Join(dest, file)))
+		if !strings.Contains(data, want) {
+			t.Errorf("%s does not contain %q:\n%s", file, want, data)
+		}
+		if strings.Contains(data, "/usr/bin/") {
+			t.Errorf("%s still names /usr/bin/:\n%s", file, data)
+		}
+	}
+}
+
+func TestMakeInstallRefusesMissingBinaries(t *testing.T) {
+	dest := t.TempDir()
+	out, err := makeCmd(t, "install", "DESTDIR="+dest, "BINARIES_DIR="+t.TempDir()).CombinedOutput()
+	if err == nil {
+		t.Fatalf("make install without built binaries succeeded:\n%s", out)
+	}
+	if !strings.Contains(string(out), "make build") {
+		t.Errorf("make install output does not say to run make build:\n%s", out)
+	}
+	if files := regularFiles(t, dest); len(files) != 0 {
+		t.Errorf("failed install left files: %v", files)
+	}
+}
+
+func TestMakeUninstallKeepsStateAndLocalChanges(t *testing.T) {
+	bin := buildBinaries(t)
+
+	t.Run("pristine", func(t *testing.T) {
+		dest := t.TempDir()
+		runMake(t, "install", "DESTDIR="+dest, "BINARIES_DIR="+bin)
+		state := filepath.Join(dest, "var/lib/orangebox/seal.key")
+		writeFile(t, state, "key")
+		runMake(t, "uninstall", "DESTDIR="+dest)
+
+		if got := regularFiles(t, dest); !slices.Equal(got, []string{"var/lib/orangebox/seal.key"}) {
+			t.Errorf("files left after uninstall = %v, want only the state directory", got)
+		}
+		for _, d := range []string{"etc/orangebox", "etc/claude-code"} {
+			if _, err := os.Stat(filepath.Join(dest, d)); err == nil {
+				t.Errorf("%s left after uninstall", d)
+			}
+		}
+	})
+
+	t.Run("modified", func(t *testing.T) {
+		dest := t.TempDir()
+		runMake(t, "install", "DESTDIR="+dest, "BINARIES_DIR="+bin)
+		conf := filepath.Join(dest, "etc/orangebox/config.toml")
+		const local = "retention_days = 30\n"
+		writeFile(t, conf, local)
+		writeFile(t, filepath.Join(dest, "etc/orangebox/rules.d/local.toml"), "")
+
+		out := runMake(t, "install", "DESTDIR="+dest, "BINARIES_DIR="+bin)
+		if got := string(readFile(t, conf)); got != local {
+			t.Errorf("reinstall replaced the modified config with:\n%s", got)
+		}
+		if !strings.Contains(out, "keeping the modified "+conf) {
+			t.Errorf("reinstall did not say it kept the modified config:\n%s", out)
+		}
+
+		out = runMake(t, "uninstall", "DESTDIR="+dest)
+		want := []string{"etc/orangebox/config.toml", "etc/orangebox/rules.d/local.toml"}
+		if got := regularFiles(t, dest); !slices.Equal(got, want) {
+			t.Errorf("files left after uninstall = %v, want %v", got, want)
+		}
+		if !strings.Contains(out, "keeping the modified "+conf) {
+			t.Errorf("uninstall did not say it kept the modified config:\n%s", out)
+		}
+	})
+}
+
+func TestPackagingFilesHaveNoEmDash(t *testing.T) {
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if bytes.ContainsRune(readFile(t, path), '\u2014') {
+			t.Errorf("%s contains an em dash", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func buildBinaries(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"orangebox", "orangeboxd"} {
+		cmd := exec.CommandContext(t.Context(), "go", "build", "-o", filepath.Join(dir, name), "github.com/segfaultpw/orangebox/cmd/"+name)
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build %s: %v\n%s", name, err, out)
+		}
+	}
+	return dir
+}
+
+func makeCmd(t *testing.T, args ...string) *exec.Cmd {
+	t.Helper()
+	// make reads the Makefile in a child process, which go test's result
+	// cache does not see; reading it here makes an edit rerun the tests.
+	readFile(t, "../Makefile")
+	return exec.CommandContext(t.Context(), "make", append([]string{"-C", "..", "--no-print-directory"}, args...)...)
+}
+
+func runMake(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := makeCmd(t, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("make %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return string(out)
+}
+
+func checkMode(t *testing.T, path string, want fs.FileMode) {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Errorf("%v", err)
+		return
+	}
+	if got := fi.Mode() & (fs.ModeType | fs.ModePerm); got != want {
+		t.Errorf("%s mode = %v, want %v", path, got, want)
+	}
+}
+
+// regularFiles lists every non-directory under root, relative to it.
+func regularFiles(t *testing.T, root string) []string {
+	t.Helper()
+	var files []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		files = append(files, rel)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(files)
+	return files
+}
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func writeFile(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}

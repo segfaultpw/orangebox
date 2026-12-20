@@ -1,0 +1,34 @@
+[Unit]
+Description=orangebox audit trail daemon
+Documentation=https://github.com/segfaultpw/orangebox
+Requires=orangeboxd.socket orangeboxd-alerts.socket
+After=orangeboxd.socket orangeboxd-alerts.socket
+# Keeps the service from failing in a loop before "sudo orangebox init" has
+# created the key.
+ConditionPathExists=/var/lib/orangebox/seal.key
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/orangeboxd
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+User=orangebox
+Group=orangebox
+StateDirectory=orangebox
+StateDirectoryMode=0750
+RuntimeDirectory=orangebox
+# The socket units own the socket files in /run/orangebox; removing the
+# directory when the daemon stops would unlink them while the sockets are
+# still listening.
+RuntimeDirectoryPreserve=yes
+UMask=0027
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+# AF_INET and AF_INET6 carry the optional webhook.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
+Also=orangeboxd.socket orangeboxd-alerts.socket

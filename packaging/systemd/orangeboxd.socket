@@ -1,0 +1,16 @@
+[Unit]
+Description=orangebox event intake socket
+Documentation=https://github.com/segfaultpw/orangebox
+ConditionPathExists=/var/lib/orangebox/seal.key
+
+[Socket]
+ListenStream=/run/orangebox/ingest.sock
+FileDescriptorName=ingest
+# Every user's agent sends events here; the alerts socket is a separate unit
+# because one unit cannot give its sockets different modes.
+SocketMode=0666
+DirectoryMode=0755
+Service=orangeboxd.service
+
+[Install]
+WantedBy=sockets.target

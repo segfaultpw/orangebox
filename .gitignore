@@ -5,3 +5,9 @@ docs/superpowers/
 .superpowers/
 .ignore
 /bin/
+# Products of running makepkg in packaging/arch directly.
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/orangebox/
+/packaging/arch/*.pkg.tar*
+/packaging/arch/*.log
