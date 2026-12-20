@@ -17,6 +17,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 	"github.com/segfaultpw/orangebox/internal/verify"
 )
 
@@ -275,8 +276,10 @@ func TestRekeyInterruptDuringConfirmEndsTheWait(t *testing.T) {
 	})
 	start := time.Now()
 	code, out, errs := runAdmin(sys, r.args()...)
-	if took := time.Since(start); took > 3*time.Second {
-		t.Fatalf("rekey took %v after the interrupt", took)
+	// Under rekeyWait, which a rekey that did not end at the interrupt
+	// waits out.
+	if took, bound := time.Since(start), timingtest.Below(t, 3*time.Second, rekeyWait); took > bound {
+		t.Fatalf("rekey took %v after the interrupt, bound %v", took, bound)
 	}
 	if code != 1 || !strings.HasPrefix(out, "New verification key. Keep the old key too.\nGive verify every key you hold for this log, in any order.\n\n") || len(recoveryCode.FindAllString(out, -1)) != 1 {
 		t.Fatalf("rekey: %d %q %q", code, out, errs)
@@ -309,8 +312,9 @@ func TestRekeyConfirmDoesNotBlockOnAFIFOSegment(t *testing.T) {
 	})
 	start := time.Now()
 	code, out, errs := runAdmin(sys, r.args()...)
-	if took := time.Since(start); took > 3*time.Second {
-		t.Fatalf("rekey took %v", took)
+	// Under rekeyWait, which a rekey blocked on the FIFO waits out.
+	if took, bound := time.Since(start), timingtest.Below(t, 3*time.Second, rekeyWait); took > bound {
+		t.Fatalf("rekey took %v, bound %v", took, bound)
 	}
 	if code != 1 || len(recoveryCode.FindAllString(out, -1)) != 1 ||
 		!strings.HasPrefix(errs, "orangebox: cannot read the log to confirm the rekey: ") || !strings.Contains(errs, "is not a regular file") {

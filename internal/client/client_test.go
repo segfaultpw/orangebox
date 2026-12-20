@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 func socketPath(t *testing.T) string {
@@ -136,8 +138,8 @@ func TestSendTimesOutWithinBudget(t *testing.T) {
 	if err == nil {
 		t.Fatal("Send succeeded without an ack")
 	}
-	if took > 600*time.Millisecond {
-		t.Fatalf("Send took %v, want under 600ms", took)
+	if bound := timingtest.Plus(t, 500*time.Millisecond, 100*time.Millisecond); took > bound {
+		t.Fatalf("Send took %v, want under %v", took, bound)
 	}
 	var ne net.Error
 	if !errors.As(err, &ne) || !ne.Timeout() {
@@ -152,8 +154,8 @@ func TestSendTimesOutWhenNothingAccepts(t *testing.T) {
 	if err := Send(path, "claude-code", []byte(strings.Repeat("x", 1<<20)), 300*time.Millisecond); err == nil {
 		t.Fatal("Send succeeded with no reader")
 	}
-	if took := time.Since(start); took > 400*time.Millisecond {
-		t.Fatalf("Send took %v with a 300ms budget", took)
+	if took, bound := time.Since(start), timingtest.Plus(t, 300*time.Millisecond, 100*time.Millisecond); took > bound {
+		t.Fatalf("Send took %v with a 300ms budget, bound %v", took, bound)
 	}
 }
 
@@ -163,8 +165,10 @@ func TestSendNoSocketReturnsErrorFast(t *testing.T) {
 	if err == nil {
 		t.Fatal("Send to a missing socket succeeded")
 	}
-	if took := time.Since(start); took > 50*time.Millisecond {
-		t.Fatalf("Send took %v to fail on a missing socket", took)
+	// Under the budget of 500ms, or the test cannot tell failing fast from
+	// waiting the budget out.
+	if took, bound := time.Since(start), timingtest.Below(t, 50*time.Millisecond, 500*time.Millisecond); took > bound {
+		t.Fatalf("Send took %v to fail on a missing socket, bound %v", took, bound)
 	}
 }
 

@@ -4,8 +4,16 @@ build:
 	CGO_ENABLED=0 go build -o bin/orangebox ./cmd/orangebox
 	CGO_ENABLED=0 go build -o bin/orangeboxd ./cmd/orangeboxd
 
+# go test stops a package after ten minutes unless told otherwise, and
+# internal/detect took nine under the race detector on a GitHub runner.
+TEST_TIMEOUT ?= 30m
+
+# The daemon is not built with the race detector, and some tests of
+# internal/detect check the time of the analysis against the daemon's
+# budgets only without it, so that package runs a second time without it.
 test:
-	go test -race ./...
+	go test -race -timeout $(TEST_TIMEOUT) ./...
+	go test -timeout $(TEST_TIMEOUT) ./internal/detect/
 
 # The directories of the module's packages, which is what go vet, the
 # linter and go test read. gofmt on "." would also walk gitignored scratch

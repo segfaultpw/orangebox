@@ -11,6 +11,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // ruleSeverity is the table of structural rules and their severities.
@@ -620,8 +622,8 @@ func FuzzParseShellAndStructural(f *testing.F) {
 		checkFindings(t, structural(orig(src), tokenScript(src, newRun(DefaultLimits()))))
 		s := ParseShell(src)
 		checkFindings(t, structural(orig(src), s))
-		if took := time.Since(start); took > time.Second {
-			t.Fatalf("took %v on %d bytes", took, len(src))
+		if took, bound := time.Since(start), timingtest.Scale(t, time.Second); took > bound {
+			t.Fatalf("took %v on %d bytes, bound %v", took, len(src), bound)
 		}
 	})
 }

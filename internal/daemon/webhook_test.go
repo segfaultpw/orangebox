@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/detect"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // hookServer records the requests a webhook receives and answers each
@@ -169,8 +170,8 @@ func TestWebhookRetriesThenGivesUpWithoutBlocking(t *testing.T) {
 	for i := range 3000 {
 		w.offer(hookAlert(uint64(100+i), "r", "s", detect.High), srv.URL, detect.High, 0)
 	}
-	if took := time.Since(start); took > 500*time.Millisecond {
-		t.Fatalf("offering 3000 alerts took %v", took)
+	if took, bound := time.Since(start), timingtest.Scale(t, 500*time.Millisecond); took > bound {
+		t.Fatalf("offering 3000 alerts took %v, bound %v", took, bound)
 	}
 	waitUntil(t, "the drop line", func() bool { return strings.Contains(w.logs.String(), "webhook queue is full") })
 	// Failures within 10 s share one line.
@@ -241,9 +242,10 @@ func TestWebhookTimeoutCoversTheWholeRequest(t *testing.T) {
 	w.offer(hookAlert(10, "r", "s", detect.High), srv.URL, detect.High, 0)
 	w.offer(hookAlert(11, "r", "s", detect.High), good.URL, detect.High, 0)
 	waitUntil(t, "the next alert", func() bool { return len(good.requests()) == 1 })
-	// The body would take minutes to reach the read limit.
-	if took := time.Since(start); took > 2*time.Second {
-		t.Fatalf("the next alert was sent after %v", took)
+	// The body would take minutes to reach the read limit; the client
+	// gives up on it at its timeout.
+	if took, bound := time.Since(start), timingtest.Plus(t, w.client.Timeout, 1800*time.Millisecond); took > bound {
+		t.Fatalf("the next alert was sent after %v, bound %v", took, bound)
 	}
 }
 

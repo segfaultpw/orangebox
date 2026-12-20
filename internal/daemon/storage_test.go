@@ -24,6 +24,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/seal"
 	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 	"github.com/segfaultpw/orangebox/internal/verify"
 )
 
@@ -306,8 +307,8 @@ func TestSpaceReadingNeverHoldsTheAck(t *testing.T) {
 		r.send("claude-code", big)
 		slowest = max(slowest, time.Since(start))
 	}
-	if slowest > 300*time.Millisecond {
-		t.Fatalf("the slowest ack took %v while the filesystem did not answer", slowest)
+	if bound := timingtest.Scale(t, 300*time.Millisecond); slowest > bound {
+		t.Fatalf("the slowest ack took %v while the filesystem did not answer, bound %v", slowest, bound)
 	}
 	if !strings.Contains(r.logs.String(), "free space") {
 		t.Fatalf("log = %q", r.logs.String())

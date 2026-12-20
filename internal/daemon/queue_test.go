@@ -15,6 +15,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
 	"github.com/segfaultpw/orangebox/internal/store"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 func queued(seq uint64, size int) observed {
@@ -178,14 +179,17 @@ func TestFullQueueSkipsAnalysisAndSaysSo(t *testing.T) {
 	var once sync.Once
 	t.Cleanup(func() { once.Do(func() { close(g.open) }) })
 	r := e.start(g)
+	// The observer never takes the events past the first, so the ack has
+	// nothing to wait for but the machine.
+	ackBudget := timingtest.Scale(t, 200*time.Millisecond)
 	send := func(session string) uint64 {
 		t.Helper()
 		start := time.Now()
-		if err := client.Send(r.cfg.IngestSocket(), "claude-code", bigHook(t, session, 20<<10), 200*time.Millisecond); err != nil {
+		if err := client.Send(r.cfg.IngestSocket(), "claude-code", bigHook(t, session, 20<<10), ackBudget); err != nil {
 			t.Fatalf("the ack waited: %v", err)
 		}
-		if took := time.Since(start); took > 200*time.Millisecond {
-			t.Fatalf("Send took %v", took)
+		if took := time.Since(start); took > ackBudget {
+			t.Fatalf("Send took %v, bound %v", took, ackBudget)
 		}
 		return lastOfKind(t, r.records(), entry.KindEvent).Body.Seq
 	}
@@ -298,12 +302,12 @@ func TestShutdownDoesNotWaitForAStuckObserver(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(shutdownDrain + 3*time.Second):
+	case <-time.After(timingtest.Plus(t, shutdownDrain, 3*time.Second)):
 		t.Fatal("the daemon did not stop")
 	}
 	r.done = true
-	if took := time.Since(start); took < shutdownDrain || took > shutdownDrain+1500*time.Millisecond {
-		t.Fatalf("stopping took %v, want about %v", took, shutdownDrain)
+	if took, bound := time.Since(start), timingtest.Plus(t, shutdownDrain, 1500*time.Millisecond); took < shutdownDrain || took > bound {
+		t.Fatalf("stopping took %v, want about %v and at most %v", took, shutdownDrain, bound)
 	}
 	recs := e.records()
 	n := len(recs)

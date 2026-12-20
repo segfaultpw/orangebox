@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // exported keeps only the exported fields of s, which the tests below
@@ -278,24 +280,44 @@ func hostileShell(size int) map[string]string {
 	}
 }
 
+// depthShells are the shapes of hostileShell whose cost grows faster than
+// their size: the parser's time grows with the depth of nesting, and with
+// the length of one pipeline, faster than linearly. Both are bounded, the
+// parser refuses nesting past 10,000 levels, so for these only the bound
+// of the time applies.
+var depthShells = map[string]bool{
+	"nested concatenated": true, "nested groups": true, "long pipeline": true, "nested names": true,
+	"nested read conditions": true, "nested read loops": true, "nested options": true, "nested defaults": true,
+}
+
 // TestParseShellIsBounded feeds ParseShell and structural hostile inputs
-// just under and well over maxParseBytes.
+// just under and well over maxParseBytes. The time of each shape whose
+// cost follows its size is compared with that of the same shape at a
+// quarter of the size.
 func TestParseShellIsBounded(t *testing.T) {
-	bound := 250 * time.Millisecond
-	if raceEnabled {
-		bound = 2500 * time.Millisecond
-	}
+	bound := raceBound(250 * time.Millisecond)
 	for _, size := range []int{maxParseBytes - 64, 1 << 20} {
-		for name, src := range hostileShell(size) {
+		large, small := hostileShell(size), hostileShell(size/4)
+		for name := range large {
 			t.Run(fmt.Sprintf("%s %d", name, size), func(t *testing.T) {
-				start := time.Now()
-				s := ParseShell(src)
-				fs := structural(orig(src), s)
-				took := time.Since(start)
-				t.Logf("%d bytes, parsed %v, %d pipelines, %d findings, took %v", len(src), s.Parsed, len(s.Pipelines), len(fs), took)
-				if took > bound {
-					t.Fatalf("took %v, bound %v", took, bound)
+				check := linearTo
+				if depthShells[name] {
+					check = within
 				}
+				check(t, size, bound, func(at int) time.Duration {
+					src := large[name]
+					if at != size {
+						src = small[name]
+					}
+					var s Script
+					var fs []Finding
+					took := timingtest.CPUTime(t, func() {
+						s = ParseShell(src)
+						fs = structural(orig(src), s)
+					})
+					t.Logf("%d bytes, parsed %v, %d pipelines, %d findings, took %v", len(src), s.Parsed, len(s.Pipelines), len(fs), took)
+					return took
+				})
 			})
 		}
 	}

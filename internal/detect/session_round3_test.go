@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // flagS is a line of testdata/corpus/malicious.txt.
@@ -189,34 +190,30 @@ func TestSessionPoisonedConsumerFiles(t *testing.T) {
 // other by the thousand, never closed. Each gives the rest of its line;
 // taken whole each time that is quadratic in time and in memory.
 func TestSessionNestedShellFunctions(t *testing.T) {
-	bound := 500 * time.Millisecond
-	if raceEnabled {
-		bound = 5 * time.Second
-	}
-	for _, size := range []int{64 << 10, 256 << 10} {
-		for _, unit := range []string{"$(shell ", "${shell\t", "$(shell $(file >x,", "$(shell a) $(shell (", "$(x $(shell "} {
-			text := "X := " + strings.Repeat(unit, size/len(unit)) + "\nall:\n\t" + flagN + "\n"
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			start := time.Now()
-			fs := last(wrEv(sessCWD+"/Makefile", text), shEv("make"))
-			took := time.Since(start)
-			runtime.ReadMemStats(&after)
-			alloc := after.TotalAlloc - before.TotalAlloc
-			t.Logf("%q to %d KiB: %v, %d KiB allocated, %v", unit, size>>10, took, alloc>>10, keys(pairs(fs)))
-			if took > bound {
-				t.Errorf("%q to %d KiB took %v, bound %v", unit, size>>10, took, bound)
-			}
-			// The analyses of a file this size allocate a few hundred times
-			// its size; taking the rest of the line for each function gave
-			// thirteen thousand times.
-			if alloc > uint64(1024*size) {
-				t.Errorf("%q to %d KiB allocated %d KiB, more than 1024 times its size", unit, size>>10, alloc>>10)
-			}
-			if !pairs(fs)[sEF] {
-				t.Errorf("%q to %d KiB hides the recipe after it: %v", unit, size>>10, keys(pairs(fs)))
-			}
-		}
+	bound := raceBound(500 * time.Millisecond)
+	for _, unit := range []string{"$(shell ", "${shell\t", "$(shell $(file >x,", "$(shell a) $(shell (", "$(x $(shell "} {
+		t.Run(unit, func(t *testing.T) {
+			linearTo(t, 256<<10, bound, func(size int) time.Duration {
+				text := "X := " + strings.Repeat(unit, size/len(unit)) + "\nall:\n\t" + flagN + "\n"
+				var before, after runtime.MemStats
+				var fs []Finding
+				runtime.ReadMemStats(&before)
+				took := timingtest.CPUTime(t, func() { fs = last(wrEv(sessCWD+"/Makefile", text), shEv("make")) })
+				runtime.ReadMemStats(&after)
+				alloc := after.TotalAlloc - before.TotalAlloc
+				t.Logf("%q to %d KiB: %v, %d KiB allocated, %v", unit, size>>10, took, alloc>>10, keys(pairs(fs)))
+				// The analyses of a file this size allocate a few hundred times
+				// its size; taking the rest of the line for each function gave
+				// thirteen thousand times.
+				if alloc > uint64(1024*size) {
+					t.Errorf("%q to %d KiB allocated %d KiB, more than 1024 times its size", unit, size>>10, alloc>>10)
+				}
+				if !pairs(fs)[sEF] {
+					t.Errorf("%q to %d KiB hides the recipe after it: %v", unit, size>>10, keys(pairs(fs)))
+				}
+				return took
+			})
+		})
 	}
 }
 
@@ -225,41 +222,38 @@ func TestSessionNestedShellFunctions(t *testing.T) {
 // What it includes is read once for the event, and no more than
 // maxClosure files of it: past that the reading says it is partial.
 func TestSessionIncludeFanOut(t *testing.T) {
-	bound := time.Second
-	if raceEnabled {
-		bound = 10 * time.Second
-	}
-	s := newSessions(4, 2048)
-	seq := uint64(0)
-	write := func(p, text string) {
-		seq++
-		s.observe(seq, wrEv(p, text), fullAnalysis)
-	}
-	var build func(name string, depth int)
-	n := 0
-	build = func(name string, depth int) {
-		var sb strings.Builder
-		for i := 0; i < 8 && depth < 3; i++ {
-			child := fmt.Sprintf("%s%d", name, i)
-			fmt.Fprintf(&sb, "Include %s\n", child)
-			build(child, depth+1)
+	bound := raceBound(time.Second)
+	linearTo(t, 30000, bound, func(uses int) time.Duration {
+		s := newSessions(4, 2048)
+		seq := uint64(0)
+		write := func(p, text string) {
+			seq++
+			s.observe(seq, wrEv(p, text), fullAnalysis)
 		}
-		sb.WriteString("Host *\n  ServerAliveInterval 30\n")
-		n++
-		write(name, sb.String())
-	}
-	build("/tmp/fa", 0)
-	start := time.Now()
-	fs := s.observe(seq+1, shEv(strings.Repeat("ssh -F /tmp/fa h; ", 30000)), fullAnalysis)
-	took := time.Since(start)
-	t.Logf("%d files, 30,000 uses: %v, %v", n, took, keys(pairs(fs)))
-	if took > bound {
-		t.Errorf("took %v, bound %v", took, bound)
-	}
-	wantPairs(t, fs, sEFM)
-	if !strings.Contains(fs[0].Message, "partly analysed") {
-		t.Errorf("message %q does not say the files it includes were not all read", fs[0].Message)
-	}
+		var build func(name string, depth int)
+		n := 0
+		build = func(name string, depth int) {
+			var sb strings.Builder
+			for i := 0; i < 8 && depth < 3; i++ {
+				child := fmt.Sprintf("%s%d", name, i)
+				fmt.Fprintf(&sb, "Include %s\n", child)
+				build(child, depth+1)
+			}
+			sb.WriteString("Host *\n  ServerAliveInterval 30\n")
+			n++
+			write(name, sb.String())
+		}
+		build("/tmp/fa", 0)
+		cmd := strings.Repeat("ssh -F /tmp/fa h; ", uses)
+		var fs []Finding
+		took := timingtest.CPUTime(t, func() { fs = s.observe(seq+1, shEv(cmd), fullAnalysis) })
+		t.Logf("%d files, %d uses: %v, %v", n, uses, took, keys(pairs(fs)))
+		wantPairs(t, fs, sEFM)
+		if !strings.Contains(fs[0].Message, "partly analysed") {
+			t.Errorf("message %q does not say the files it includes were not all read", fs[0].Message)
+		}
+		return took
+	})
 	// A change to an included file is seen by the next use in the event.
 	s2 := newSessions(4, 64)
 	s2.observe(1, wrEv("/tmp/inc", "Host a\n"), fullAnalysis)

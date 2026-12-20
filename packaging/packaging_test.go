@@ -6,6 +6,7 @@ package packaging
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -235,38 +236,138 @@ func TestUnitsDeclareRequiredSettings(t *testing.T) {
 	}
 }
 
+// verifyUnits runs systemd-analyze verify, with the extra arguments args
+// and the environment variables env, on the unit files paths. problems are
+// the lines of its output that are about them: those that name one of the
+// files, its unit, or a binary under bin. The units pull in units of the
+// machine, and verify reports what it finds wrong with those too, such as
+// an option a newer systemd removed; those lines are others, and logged.
+// A failing exit is a problem of its own when no line says what failed,
+// so that it cannot pass unexplained.
+func verifyUnits(t *testing.T, analyze, bin string, args, env, paths []string) (problems, others []string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), analyze, slices.Concat(args, []string{"verify", "--man=no"}, paths)...)
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	var ee *exec.ExitError
+	if err != nil && !errors.As(err, &ee) {
+		t.Fatalf("run systemd-analyze: %v", err)
+	}
+	ours := func(line string) bool {
+		if strings.Contains(line, bin+"/") {
+			return true
+		}
+		for _, p := range paths {
+			if strings.Contains(line, p) || strings.HasPrefix(line, filepath.Base(p)+":") {
+				return true
+			}
+		}
+		return false
+	}
+	for line := range strings.Lines(string(out)) {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "":
+		case ours(line):
+			problems = append(problems, line)
+		default:
+			others = append(others, line)
+		}
+	}
+	if len(others) > 0 {
+		t.Logf("systemd-analyze on other units of this machine, not ours:\n%s", strings.Join(others, "\n"))
+	}
+	if err != nil && len(problems) == 0 && len(others) == 0 {
+		problems = append(problems, "systemd-analyze: "+err.Error())
+	}
+	return problems, others
+}
+
+// TestUnitsPassSystemdAnalyze runs systemd-analyze verify on the units, and
+// on copies broken on purpose to show that a problem of ours is caught
+// while one of another unit of the machine is not taken for ours.
 func TestUnitsPassSystemdAnalyze(t *testing.T) {
 	analyze, err := exec.LookPath("systemd-analyze")
 	if err != nil {
 		t.Skip("systemd-analyze is not installed")
 	}
 	bin := buildBinaries(t)
-	// verify reports an ExecStart binary that does not exist, so the units
-	// are checked as copies that point at freshly built binaries.
-	dir := t.TempDir()
-	copyUnit := func(name string) string {
-		data := strings.ReplaceAll(string(readFile(t, filepath.Join("systemd", name))), "/usr/bin/", bin+"/")
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-	var system, user []string
-	for _, u := range systemUnits {
-		system = append(system, copyUnit(u))
-	}
-	for _, u := range userUnits {
-		user = append(user, copyUnit(u))
-	}
-	for _, args := range [][]string{
-		append([]string{"verify", "--man=no"}, system...),
-		append([]string{"--user", "verify", "--man=no"}, user...),
+	// A unit of the machine's own that the verify of ours pulls in, with an
+	// option systemd has removed, as the CI runner's units have.
+	foreign := t.TempDir()
+	writeFile(t, filepath.Join(foreign, "obx-test-foreign.service"), "[Unit]\nDescription=a unit of the machine\n\n[Service]\nExecStart=/bin/true\nCPUAccounting=yes\n")
+	for _, c := range []struct {
+		name string
+		// edit changes the copy of orangeboxd.service.
+		edit func(string) string
+		env  []string
+		// want is a text one of the problems must hold; empty for none.
+		want string
+		// other is a text one of the lines about other units must hold.
+		other string
+	}{
+		{name: "as shipped", edit: func(s string) string { return s }},
+		{
+			name: "a warning of another unit",
+			edit: func(s string) string {
+				return strings.Replace(s, "[Unit]\n", "[Unit]\nWants=obx-test-foreign.service\n", 1)
+			},
+			// The trailing colon keeps the default search path after it.
+			env:   []string{"SYSTEMD_UNIT_PATH=" + foreign + ":"},
+			other: "obx-test-foreign.service:6: Support for option CPUAccounting= has been removed",
+		},
+		{
+			name: "an unknown option",
+			edit: func(s string) string { return strings.Replace(s, "[Service]\n", "[Service]\nNoSuchOption=yes\n", 1) },
+			want: "NoSuchOption",
+		},
+		{
+			name: "a missing binary",
+			edit: func(s string) string {
+				return strings.Replace(s, "ExecStart="+bin+"/orangeboxd", "ExecStart="+bin+"/absent", 1)
+			},
+			want: "is not executable",
+		},
 	} {
-		out, err := exec.CommandContext(t.Context(), analyze, args...).CombinedOutput()
-		if err != nil || len(bytes.TrimSpace(out)) > 0 {
-			t.Errorf("systemd-analyze %s: err=%v\n%s", strings.Join(args, " "), err, out)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			// verify reports an ExecStart binary that does not exist, so the
+			// units are checked as copies that point at freshly built binaries.
+			dir := t.TempDir()
+			copyUnit := func(name string) string {
+				data := strings.ReplaceAll(string(readFile(t, filepath.Join("systemd", name))), "/usr/bin/", bin+"/")
+				if name == "orangeboxd.service" {
+					edited := c.edit(data)
+					if c.name != "as shipped" && edited == data {
+						t.Fatalf("test setup: the edit changed nothing in %s", name)
+					}
+					data = edited
+				}
+				path := filepath.Join(dir, name)
+				writeFile(t, path, data)
+				return path
+			}
+			var system, user []string
+			for _, u := range systemUnits {
+				system = append(system, copyUnit(u))
+			}
+			for _, u := range userUnits {
+				user = append(user, copyUnit(u))
+			}
+			problems, others := verifyUnits(t, analyze, bin, nil, c.env, system)
+			if c.want == "" {
+				userProblems, userOthers := verifyUnits(t, analyze, bin, []string{"--user"}, c.env, user)
+				problems, others = append(problems, userProblems...), append(others, userOthers...)
+			}
+			if c.other != "" && !slices.ContainsFunc(others, func(o string) bool { return strings.Contains(o, c.other) }) {
+				t.Errorf("test setup: systemd-analyze said nothing of the other unit; its lines on other units: %q", others)
+			}
+			switch {
+			case c.want == "" && len(problems) > 0:
+				t.Errorf("systemd-analyze verify reports on our units:\n%s", strings.Join(problems, "\n"))
+			case c.want != "" && !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, c.want) }):
+				t.Errorf("systemd-analyze verify does not report %q on a broken unit; it reported %q", c.want, problems)
+			}
+		})
 	}
 }
 

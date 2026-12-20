@@ -12,6 +12,7 @@ import (
 
 	"github.com/segfaultpw/orangebox/internal/adapter/claudecode"
 	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // Contents and names the session tests share.
@@ -1408,27 +1409,37 @@ func sessionShapes(size int) map[string]string {
 }
 
 // TestSessionIsLinear gives observe hostile events of 256 KiB and 1 MiB,
-// each built to make it record, look up or analyse as much as it can.
+// each built to make it record, look up or analyse as much as it can, and
+// compares the time of each with that of the same shape at a quarter of
+// the size.
 func TestSessionIsLinear(t *testing.T) {
-	bound := 500 * time.Millisecond
-	if raceEnabled {
-		bound = 5 * time.Second
-	}
+	bound := raceBound(500 * time.Millisecond)
 	for _, size := range []int{256 << 10, 1 << 20} {
-		for name, cmd := range sessionShapes(size) {
+		large, small := sessionShapes(size), sessionShapes(size/4)
+		for name := range large {
 			if !sampled(name, size > 256<<10) {
 				continue
 			}
 			t.Run(fmt.Sprintf("%s %d", name, size), func(t *testing.T) {
-				s := newSessions(256, 2048)
-				s.observe(1, wrEv(sessCWD+"/deploy.sh", flagged), fullAnalysis)
-				start := time.Now()
-				fs := s.observe(2, shEv(cmd), fullAnalysis)
-				took := time.Since(start)
-				t.Logf("%d bytes, %d findings, took %v", len(cmd), len(fs), took)
-				if took > bound {
-					t.Fatalf("took %v, bound %v", took, bound)
+				// Each append to a file costs time that grows with the text the
+				// file has so far, up to maxFileText: for these two shapes only
+				// the bound of the time applies.
+				check := linearTo
+				if name == "appends" || name == "appends and runs" {
+					check = within
 				}
+				check(t, size, bound, func(at int) time.Duration {
+					cmd := large[name]
+					if at != size {
+						cmd = small[name]
+					}
+					s := newSessions(256, 2048)
+					s.observe(1, wrEv(sessCWD+"/deploy.sh", flagged), fullAnalysis)
+					var fs []Finding
+					took := timingtest.CPUTime(t, func() { fs = s.observe(2, shEv(cmd), fullAnalysis) })
+					t.Logf("%d bytes, %d findings, took %v", len(cmd), len(fs), took)
+					return took
+				})
 			})
 		}
 	}
@@ -1468,23 +1479,27 @@ func TestSessionIsLinear(t *testing.T) {
 		"includes":           {sessCWD + "/Makefile", "include a b c d *.mk e/*.mk\n", "make"},
 		"mixed formats":      {"/tmp/x.txt", "Host a\nall:\n\tid\n* * * * * id\nRUN id\n[Unit]\nExecStart=id\n", "ssh -F /tmp/x.txt h; make -f /tmp/x.txt; crontab /tmp/x.txt"},
 	}
+	// The write of text and the command that has a consumer read it.
+	writeAndUse := func(t *testing.T, c [3]string, text string) time.Duration {
+		s := newSessions(256, 2048)
+		s.observe(1, wrEv(sessCWD+"/deploy.sh", flagged), fullAnalysis)
+		var fs []Finding
+		took := timingtest.CPUTime(t, func() {
+			s.observe(2, wrEv(c[0], text), fullAnalysis)
+			fs = s.observe(3, shEv(c[2]), fullAnalysis)
+		})
+		t.Logf("%d bytes, %v, took %v", len(text), keys(pairs(fs)), took)
+		return took
+	}
 	for _, size := range []int{60 << 10, 1 << 20} {
 		for name, c := range contents {
 			if !sampled(name, size > 60<<10) {
 				continue
 			}
 			t.Run(fmt.Sprintf("content %s %d", name, size), func(t *testing.T) {
-				s := newSessions(256, 2048)
-				s.observe(1, wrEv(sessCWD+"/deploy.sh", flagged), fullAnalysis)
-				text := strings.Repeat(c[1], size/len(c[1]))
-				start := time.Now()
-				s.observe(2, wrEv(c[0], text), fullAnalysis)
-				fs := s.observe(3, shEv(c[2]), fullAnalysis)
-				took := time.Since(start)
-				t.Logf("%d bytes, %v, took %v", len(text), keys(pairs(fs)), took)
-				if took > bound {
-					t.Fatalf("took %v, bound %v", took, bound)
-				}
+				linearTo(t, size, bound, func(at int) time.Duration {
+					return writeAndUse(t, c, strings.Repeat(c[1], at/len(c[1])))
+				})
 			})
 		}
 	}
@@ -1504,17 +1519,9 @@ func TestSessionIsLinear(t *testing.T) {
 			continue
 		}
 		t.Run("content "+name+" 250000", func(t *testing.T) {
-			s := newSessions(256, 2048)
-			s.observe(1, wrEv(sessCWD+"/deploy.sh", flagged), fullAnalysis)
-			text := strings.Repeat(c[1], 250_000/len(c[1]))
-			start := time.Now()
-			s.observe(2, wrEv(c[0], text), fullAnalysis)
-			fs := s.observe(3, shEv(c[2]), fullAnalysis)
-			took := time.Since(start)
-			t.Logf("%d bytes, %v, took %v", len(text), keys(pairs(fs)), took)
-			if took > bound {
-				t.Fatalf("took %v, bound %v", took, bound)
-			}
+			linearTo(t, 250_000, bound, func(at int) time.Duration {
+				return writeAndUse(t, c, strings.Repeat(c[1], at/len(c[1])))
+			})
 		})
 	}
 	// A program text of quotes that never close, each escaped: a scan for
@@ -1526,14 +1533,15 @@ func TestSessionIsLinear(t *testing.T) {
 					continue
 				}
 				t.Run(fmt.Sprintf("quotes %q %s %d", unit, path, size), func(t *testing.T) {
-					s := newSessions(256, 2048)
-					text := strings.Repeat(unit, size/len(unit))
-					start := time.Now()
-					s.observe(1, wrEv(sessCWD+"/"+path, text), fullAnalysis)
-					s.observe(2, shEv("python3 "+path+"; ruby "+path+"; python3 -c \""+strings.ReplaceAll(text[:min(len(text), 8<<10)], "\"", "")+"\""), fullAnalysis)
-					if took := time.Since(start); took > bound {
-						t.Fatalf("took %v, bound %v", took, bound)
-					}
+					linearTo(t, size, bound, func(at int) time.Duration {
+						s := newSessions(256, 2048)
+						text := strings.Repeat(unit, at/len(unit))
+						cmd := "python3 " + path + "; ruby " + path + "; python3 -c \"" + strings.ReplaceAll(text[:min(len(text), 8<<10)], "\"", "") + "\""
+						return timingtest.CPUTime(t, func() {
+							s.observe(1, wrEv(sessCWD+"/"+path, text), fullAnalysis)
+							s.observe(2, shEv(cmd), fullAnalysis)
+						})
+					})
 				})
 			}
 		}
@@ -1548,41 +1556,44 @@ func TestSessionIsLinear(t *testing.T) {
 		"dockerfile": {sessCWD + "/Dockerfile", "RUN apk add --no-cache git && \\\n    npm ci\nCOPY . .\n", "docker build ."},
 	} {
 		t.Run("consumer file "+name, func(t *testing.T) {
-			s := newSessions(256, 2048)
-			text := strings.Repeat(c[1], (1<<20)/len(c[1]))
-			start := time.Now()
-			s.observe(1, wrEv(c[0], text), fullAnalysis)
-			wrote := time.Since(start)
-			fs := s.observe(2, shEv(c[2]), fullAnalysis)
-			took := time.Since(start)
-			t.Logf("1 MiB: write %v, use %v, %v", wrote, took-wrote, keys(pairs(fs)))
-			if took > 2*bound {
-				t.Fatalf("took %v, bound %v", took, 2*bound)
-			}
+			linearTo(t, 1<<20, 2*bound, func(at int) time.Duration {
+				s := newSessions(256, 2048)
+				text := strings.Repeat(c[1], at/len(c[1]))
+				var wrote, used time.Duration
+				var fs []Finding
+				took := timingtest.CPUTime(t, func() {
+					start := time.Now()
+					s.observe(1, wrEv(c[0], text), fullAnalysis)
+					wrote = time.Since(start)
+					fs = s.observe(2, shEv(c[2]), fullAnalysis)
+					used = time.Since(start) - wrote
+				})
+				t.Logf("%d bytes: %v, of which on the clock the write %v and the use %v, %v", len(text), took, wrote, used, keys(pairs(fs)))
+				return took
+			})
 		})
 	}
+	// Edits of a file, as many as the event holds.
 	t.Run("edits", func(t *testing.T) {
-		s := newSessions(256, 2048)
-		s.observe(1, wrEv(sessCWD+"/e.sh", strings.Repeat("echo line\n", 6000)), fullAnalysis)
-		var pairs []string
-		for i := 0; i < 20000; i++ {
-			pairs = append(pairs, fmt.Sprintf("old %d", i), fmt.Sprintf("echo new %d", i))
-		}
-		start := time.Now()
-		s.observe(2, meEv(sessCWD+"/e.sh", pairs...), fullAnalysis)
-		s.observe(3, shEv("sh e.sh"), fullAnalysis)
-		if took := time.Since(start); took > bound {
-			t.Fatalf("took %v, bound %v", took, bound)
-		}
+		linearTo(t, 20000, bound, func(edits int) time.Duration {
+			s := newSessions(256, 2048)
+			s.observe(1, wrEv(sessCWD+"/e.sh", strings.Repeat("echo line\n", 6000)), fullAnalysis)
+			var pairs []string
+			for i := 0; i < edits; i++ {
+				pairs = append(pairs, fmt.Sprintf("old %d", i), fmt.Sprintf("echo new %d", i))
+			}
+			return timingtest.CPUTime(t, func() {
+				s.observe(2, meEv(sessCWD+"/e.sh", pairs...), fullAnalysis)
+				s.observe(3, shEv("sh e.sh"), fullAnalysis)
+			})
+		})
 	})
 	t.Run("written content", func(t *testing.T) {
-		s := newSessions(256, 2048)
-		content := strings.Repeat(revShell+"\n", (1<<20)/len(revShell))
-		start := time.Now()
-		s.observe(1, wrEv(sessCWD+"/big.sh", content), fullAnalysis)
-		if took := time.Since(start); took > bound {
-			t.Fatalf("took %v, bound %v", took, bound)
-		}
+		linearTo(t, 1<<20, bound, func(at int) time.Duration {
+			s := newSessions(256, 2048)
+			content := strings.Repeat(revShell+"\n", at/len(revShell))
+			return timingtest.CPUTime(t, func() { s.observe(1, wrEv(sessCWD+"/big.sh", content), fullAnalysis) })
+		})
 	})
 }
 
@@ -2057,62 +2068,106 @@ func TestSessionConsumerFilesNeverPanic(t *testing.T) {
 // TestSessionTimings: the costs the review asked to be measured. A file
 // of 1 MiB written and run; one file appended to ten thousand times, in
 // one event and in as many; ten thousand files written by one command.
+//
+// Each is timed at its size and at a quarter of it, in a session of its
+// own, with the bound it had at its size as the backstop.
 func TestSessionTimings(t *testing.T) {
-	bound := 500 * time.Millisecond
-	if raceEnabled {
-		bound = 5 * time.Second
-	}
-	timed := func(name string, limit time.Duration, f func()) {
-		start := time.Now()
-		f()
-		took := time.Since(start)
-		t.Logf("%s: %v", name, took)
-		if took > limit {
-			t.Errorf("%s took %v, bound %v", name, took, limit)
-		}
-	}
-	s := newSessions(256, 2048)
-	big := strings.Repeat(revShell+"\n", (1<<20)/len(revShell))
-	timed("1 MiB write", bound, func() { s.observe(1, wrEv(sessCWD+"/big.sh", big), fullAnalysis) })
-	timed("run of it", bound, func() { wantPairs(t, s.observe(2, shEv("bash big.sh"), fullAnalysis), sEF) })
+	bound := raceBound(500 * time.Millisecond)
+	big := func(size int) string { return strings.Repeat(revShell+"\n", size/len(revShell)) }
+	t.Run("1 MiB write", func(t *testing.T) {
+		linearTo(t, 1<<20, bound, func(size int) time.Duration {
+			s := newSessions(256, 2048)
+			text := big(size)
+			return timingtest.CPUTime(t, func() { s.observe(1, wrEv(sessCWD+"/big.sh", text), fullAnalysis) })
+		})
+	})
+	t.Run("run of it", func(t *testing.T) {
+		linearTo(t, 1<<20, bound, func(size int) time.Duration {
+			s := newSessions(256, 2048)
+			s.observe(1, wrEv(sessCWD+"/big.sh", big(size)), fullAnalysis)
+			return timingtest.CPUTime(t, func() { wantPairs(t, s.observe(2, shEv("bash big.sh"), fullAnalysis), sEF) })
+		})
+	})
 
-	var sb strings.Builder
 	chunk := strings.Repeat("x", 80)
-	for i := 0; i < 10000; i++ {
-		fmt.Fprintf(&sb, "echo 'echo %s %d' >> /tmp/log.sh\n", chunk, i)
+	appends := func(n int) string {
+		var sb strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&sb, "echo 'echo %s %d' >> /tmp/log.sh\n", chunk, i)
+		}
+		return sb.String()
 	}
-	timed("10,000 appends of 100 bytes in one event", bound, func() { s.observe(3, shEv(sb.String()), fullAnalysis) })
-	timed("run of it", bound, func() { s.observe(4, shEv("sh /tmp/log.sh"), fullAnalysis) })
+	t.Run("10,000 appends of 100 bytes in one event", func(t *testing.T) {
+		linearTo(t, 10000, bound, func(n int) time.Duration {
+			s := newSessions(256, 2048)
+			cmd := appends(n)
+			return timingtest.CPUTime(t, func() { s.observe(1, shEv(cmd), fullAnalysis) })
+		})
+	})
+	t.Run("run of the appended file", func(t *testing.T) {
+		linearTo(t, 10000, bound, func(n int) time.Duration {
+			s := newSessions(256, 2048)
+			s.observe(1, shEv(appends(n)), fullAnalysis)
+			return timingtest.CPUTime(t, func() { s.observe(2, shEv("sh /tmp/log.sh"), fullAnalysis) })
+		})
+	})
 	// One append an event: the text is re-read only when the file is used,
-	// and is not kept past maxFileText.
-	seq := uint64(10)
+	// and is not kept past maxFileText. Each append copies the text the
+	// file has so far, and each run reads it, so the time of these grows
+	// faster than the number of events up to that size: only the bound of
+	// the time applies.
 	events, runs := 10000, 200
 	if raceEnabled {
 		events, runs = 300, 40
 	}
-	timed("appends of 100 bytes, one an event", 20*bound, func() {
-		for i := 0; i < events; i++ {
-			seq++
-			s.observe(seq, shEv(fmt.Sprintf("echo 'echo %s %d' >> /tmp/each.sh", chunk, i)), fullAnalysis)
-		}
+	t.Run("appends of 100 bytes, one an event", func(t *testing.T) {
+		within(t, events, 20*bound, func(n int) time.Duration {
+			s := newSessions(256, 2048)
+			return timingtest.CPUTime(t, func() {
+				for i := 0; i < n; i++ {
+					s.observe(uint64(i+1), shEv(fmt.Sprintf("echo 'echo %s %d' >> /tmp/each.sh", chunk, i)), fullAnalysis)
+				}
+			})
+		})
 	})
-	timed("the same with a run after each of 200", 20*bound, func() {
-		for i := 0; i < runs; i++ {
-			seq += 2
-			s.observe(seq-1, shEv(fmt.Sprintf("echo 'echo %s %d' >> /tmp/run.sh", chunk, i)), fullAnalysis)
-			s.observe(seq, shEv("sh /tmp/run.sh"), fullAnalysis)
-		}
+	t.Run("the same with a run after each of 200", func(t *testing.T) {
+		within(t, runs, 20*bound, func(n int) time.Duration {
+			s := newSessions(256, 2048)
+			return timingtest.CPUTime(t, func() {
+				for i := 0; i < n; i++ {
+					seq := uint64(2*i + 2)
+					s.observe(seq-1, shEv(fmt.Sprintf("echo 'echo %s %d' >> /tmp/run.sh", chunk, i)), fullAnalysis)
+					s.observe(seq, shEv("sh /tmp/run.sh"), fullAnalysis)
+				}
+			})
+		})
 	})
-	sb.Reset()
-	for i := 0; i < 10000; i++ {
-		fmt.Fprintf(&sb, "echo 'echo %d' > /tmp/q%d; ", i, i)
+	writes := func(n int) string {
+		var sb strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&sb, "echo 'echo %d' > /tmp/q%d; ", i, i)
+		}
+		return sb.String()
 	}
-	timed("10,000 written paths", bound, func() { s.observe(seq+1, shEv(sb.String()), fullAnalysis) })
-	sb.Reset()
-	for i := 0; i < 10000; i++ {
-		fmt.Fprintf(&sb, "bash /tmp/q%d; ", i)
-	}
-	timed("10,000 runs", bound, func() { s.observe(seq+2, shEv(sb.String()), fullAnalysis) })
+	t.Run("10,000 written paths", func(t *testing.T) {
+		linearTo(t, 10000, bound, func(n int) time.Duration {
+			s := newSessions(256, 2048)
+			cmd := writes(n)
+			return timingtest.CPUTime(t, func() { s.observe(1, shEv(cmd), fullAnalysis) })
+		})
+	})
+	t.Run("10,000 runs", func(t *testing.T) {
+		linearTo(t, 10000, bound, func(n int) time.Duration {
+			s := newSessions(256, 2048)
+			s.observe(1, shEv(writes(n)), fullAnalysis)
+			var sb strings.Builder
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&sb, "bash /tmp/q%d; ", i)
+			}
+			cmd := sb.String()
+			return timingtest.CPUTime(t, func() { s.observe(2, shEv(cmd), fullAnalysis) })
+		})
+	})
 }
 
 // checkSessionFindings asserts what must hold for the findings of any
@@ -2277,8 +2332,8 @@ func FuzzSession(f *testing.F) {
 	f.Fuzz(func(t *testing.T, path, content, cmd string) {
 		start := time.Now()
 		driveSession(t, path, content, cmd, false)
-		if took := time.Since(start); took > 5*time.Second {
-			t.Fatalf("took %v on %d bytes", took, len(path)+len(content)+len(cmd))
+		if took, bound := time.Since(start), timingtest.Scale(t, 5*time.Second); took > bound {
+			t.Fatalf("took %v on %d bytes, bound %v", took, len(path)+len(content)+len(cmd), bound)
 		}
 	})
 }
