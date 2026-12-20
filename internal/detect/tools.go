@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/segfaultpw/orangebox/internal/event"
@@ -177,25 +178,50 @@ func shellFindings(cmd string, ind *indicators, raw bool, out *[]Finding) {
 }
 
 // mergeFindings adds more to fs, keeping one finding per rule and layer,
-// the most severe.
+// the most severe. It is also how the findings of the session rules, as
+// more, join those of the rules that read one event, so that an event
+// does not carry two findings that say the same thing: a session finding,
+// which has Related set, stands for the same thing as a finding of its
+// rule on any layer, and executes-downloaded-file as download-and-execute.
+// The more severe of the two is kept, and on a tie the one of fs, with
+// the Related of the other added.
 func mergeFindings(fs, more []Finding) []Finding {
 	type key struct {
 		rule  string
 		layer int
 	}
 	at := map[key]int{}
+	byRule := map[string]int{}
 	for i, f := range fs {
 		at[key{f.Rule, f.Layer}] = i
+		if j, ok := byRule[f.Rule]; !ok || f.Severity > fs[j].Severity {
+			byRule[f.Rule] = i
+		}
 	}
 	for _, f := range more {
 		k := key{f.Rule, f.Layer}
-		if i, ok := at[k]; ok {
+		i, ok := at[k]
+		if !ok && len(f.Related) > 0 {
+			rule := f.Rule
+			if rule == ruleExecutesDownloadedFile {
+				rule = ruleDownloadAndExecute
+			}
+			i, ok = byRule[rule]
+		}
+		if ok {
+			related := fs[i].Related
 			if f.Severity > fs[i].Severity {
 				fs[i] = f
+			}
+			for _, r := range append(append([]uint64(nil), related...), f.Related...) {
+				if !slices.Contains(fs[i].Related, r) {
+					fs[i].Related = append(fs[i].Related, r)
+				}
 			}
 			continue
 		}
 		at[k] = len(fs)
+		byRule[f.Rule] = len(fs)
 		fs = append(fs, f)
 	}
 	return fs

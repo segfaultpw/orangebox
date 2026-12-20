@@ -427,8 +427,9 @@ func (cs *catState) join(j scopeJoin) {
 // list, run in base: a literal absolute or ~ argument sets it, and a
 // relative one is joined to base. From an unknown base that leaves the
 // relative path itself, the known end of the directory, until .. takes it
-// back out; from a home directory .. leaves it. An expansion or "-" makes
-// the directory unknown, as does a path longer than any the rules read.
+// back out; from a home directory .. leaves it, see dirPath. An expansion
+// or "-" makes the directory unknown, as does a path longer than any the
+// rules read.
 func (cs *catState) chdir(v *view, base string) string {
 	_, ops := scanArgs(v.c.Args, optSpec{})
 	var c string
@@ -437,25 +438,42 @@ func (cs *catState) chdir(v *view, base string) string {
 		return "~"
 	case ops[0] == "" || ops[0] == "-" || strings.ContainsAny(ops[0], "$`"):
 		return ""
-	case ops[0][0] == '/' || ops[0][0] == '~':
-		c = canonical(ops[0])
+	case ops[0][0] == '/':
+		c = dirPath(ops[0])
+	case ops[0][0] == '~':
+		// ~NAME is the home of NAME, a home like any other.
+		rest := ops[0][1:]
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			rest = rest[slash:]
+		} else {
+			rest = ""
+		}
+		c = dirPath("/home/u" + rest)
 	case base == "" || base[0] != '/' && base[0] != '~':
 		c = path.Join(base, ops[0])
 		if c == "." || c == ".." || strings.HasPrefix(c, "../") {
 			return ""
 		}
 	case base[0] == '~':
-		// The home directory is resolved before the path is joined: from
-		// it one .. leads to /home and two to the root. Where the home is
-		// cannot be known, and this is where one usually is.
-		c = canonical(path.Join("/home/u"+base[1:], ops[0]))
+		c = dirPath(path.Join("/home/u"+base[1:], ops[0]))
 	default:
-		c = canonical(path.Join(base, ops[0]))
+		c = dirPath(path.Join(base, ops[0]))
 	}
 	if len(c) > maxPathLen {
 		return ""
 	}
 	return c
+}
+
+// dirPath is the form a working directory is kept in: canonical, where
+// ~ stands for a home under /home, whose name is not known, so that from
+// it one .. leads to /home and two to the root. /root is root's home, but
+// it is kept as the absolute path it is: one .. from it is the root.
+func dirPath(p string) string {
+	if c := cleanPath(p); c == "/root" || strings.HasPrefix(c, "/root/") {
+		return c
+	}
+	return canonical(p)
 }
 
 // resolve reads a relative path against the directory the pipeline is

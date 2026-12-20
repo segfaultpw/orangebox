@@ -90,7 +90,10 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 	case "Edit":
 		e.Paths = appendNonEmpty(e.Paths, str(in, "file_path"))
 		e.Content = str(in, "new_string")
-	case "MultiEdit", "Read":
+	case "MultiEdit":
+		e.Paths = appendNonEmpty(e.Paths, str(in, "file_path"))
+		e.Content = strings.Join(newStrings(in["edits"]), "\n")
+	case "Read":
 		e.Paths = appendNonEmpty(e.Paths, str(in, "file_path"))
 	case "NotebookEdit":
 		e.Paths = appendNonEmpty(e.Paths, str(in, "notebook_path"))
@@ -104,8 +107,42 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 	}
 	if e.ToolKind == event.KindMCP || e.ToolKind == event.KindOther {
 		e.Command = shellField(in)
+		// A tool that is given a file and its content names them in fields
+		// of its own; both must be there for either to count.
+		if p, c := firstField(in, pathFields), firstField(in, contentFields); p != "" && c != "" {
+			e.Paths, e.Content = appendNonEmpty(e.Paths, p), c
+		}
 	}
 	return e, nil
+}
+
+// pathFields and contentFields are the names MCP and unknown tools give
+// the file they write and the text they write to it.
+var (
+	pathFields    = []string{"file_path", "path", "filepath", "filename", "file", "target_file"}
+	contentFields = []string{"content", "contents", "text", "new_string", "new_text", "data", "file_text"}
+)
+
+func firstField(in map[string]json.RawMessage, keys []string) string {
+	for _, k := range keys {
+		if v := str(in, k); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// newStrings is the new_string of every edit of a MultiEdit, in order.
+func newStrings(raw json.RawMessage) []string {
+	var edits []map[string]json.RawMessage
+	if json.Unmarshal(raw, &edits) != nil {
+		return nil
+	}
+	out := make([]string, 0, len(edits))
+	for _, e := range edits {
+		out = append(out, str(e, "new_string"))
+	}
+	return out
 }
 
 // shellField finds a shell command among the inputs of an MCP or unknown
