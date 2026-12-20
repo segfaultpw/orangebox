@@ -270,10 +270,7 @@ func (a *analysis) run(ev event.Event) {
 	if engineHook != nil {
 		engineHook("event")
 	}
-	e := a.e
 	switch ev.Event {
-	case event.SessionEnd:
-		e.sess.end(ev.Harness, ev.SessionID)
 	case event.ToolPre:
 		a.toolPre(ev)
 	case event.Prompt:

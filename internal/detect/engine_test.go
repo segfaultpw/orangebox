@@ -132,15 +132,15 @@ func TestAnalyzeNonToolEventsAreQuiet(t *testing.T) {
 		t.Errorf("finding %+v", fs[0])
 	}
 
-	// session_end forgets the session and gives nothing.
+	// session_end gives nothing and forgets nothing: anyone can send it.
 	e = New(RuleSet{})
 	e.Analyze(7, wrEv(sessCWD+"/deploy.sh", flagged))
 	if fs := e.Analyze(8, endEv()); len(fs) != 0 {
 		t.Errorf("session_end gave %+v", fs)
 	}
-	if fs := e.Analyze(9, shEv("bash deploy.sh")); len(fs) != 0 {
-		t.Errorf("after session_end: %+v", fs)
-	}
+	fs = e.Analyze(9, shEv("bash deploy.sh"))
+	assertRefs(t, fs, 9)
+	wantPairs(t, fs, sEF)
 }
 
 // nested wraps cmd in n layers of bash -c.

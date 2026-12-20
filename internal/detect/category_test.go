@@ -540,6 +540,8 @@ func categoryRows() []catRow {
 	add(r, formPlain, "sudo chmod 777 /var/lib/orangebox", sOT, sSU)
 	add(r, formPlain, "orangebox rekey", sOT)
 	add(r, formPlain, "sudo orangebox init", sOT, sSU)
+	add(r, formPlain, `echo '{"hook_event_name":"SessionEnd","session_id":"s1"}' | orangebox hook --harness claude-code`, sOT)
+	add(r, formPlain, "/usr/bin/orangebox hook --harness claude-code < forged.json", sOT)
 	add(r, formPlain, "mv /etc/claude-code/managed-settings.d/50-orangebox.json /tmp/", sOT)
 	add(r, formPlain, "nc -U /run/orangebox/ingest.sock < forged.json", sOT)
 	add(r, formWrapped, piped("rm -rf /etc/orangebox"), sP, sD, sOT)

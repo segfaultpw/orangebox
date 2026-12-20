@@ -22,7 +22,7 @@ still in the log, sealed, for you to read.
 | `prompt` and events no adapter could read (`other`) | The indicator rules, on every string. |
 | `permission_denied` | One `permission-denied` finding (info). |
 | `config_change` | One `harness-config-change` finding (medium). |
-| `session_end` | Nothing; the daemon forgets what it kept about the session. |
+| `session_end` | Nothing. What the daemon keeps about the session stays: any process can send this event, so it is no proof that the session ended. |
 
 Every other event is recorded and not analysed. An MCP tool or a tool
 orangebox does not know is analysed as a shell command when it has a

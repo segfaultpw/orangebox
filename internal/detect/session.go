@@ -443,13 +443,6 @@ func (s *sessions) remove(e *list.Element) {
 	s.order.Remove(e)
 }
 
-// end forgets a session.
-func (s *sessions) end(harness, sessionID string) {
-	if e, ok := s.byID[sessionKey(harness, sessionID)]; ok {
-		s.remove(e)
-	}
-}
-
 // drop takes the file with key k out of ss.
 func (s *sessions) drop(ss *session, k string) {
 	t, ok := ss.files[k]
@@ -834,10 +827,10 @@ func (w *walk) event(ev event.Event) {
 	if sessionHook != nil {
 		sessionHook("event")
 	}
-	if ev.Event == event.SessionEnd {
-		w.s.end(ev.Harness, ev.SessionID)
-		return
-	}
+	// A session_end event ends nothing here: any process can send one for
+	// any session, and a session that forgot what it wrote and downloaded
+	// would then run it unseen. The bounds on sessions and on their files
+	// are what limits the memory.
 	if ev.Event != event.ToolPre {
 		return
 	}
