@@ -99,17 +99,25 @@ itself on record, sealed with a key its author never saw. When it does not
   chain, and it cannot compute a tag, so it cannot name a chain other than
   the one the log is in. A rekey entry to a key of its own making leaves
   entries that do not verify with your keys.
-- **A stale key state** (chain j at seq q, copied while the log has since
-  moved on): rewrite the log from seq q on, in chain j. The rewrite passes
-  for anyone who verifies without the key of a later chain; with every key
-  given, each later chain's key matches nothing and the run fails ("key
-  number N matches nothing in this log"). It cannot give chain j another
-  number: "key number N verifies the entries from seq X on, but it is not
-  the key of chain O, which the log says they are in".
+- **A stale key state** (chain j at seq q, copied earlier): rewrite the
+  log from seq q on, in chain j. When chain j is the newest chain, the one
+  in force, the rewrite passes `verify` with every key you hold, because no
+  later chain exists whose key could be left over. This is the likely case:
+  `seal.key` is overwritten after every entry, so most copies of it that a
+  backup, an SSD or a copy-on-write file system leaves behind are states of
+  the current chain. Giving `verify` more keys does not protect the current
+  chain. What does: a copy of `orangebox head` that left the machine after
+  seq q (the rewrite changes the hash at that seq), and a rekey, which
+  makes every older state stale against a key you hold. When chain j is
+  older than the newest chain, the rewrite passes only for anyone who
+  verifies without a later chain's key; with every key given, each later
+  chain's key matches nothing and the run fails ("key number N matches
+  nothing in this log"). It cannot give chain j another number: "key
+  number N verifies the entries from seq X on, but it is not the key of
+  chain O, which the log says they are in".
 - **A chain's start state S**: the same as a stale state at the chain's
   first entry, so the whole chain can be rewritten, also at another start
-  seq. For the newest chain no later key exists to be left over, so a
-  rewrite of the newest chain from its first entry passes with every key.
+  seq.
 - **R or T**: never on disk and never in the daemon, so no account on the
   machine holds them unless it reads them from you.
 
@@ -137,19 +145,29 @@ It can:
     new connection is closed unread, both counted in `intake-conns-full`.
     A hook whose connection is closed sends its event once more; one
     closed twice loses its event;
-  - beyond the first 64 KiB of each message, one uid may hold 64 MiB of
-    large messages in memory; a reader that finds no room before its read
-    deadline is closed without an ack and counted in `intake-bytes-full`.
+  - one uid's messages larger than 64 KiB share a budget of 64 MiB: each
+    such read reserves room for the largest message allowed (about 4 MiB,
+    so about 16 at a time whatever their real size); a reader that finds
+    no room before its read deadline is closed without an ack and counted
+    in `intake-bytes-full`.
+  A message on a connection closed by eviction or by the byte budget is
+  not recorded unless its sender sends it again; the hook does so once.
 - Delay its own record. Messages of at most 64 KiB are written ahead of
-  larger ones, so a flood of large messages delays a hook by at most the
-  one large write in progress. On the development machine, under heavy
-  unrelated load, hooks waited 55.6 ms at the median and 64.9 ms at the
-  99th percentile while 40 processes of the same uid sent 4 MiB messages,
-  and none gave up. A flood of small messages, which queue up with the
-  hook's own, can still make the daemon take longer than the hook's
-  400 ms, so that the next command runs before it is on record, or, if the
-  hook's connection is closed twice at the cap, is not recorded at all.
-  That is one reason flooding is made loud.
+  larger ones, so a small event waits behind at most one large append plus
+  the small entries already queued. A flood of small messages, which queue
+  up with the hook's own, can still make the daemon take longer than the
+  hook's 400 ms, so that the next command runs before it is on record, or,
+  if the hook's connection is closed twice at the cap, is not recorded at
+  all. That is one reason flooding is made loud.
+- Keep its own large file writes out of the log. A hook event larger than
+  64 KiB (a `Write` or `Edit` with large content, a `PostToolUse` with a
+  large response) is itself a large message. While the agent's own large
+  messages hold the uid's 64 MiB budget, such an event waits for room; the
+  hook gives up after 400 ms, the tool runs, and the daemon closes the
+  waiting connection at its read deadline without recording the event,
+  counting it in `intake-bytes-full`. The agent can thus write a large
+  file with no record of its content or even of the call, at the price of
+  the `intake-bytes-full` and `intake-flood` findings it causes.
 - Fill the disk. Below the storage floor (the larger of
   `storage.floor_bytes`, default 512 MiB, and `storage.floor_percent`,
   default 5 percent, of the file system holding the log) the daemon
@@ -159,6 +177,14 @@ It can:
   event, but the content of file writes and tool output is not kept.
   Detection still sees the whole event. The daemon returns to normal, with
   `storage-recovered`, once free space is a tenth of the floor above it.
+  If free space reaches zero, appends fail: hooks are still acknowledged,
+  the events are lost, and only a later `refused` entry gives how many
+  were lost and between which times. The floor is measured on the space
+  available to unprivileged users and the daemon is not root, so blocks
+  reserved for root do not help; when the log shares a file system with
+  your files, the agent can drive free space to zero. A separate file
+  system for `/var/lib/orangebox`, or a disk quota on your own account
+  that keeps it short of the floor, prevents that.
 - Keep the detection queue full. Events are then still recorded, but not
   analysed; an `analysis-limit` finding says how many were skipped.
 - Stop the desktop notifier, which runs as your user, or occupy your
@@ -368,13 +394,18 @@ key, because verify cannot know about a key it was never given.
   removed: by the daemon's next start or the next `rekey` once it is older
   than 30 seconds, or by the daemon's next reload, which rejects it when it
   is older than 30 seconds. That start state belongs to a chain whose key
-  nobody was shown; a reload sooner than that would start the chain, and no
-  key you hold would verify it, which is why `orangebox help` says to wait
-  30 seconds. R and T are in none of these files.
+  nobody was shown. A reload sooner than that takes the offer and starts
+  that chain: `verify` then lists its entries as not verified by any key
+  given and exits 1, and another rekey starts a chain your new key
+  verifies but leaves that stretch unverified. `orangebox help` says to
+  wait 30 seconds. R and T are in none of these files.
 - **A holder of a stale key state can rewrite the log from that state's
-  entry on.** It passes for anyone who verifies without a later chain's
-  key. A holder of the newest chain's start state can rewrite that chain
-  from its first entry, and that passes with every key.
+  entry on.** A state of the chain in force, which is what most leftover
+  copies of `seal.key` are, gives a rewrite that passes `verify` with every
+  key; with the chain's start state the whole chain can be rewritten. Only
+  a copy of `orangebox head` that left the machine after that entry shows
+  it, and a rekey limits it to the chains before the new one, where a
+  rewrite passes only for someone who does not give a later chain's key.
 - **Key states on SSDs and copy-on-write file systems.** The key file is
   overwritten in place and the offer and side files are unlinked, but an
   SSD's flash translation layer or a copy-on-write file system (btrfs,
@@ -401,9 +432,20 @@ key, because verify cannot know about a key it was never given.
   and `verify` fails on its first header. The way out is a new log: move
   the state directory aside and run `sudo orangebox init`.
 - **Flooding is loud, not prevented** (see the agent's section above).
-- **Disk exhaustion drops raw bodies.** Below the storage floor new events
-  keep their normalized fields but not the content of file writes and tool
-  output.
+- **Disk exhaustion drops raw bodies, then events.** Below the storage
+  floor new events keep their normalized fields but not the content of file
+  writes and tool output. When the disk is completely full, events are
+  acknowledged and lost, and a later `refused` entry counts them. Put the
+  state directory on a file system of its own, or give your account a disk
+  quota, if the agent can write to the file system the log is on.
+- **Large events can be kept out.** A hook event over 64 KiB that cannot
+  get room in its uid's budget within the hook's 400 ms is not recorded;
+  the agent can arrange that for its own large file writes by flooding
+  large messages, which `intake-bytes-full` and `intake-flood` report.
+- **Retention can stall.** When retention meets a segment whose age it
+  cannot tell, it stops there and raises `retention-stalled` (medium, at
+  most once a day); the log then grows past `retention_days` until someone
+  looks at that segment.
 - **Analysis can be skipped.** While the detection queue is full, events
   are recorded but not analysed, and a finding says how many.
 - **Desktop notifications are best effort.** A process running as your user

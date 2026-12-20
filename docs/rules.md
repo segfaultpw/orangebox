@@ -155,7 +155,7 @@ described above. Rules marked "Cannot be suppressed" ignore suppressions.
 | `log-corrupt` | critical | At start the last entry of the log could not be used, or while running something the daemon did not put there, such as a file, a directory or a link, was in the way of the next segment; the log goes on in a new segment. |
 | `torn-tail` | low | At start the log ended in an incomplete line, as a crash leaves it. |
 | `key-recovered` | low | At start the key file was one entry behind the log, as a crash leaves it, and was advanced. |
-| `rekey-rejected` | critical | The offer orangebox rekey left for the daemon was not used: it was not a file rekey writes, was older than rekey waits, was made for another chain than the next one, or the rekey could not be started; the current key stays in force. |
+| `rekey-rejected` | critical | The offer orangebox rekey left for the daemon was not used: it was not a file rekey writes, was older than 30 seconds, was made for another chain than the next one, or the rekey could not be started; the current key stays in force. |
 | `rekey-completed` | low | A rekey whose entry was written but whose last steps were interrupted or failed was finished, at start or by the running daemon's retry; the new key seals the entries after it. |
 | `rekey-abandoned` | low | A rekey interrupted before its entry was written was undone at start, or its temporary key file, which could not be removed then, was removed later; the old key stays in force. |
 | `log-chains-lost` | critical | At start the log does not name its key chains, because its segments or its first header are gone; it cannot verify, and the way out is a new log. |
@@ -266,10 +266,11 @@ The instruction limit stops patterns whose size hides their cost:
 may take, 100 ms are kept for your rules when there are any, so that a
 command made to use up the time does not also switch them off. A pattern
 that starts with a literal text, or whose alternatives all do, is tried only
-where that text stands and costs well under a millisecond on a megabyte. A
-pattern without one reads the whole text, at about 16 ns a byte: roughly
-seven such rules use up the time of a 4 MiB write, and the analysis then
-stops with an `analysis-limit` finding that names the rule it stopped in.
+where that text stands, so it costs little even on large texts. A pattern
+without one reads the whole of every text it is matched against, so a few
+such rules can use up the time of a write of several megabytes; the
+analysis then stops with an `analysis-limit` finding that names the rule it
+stopped in. Start patterns with a literal where you can.
 
 ### When a file is not loaded
 

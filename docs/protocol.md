@@ -75,18 +75,28 @@ open instead, and says so in the log:
   the new connection closed unread. Both are counted in an
   `intake-conns-full` finding, at most one per uid every 60 seconds.
 - **Bytes of large messages.** The first 64 KiB of every message are read
-  without asking. Beyond that a uid has a budget of 64 MiB for the messages
-  it has in memory. A reader that would go past it waits for room until
-  its read deadline, and is then closed without an ack; such closes are
-  counted in an `intake-bytes-full` finding on the same 60-second limit.
-  Most hook events are far below 64 KiB and never wait for this budget; an
-  event that carries a large file write or tool output is a large message
-  like any other.
+  without asking. Beyond that a uid has a budget of 64 MiB. A read that
+  grows past 64 KiB first reserves room for the largest message allowed
+  (`message_max_bytes`, 4 MiB by default, less the first 64 KiB), so about
+  16 large reads of one uid fit at once whatever their real size; once the
+  message is in, the unused part of the reservation is given back, and the
+  rest is held until the entry is written. A read that finds no room waits
+  until its read deadline and is then closed without an ack; such closes
+  are counted in an `intake-bytes-full` finding on the same 60-second
+  limit. Most hook events are far below 64 KiB and never wait for this
+  budget; an event that carries a large file write or tool output is a
+  large message like any other, and a flood of large messages from the
+  same uid can keep it waiting past the hook's 400 ms, after which it is
+  not recorded.
 - **Rate.** A rate above `flood.events_per_second` (default 200) from one
   uid that lasts `flood.sustain_seconds` (default 5) raises the critical
   finding `intake-flood`, at most once per uid every 60 seconds; while the
   flood goes on it is told again each minute, and once more when it ends.
   Every event is still recorded.
+
+A message on a connection the daemon closes at the connection cap or for
+the byte budget is not recorded unless its sender sends it again.
+`orangebox hook` sends it once more within its time limit.
 
 ### Time budget on the client side
 

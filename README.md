@@ -354,7 +354,10 @@ segments older than that, at start and every six hours, after writing a
 log shows where the history starts and the newest prune entry, and accepts
 the keys of chains that were pruned away, which it recognizes by the tag
 the log keeps for each chain ("key number N is the key of chain K, which
-was pruned"), so you can go on giving it every key you hold.
+was pruned"), so you can go on giving it every key you hold. If retention
+meets a segment whose age it cannot tell, it stops there and raises
+`retention-stalled`; the log then grows past `retention_days` until that
+segment has been looked at.
 
 ## Limits
 
@@ -367,11 +370,21 @@ each in more depth.
   agent is never held up for longer than that: an event already sent is
   still written, but after the tool may have started; one only partly sent
   is stored as an unreadable message; one that could not be sent at all is
-  lost. The agent can cause this itself by flooding the intake: hook events
-  are written ahead of large messages, but a flood of small messages queues
-  up with them and can delay the record of its next command past the time
-  it runs, or keep it out of the log. That is one reason flooding is made
-  loud.
+  lost. The agent can cause this itself by flooding the intake: events of
+  at most 64 KiB are written ahead of larger messages, but a flood of small
+  messages queues up with them and can delay the record of its next command
+  past the time it runs, or keep it out of the log. That is one reason
+  flooding is made loud.
+- **The agent can keep its own large file writes out of the log.** A hook
+  event over 64 KiB (a `Write` or `Edit` with large content, a
+  `PostToolUse` with a large response) is a large message like any other.
+  While the agent's own flood of large messages holds the 64 MiB that one
+  uid may have in memory, the event waits for room, the hook gives up after
+  400 ms, and the daemon closes the connection without recording the event,
+  counting it in `intake-bytes-full`. More generally, an event on a
+  connection the daemon closes to make room (`intake-conns-full`,
+  `intake-bytes-full`) is not recorded unless it is sent again; the hook
+  sends it once more.
 - **Root can cut the tail or replace everything.** Replacing the log, or
   cutting it back past a copy of `orangebox head` that already left the
   machine, shows when you compare the copies and run `verify` with every
@@ -381,13 +394,25 @@ each in more depth.
 - **A log cut back to before a rekey passes if you leave out the later
   key.** `verify` cannot know about a key it was never given, so keep every
   key and always give all of them.
-- **Key states on disk.** Your key is never on disk, but the state that
-  seals a chain's first entry is, from `init` until the daemon's first
-  entry and briefly at each rekey, and an SSD or a file system such as
-  btrfs or ZFS can keep old key states in freed blocks. Someone who reads
-  one can rewrite the log from that state's entry on, and it passes for
-  anyone who verifies without a later key; with the newest chain's first
-  state, the rewrite of that chain passes with every key.
+- **Key states on disk.** Your key is never on disk, but the key state
+  that seals the next entry is, in `seal.key`, overwritten after every
+  entry; the state that seals a chain's first entry is there from `init`
+  until the daemon's first entry and briefly at each rekey; and a backup,
+  an SSD or a file system such as btrfs or ZFS can keep old copies. Someone
+  who has a copied state of the chain in force can rewrite the log from
+  that state's entry on, and the rewrite passes `verify` with every key
+  you hold. Most leftover copies are of that kind. Giving more keys does
+  not help here; what does is a copy of `orangebox head` that left the
+  machine after that entry (the rewrite changes its hash), and a rekey,
+  after which a copied state of an older chain passes only for someone who
+  does not give the later key.
+- **A killed `orangebox rekey` leaves its offer behind.** The file
+  `rekey.pending` then holds the new chain's start state until the
+  daemon's next start, the next `rekey` after 30 seconds, or a reload. A
+  reload within those 30 seconds takes it and starts a chain whose key
+  nobody was shown: `verify` then fails for that chain's entries, and
+  another rekey does not make them verify. Wait 30 seconds before
+  reloading after a killed rekey.
 - **A power loss can leave the key file ahead of the log.** The daemon
   recovers at the next start and records a critical `key-log-mismatch`
   finding saying so, and `verify` then reports a break at that point.
@@ -397,9 +422,16 @@ each in more depth.
   oldest unfinished connection is closed for the new one
   (`intake-conns-full`), and its large messages share 64 MiB of memory
   (`intake-bytes-full`).
-- **A full disk drops raw bodies.** Below a free-space floor the daemon
-  raises `storage-low` and keeps only the normalized fields of new events,
-  with the size and SHA-256 of the rest, until `storage-recovered`.
+- **A full disk drops raw bodies, then events.** Below a free-space floor
+  the daemon raises `storage-low` and keeps only the normalized fields of
+  new events, with the size and SHA-256 of the rest, until
+  `storage-recovered`. When free space reaches zero, appends fail: hooks
+  are still acknowledged, the events are lost, and only a later `refused`
+  entry gives their count and time range. The floor counts the space
+  unprivileged users may use and the daemon is not root, so reserved
+  blocks do not help; if the log shares a file system with your files, the
+  agent can fill it. Give `/var/lib/orangebox` a file system of its own,
+  or give your account a disk quota.
 - **Analysis can be skipped under load.** While the detection queue is
   full, events are recorded but not analysed, and a finding says how many.
 - **Desktop notifications are best effort.** A process running as your
