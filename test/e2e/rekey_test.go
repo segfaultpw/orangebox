@@ -32,7 +32,7 @@ func (rootSystem) LookupUser(string) (int, int, error)      { return os.Getuid()
 func (rootSystem) AddToGroup(string, string) error          { return errNoSystemd }
 func (rootSystem) Systemctl(...string) error                { return errNoSystemd }
 func (rootSystem) SystemctlUser(string, ...string) error    { return errNoSystemd }
-func (rootSystem) Chown(path string, uid, gid int) error    { return os.Chown(path, uid, gid) }
+func (rootSystem) Fchown(f *os.File, uid, gid int) error    { return f.Chown(uid, gid) }
 func (rootSystem) Signal(pid int, sig syscall.Signal) error { return syscall.Kill(pid, sig) }
 
 var (

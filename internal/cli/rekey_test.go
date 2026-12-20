@@ -132,24 +132,38 @@ func TestRekeyRefusesWhenDaemonIsNotRunning(t *testing.T) {
 	want := "orangebox: orangeboxd is not running, and a rekey needs it to seal the handover with the current key. " +
 		"Start it with \"sudo systemctl start orangeboxd.service\" and run rekey again\n"
 	args := []string{"rekey", "--state-dir", l.dir, "--config", filepath.Join(l.dir, "absent.toml")}
-	for _, name := range []string{"no lock file", "lock not held"} {
-		if name == "lock not held" {
-			if err := os.WriteFile(filepath.Join(l.dir, daemon.LockFileName), nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		sys := newFakeSystem()
+	check := func(name string, sys *fakeSystem, args []string) {
+		t.Helper()
 		code, out, errs := runAdmin(sys, args...)
 		if code != 1 || out != "" || errs != want {
 			t.Fatalf("%s: %d %q %q", name, code, out, errs)
 		}
 		assertGone(t, filepath.Join(l.dir, daemon.RekeyPendingName))
 		for _, c := range sys.recorded() {
-			if strings.HasPrefix(c, "systemctl") || strings.HasPrefix(c, "signal") {
+			if strings.HasPrefix(c, "systemctl reload") || strings.HasPrefix(c, "signal") || strings.HasPrefix(c, "chown") {
 				t.Fatalf("%s: call %q", name, c)
 			}
 		}
 	}
+	// With systemd, systemd says whether the service runs, whatever holds
+	// the lock.
+	holdLock(t, l.dir)
+	sys := newFakeSystem()
+	sys.fail["systemctl is-active"] = errors.New("inactive")
+	check("systemd says inactive", sys, args)
+	if calls := sys.recorded(); !slices.Equal(calls, []string{"systemctl is-active --quiet orangeboxd.service"}) {
+		t.Fatalf("calls %q", calls)
+	}
+
+	l2 := newTestLog(t)
+	l2.event(bash("ls", "s"), "")
+	l = l2
+	args = []string{"rekey", "--state-dir", l.dir, "--config", filepath.Join(l.dir, "absent.toml"), "--no-systemd"}
+	check("no lock file", newFakeSystem(), args)
+	if err := os.WriteFile(filepath.Join(l.dir, daemon.LockFileName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("lock not held", newFakeSystem(), args)
 }
 
 func TestRekeyThroughSystemd(t *testing.T) {
@@ -180,7 +194,7 @@ func TestRekeyThroughSystemd(t *testing.T) {
 		t.Fatalf("stdout:\n%s\nwant:\n%s", out, wantRekeyBlock(next, 4))
 	}
 	assertGone(t, r.pending)
-	want := []string{"lookup orangebox", "chown " + r.pending + " " + owner, "systemctl reload orangeboxd.service"}
+	want := []string{"systemctl is-active --quiet orangeboxd.service", "lookup orangebox", "chown " + r.pending + " " + owner, "systemctl reload orangeboxd.service"}
 	if calls := sys.recorded(); !slices.Equal(calls, want) {
 		t.Fatalf("calls %q, want %q", calls, want)
 	}
@@ -384,7 +398,7 @@ func TestRekeyPendingFileFailurePrintsNoKey(t *testing.T) {
 	}
 	assertGone(t, r.pending)
 	for _, c := range sys.recorded() {
-		if strings.HasPrefix(c, "systemctl") {
+		if strings.HasPrefix(c, "systemctl reload") {
 			t.Fatalf("reload %q after the pending file failed", c)
 		}
 	}
@@ -414,24 +428,35 @@ func TestInitPrintFailureRemovesKey(t *testing.T) {
 	if code != 1 || errb.String() != "orangebox: cannot print the key: broken pipe; the key file was removed, run init again\n" {
 		t.Fatalf("init: %d %q", code, errb.String())
 	}
-	if ok, _ := exists(filepath.Join(dir, "seal.key")); ok {
+	if present(filepath.Join(dir, "seal.key")) {
 		t.Fatal("a key nobody saw was left in place")
 	}
 }
 
+func openTestDir(t *testing.T, dir string) *stateDir {
+	t.Helper()
+	d, err := openStateDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return d
+}
+
 func TestDaemonPIDFindsTheLockHolder(t *testing.T) {
 	dir := t.TempDir()
-	if pid, err := daemonPID(dir); pid != 0 || err != nil {
+	d := openTestDir(t, dir)
+	if pid, err := daemonPID(d); pid != 0 || err != nil {
 		t.Fatalf("no lock file: %d %v", pid, err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, daemon.LockFileName), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if pid, err := daemonPID(dir); pid != 0 || err != nil {
+	if pid, err := daemonPID(d); pid != 0 || err != nil {
 		t.Fatalf("lock not held: %d %v", pid, err)
 	}
 	holdLock(t, dir)
-	if pid, err := daemonPID(dir); pid != os.Getpid() || err != nil {
+	if pid, err := daemonPID(d); pid != os.Getpid() || err != nil {
 		t.Fatalf("lock held by this process: %d %v", pid, err)
 	}
 }

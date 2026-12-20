@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -38,25 +37,34 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
-	switch found, err := exists(filepath.Join(dir, store.KeyFileName)); {
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		_, _ = fmt.Fprintln(stderr, notInitialized)
+		return 1
+	}
+	d, err := openStateDir(dir)
+	if err != nil {
+		return fail(stderr, "cannot open the state directory: %s", plainError(err))
+	}
+	defer func() { _ = d.Close() }()
+	switch found, err := d.exists(store.KeyFileName); {
 	case err != nil:
 		return fail(stderr, "cannot check for a key file in %s: %s", dir, rootCause(err))
 	case !found:
 		_, _ = fmt.Fprintln(stderr, notInitialized)
 		return 1
 	}
-	pending := filepath.Join(dir, daemon.RekeyPendingName)
-	switch found, err := exists(pending); {
+	pending := d.join(daemon.RekeyPendingName)
+	switch found, err := d.exists(daemon.RekeyPendingName); {
 	case err != nil:
 		return fail(stderr, "cannot check for %s: %s", pending, rootCause(err))
 	case found:
 		return fail(stderr, "another rekey is in progress: %s exists. If no rekey is running, remove that file and run rekey again", pending)
 	}
-	pid, err := daemonPID(dir)
+	pid, running, err := daemonRunning(sys, d, a.noSystemd)
 	if err != nil {
 		return fail(stderr, "cannot tell whether orangeboxd is running: %s", rootCause(err))
 	}
-	if pid == 0 {
+	if !running {
 		return fail(stderr, "orangeboxd is not running, and a rekey needs it to seal the handover with the current key. "+
 			`Start it with "sudo systemctl start orangeboxd.service" and run rekey again`)
 	}
@@ -66,7 +74,7 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 	}
 	// The log is read up to its end now, so the entries the handover writes
 	// are the only ones read later.
-	fl, err := followerAtEnd(dir)
+	fl, err := followerAtEnd(d.readPath())
 	if err != nil {
 		return failRead(stderr, dir, err)
 	}
@@ -77,9 +85,11 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigs)
-	if err := writeKeyFile(sys, pending, seal.State{Seq: 1, Key: next}, uid, gid); err != nil {
+	created, err := writeKeyFile(sys, d, daemon.RekeyPendingName, seal.State{Seq: 1, Key: next}, uid, gid)
+	if err != nil {
 		return fail(stderr, "cannot write %s: %s; the old key is still in force", pending, keyFileCause(err))
 	}
+	p := pendingKey{d: d, created: created}
 
 	if a.noSystemd {
 		err = sys.Signal(pid, syscall.SIGHUP)
@@ -89,19 +99,30 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 	if err != nil {
 		// A reload that reports an error may still have reached the daemon,
 		// so the key counts as withdrawn only if the file is still there.
-		if code, done := withdraw(pending, stderr, fmt.Sprintf("reloading orangeboxd failed: %s.", strings.TrimSuffix(rootCause(err), "."))); done {
+		if code, done := p.withdraw(stderr, fmt.Sprintf("reloading orangeboxd failed: %s.", strings.TrimSuffix(rootCause(err), "."))); done {
 			return code
 		}
-	} else if taken, interrupted := waitTaken(pending, sigs); !taken {
+	} else if taken, interrupted := p.waitTaken(sigs); !taken {
 		why := fmt.Sprintf("orangeboxd did not pick up the new key within %s.", rekeyWait)
 		if interrupted {
 			why = "interrupted; the new key was withdrawn."
 		}
-		if code, done := withdraw(pending, stderr, why); done {
+		if code, done := p.withdraw(stderr, why); done {
 			return code
 		}
 	}
 	return confirmRekey(fl, next, stdout, stderr)
+}
+
+// daemonRunning tells whether orangeboxd runs: systemd's view of the
+// service, or without systemd, a process that holds the state lock, whose
+// pid is then the one to signal.
+func daemonRunning(sys System, d *stateDir, noSystemd bool) (pid int, running bool, err error) {
+	if !noSystemd {
+		return 0, sys.Systemctl("is-active", "--quiet", "orangeboxd.service") == nil, nil
+	}
+	pid, err = daemonPID(d)
+	return pid, pid != 0, err
 }
 
 // followerAtEnd returns a follower that has read the log up to its end.
@@ -120,12 +141,20 @@ func followerAtEnd(dir string) (*follower, error) {
 	return fl, nil
 }
 
+// pendingKey is the rekey.pending file this run created.
+type pendingKey struct {
+	d       *stateDir
+	created fs.FileInfo
+}
+
 // waitTaken waits until the daemon has removed the pending key, rekeyWait
-// at most, and stops early on an interrupt.
-func waitTaken(pending string, sigs <-chan os.Signal) (taken, interrupted bool) {
+// at most, and stops early on an interrupt. The name no longer holding the
+// file created here counts as taken: only the daemon's account can change
+// it.
+func (p pendingKey) waitTaken(sigs <-chan os.Signal) (taken, interrupted bool) {
 	deadline := time.Now().Add(rekeyWait)
 	for {
-		if _, err := os.Lstat(pending); errors.Is(err, fs.ErrNotExist) {
+		if !p.d.holds(daemon.RekeyPendingName, p.created) {
 			return true, false
 		}
 		select {
@@ -143,16 +172,16 @@ func waitTaken(pending string, sigs <-chan os.Signal) (taken, interrupted bool) 
 // withdraw removes the pending key so the daemon never uses it. The daemon
 // takes a key by removing the same file, so when it is already gone the
 // daemon has it and done is false: the caller must go on and print it.
-func withdraw(pending string, stderr io.Writer, why string) (code int, done bool) {
-	err := os.Remove(pending)
+func (p pendingKey) withdraw(stderr io.Writer, why string) (code int, done bool) {
+	removed, err := p.d.removeIfHeld(daemon.RekeyPendingName, p.created)
 	switch {
-	case err == nil:
+	case err != nil:
+		return fail(stderr, "%s Cannot remove %s: %s. Remove it before orangeboxd is reloaded again; the old key is still in force.",
+			why, p.d.join(daemon.RekeyPendingName), rootCause(err)), true
+	case removed:
 		return fail(stderr, "%s The old key is still in force.", why), true
-	case errors.Is(err, fs.ErrNotExist):
-		return 0, false
 	}
-	return fail(stderr, "%s Cannot remove %s: %s. Remove it before orangeboxd is reloaded again; the old key is still in force.",
-		why, pending, rootCause(err)), true
+	return 0, false
 }
 
 // handover is what the log shows after the daemon took the key.

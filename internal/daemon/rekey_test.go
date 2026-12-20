@@ -1,13 +1,16 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -106,6 +109,9 @@ func TestSIGHUPWithoutPendingKeyDoesNotRekey(t *testing.T) {
 }
 
 func TestSIGHUPRejectsBadPendingKey(t *testing.T) {
+	// victim is a valid key file outside the state directory that a link
+	// in place of the pending key points at.
+	var victim string
 	cases := map[string]struct {
 		prepare func(e *env)
 		message string
@@ -116,7 +122,46 @@ func TestSIGHUPRejectsBadPendingKey(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			message: RekeyPendingName + " could not be read",
+			message: "it is 9 bytes, not 44",
+		},
+		"wrong size": {
+			prepare: func(e *env) {
+				e.writePending()
+				f, err := os.OpenFile(e.pendingPath(), os.O_APPEND|os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.Write([]byte{0}); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+			},
+			message: "it is 45 bytes, not 44",
+		},
+		"bad magic": {
+			prepare: func(e *env) {
+				if err := os.WriteFile(e.pendingPath(), make([]byte, 44), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			message: "it is not a valid key file",
+		},
+		"wrong mode": {
+			prepare: func(e *env) {
+				e.writePending()
+				if err := os.Chmod(e.pendingPath(), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			message: "it has mode 0644, not 0600",
+		},
+		"wrong owner": {
+			prepare: func(e *env) {
+				e.writePending()
+			},
+			message: fmt.Sprintf("it is owned by uid %d, not the daemon's uid %d", os.Geteuid(), os.Geteuid()+1),
 		},
 		"not a root key": {
 			prepare: func(e *env) {
@@ -128,7 +173,7 @@ func TestSIGHUPRejectsBadPendingKey(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			message: RekeyPendingName + " does not hold a root key",
+			message: "it does not hold a root key: it is at seq 7, not 1",
 		},
 		"left behind": {
 			prepare: func(e *env) {
@@ -138,37 +183,80 @@ func TestSIGHUPRejectsBadPendingKey(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			message: "longer than orangebox rekey waits",
+			message: "it was written 1m0s ago, longer than orangebox rekey waits, so nobody was shown its key",
 		},
-		"not a regular file": {
+		"directory": {
 			prepare: func(e *env) {
 				if err := os.Mkdir(e.pendingPath(), 0o700); err != nil {
 					t.Fatal(err)
 				}
 			},
-			message: RekeyPendingName + " is not a regular file",
+			message: "it is not a regular file",
+		},
+		"fifo": {
+			prepare: func(e *env) {
+				if err := syscall.Mkfifo(e.pendingPath(), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			message: "it is not a regular file",
+		},
+		"symlink": {
+			prepare: func(e *env) {
+				victim = filepath.Join(t.TempDir(), "victim.key")
+				k, err := seal.NewRoot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := seal.SaveState(victim, seal.State{Seq: 1, Key: k}); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(victim, e.pendingPath()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			message: "it is not a regular file",
 		},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
+			if name == "wrong owner" {
+				processUID = func() int { return os.Geteuid() + 1 }
+				t.Cleanup(func() { processUID = os.Geteuid })
+			}
 			e := newEnv(t)
 			r := e.startDetecting()
 			c.prepare(e)
+			var before []byte
+			if victim != "" {
+				var err error
+				if before, err = os.ReadFile(victim); err != nil {
+					t.Fatal(err)
+				}
+			}
 			r.reload()
 			e.assertNoPending()
 			recs := r.records()
 			rej := rekeyRejections(t, recs)
-			if len(rej) != 1 || rej[0].Severity != detect.Critical || !strings.Contains(rej[0].Message, c.message) ||
+			want := RekeyPendingName + " was not used: " + c.message
+			if len(rej) != 1 || rej[0].Severity != detect.Critical || !strings.Contains(rej[0].Message, want) ||
 				!strings.HasSuffix(rej[0].Message, "; the current key stays in force") {
-				t.Fatalf("rejections: %+v", rej)
+				t.Fatalf("rejections: %+v, want one containing %q", rej, want)
 			}
-			if !strings.Contains(r.logs.String(), c.message) {
+			if !strings.Contains(r.logs.String(), want) {
 				t.Fatalf("daemon log does not report the rejection: %q", r.logs.String())
 			}
 			for _, rec := range recs {
 				if rec.Body.Kind == entry.KindRekey {
 					t.Fatalf("rekey entry %d from a rejected key", rec.Body.Seq)
 				}
+			}
+			if victim != "" {
+				after, err := os.ReadFile(victim)
+				if err != nil || !bytes.Equal(after, before) {
+					t.Fatalf("the link's target changed: %v", err)
+				}
+				victim = ""
 			}
 			rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
 			if err != nil {
@@ -275,5 +363,124 @@ func TestRekeyFailureLeavesOldKeyInForce(t *testing.T) {
 	}
 	if !rep.OK() {
 		t.Fatalf("the old key no longer verifies the log: %+v", rep)
+	}
+}
+
+// TestRekeyCrashOrders shows what the store's recovery makes of a crash
+// inside Store.Rekey, before its sync: the rekey entry on disk with the key
+// file not yet switched, or the reverse. Once Rekey has returned, both are
+// synced, so orangebox rekey never confirms a handover that can be lost
+// this way; the cases are a crash of the daemon during Rekey itself.
+func TestRekeyCrashOrders(t *testing.T) {
+	cases := map[string]struct {
+		damage func(t *testing.T, e *env, rekeySeq uint64, next seal.Key)
+		rule   string
+		sev    detect.Severity
+		// oldOnly and both are what verify reports with the old key alone and
+		// with both keys; newSealsAfter is whether the entries after the
+		// rekey seq are sealed by a chain started from the printed key.
+		oldOnlyUncheckedFrom, oldOnlyBadMAC, bothBadMAC uint64
+		bothChainOK, newSealsAfter                      bool
+	}{
+		// The kernel wrote back the segment but not the key file.
+		"entry on disk, key file not switched": {
+			damage: func(t *testing.T, e *env, s uint64, _ seal.Key) {
+				keepThrough(t, e, s)
+				if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: s, Key: seal.At(e.root, s)}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			rule: store.RuleKeyRecovered, sev: detect.Low,
+			bothChainOK: true, bothBadMAC: 1, oldOnlyUncheckedFrom: 1,
+		},
+		// The kernel wrote back the key file but not the rekey entry.
+		"key file switched, entry not on disk": {
+			damage: func(t *testing.T, e *env, s uint64, next seal.Key) {
+				keepThrough(t, e, s-1)
+				if err := seal.SaveState(filepath.Join(e.cfg.StateDir, store.KeyFileName), seal.State{Seq: s + 1, Key: next}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			rule: store.RuleKeyLogMismatch, sev: detect.Critical,
+			bothChainOK: false, bothBadMAC: 1, oldOnlyBadMAC: 1, newSealsAfter: true,
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			r := e.startDetecting()
+			r.sendEvent(bashHook(t, "ls"))
+			next := e.writePending()
+			r.reload()
+			s := lastOfKind(t, r.records(), entry.KindRekey).Body.Seq
+			r.stop()
+
+			c.damage(t, e, s, next)
+			r = e.startDetecting()
+			r.sendEvent(bashHook(t, "pwd"))
+			r.stop()
+			var notes []detect.Finding
+			for _, f := range findings(t, r.records()) {
+				if f.Rule == store.RuleKeyRecovered || f.Rule == store.RuleKeyLogMismatch {
+					notes = append(notes, f)
+				}
+			}
+			if len(notes) != 1 || notes[0].Rule != c.rule || notes[0].Severity != c.sev {
+				t.Fatalf("recovery findings %+v, want one %s/%s", notes, c.rule, c.sev)
+			}
+			t.Logf("recovery: %s: %s", notes[0].Rule, notes[0].Message)
+
+			both, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root, next}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: []seal.Key{e.root}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("both keys: chain ok %v, first bad MAC %d, unchecked from %d", both.ChainOK, both.MACBadSeq, both.MACUncheckedFrom)
+			t.Logf("old key only: chain ok %v, first bad MAC %d, unchecked from %d", old.ChainOK, old.MACBadSeq, old.MACUncheckedFrom)
+			// Every case leaves entries after the rekey that no list of the
+			// printed keys verifies: the concern this test pins.
+			if both.OK() {
+				t.Fatalf("verify with both keys passed: %+v", both)
+			}
+			if both.ChainOK != c.bothChainOK || both.MACBadSeq != c.bothBadMAC*(s+1) {
+				t.Fatalf("both keys: %+v", both)
+			}
+			if old.MACUncheckedFrom != c.oldOnlyUncheckedFrom*(s+1) || old.MACBadSeq != c.oldOnlyBadMAC*(s+1) {
+				t.Fatalf("old key only: %+v", old)
+			}
+			sealedByNew := true
+			for _, rec := range r.records() {
+				if rec.Body.Seq > s && !rec.Line.MACOK(seal.At(next, rec.Body.Seq-s)) {
+					sealedByNew = false
+				}
+			}
+			if sealedByNew != c.newSealsAfter {
+				t.Fatalf("entries after seq %d sealed by the printed key: %v, want %v", s, sealedByNew, c.newSealsAfter)
+			}
+		})
+	}
+}
+
+// keepThrough cuts the only segment after the entry with seq last.
+func keepThrough(t *testing.T, e *env, last uint64) {
+	t.Helper()
+	seg := onlySegment(t, e.cfg.StateDir)
+	data, err := os.ReadFile(seg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(data), "\n")
+	var keep strings.Builder
+	for _, rec := range e.records() {
+		if rec.Body.Seq > last {
+			break
+		}
+		keep.WriteString(lines[rec.Body.Seq-1])
+	}
+	if err := os.WriteFile(seg, []byte(keep.String()), 0o640); err != nil {
+		t.Fatal(err)
 	}
 }

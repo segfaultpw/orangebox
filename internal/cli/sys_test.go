@@ -72,13 +72,19 @@ func TestHostSystemAccountsAndFiles(t *testing.T) {
 		t.Fatal("an unknown user was found")
 	}
 	path := filepath.Join(t.TempDir(), "f")
-	if err := os.WriteFile(path, nil, 0o600); err != nil {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Chown(path, os.Getuid(), os.Getgid()); err != nil {
+	defer func() { _ = f.Close() }()
+	if err := h.Fchown(f, os.Getuid(), os.Getgid()); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkOwned(path, false, os.Getuid(), os.Getgid(), 0o600); err != nil {
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkInfo(path, fi, false, os.Getuid(), os.Getgid(), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.Signal(os.Getpid(), syscall.Signal(0)); err != nil {
@@ -86,7 +92,7 @@ func TestHostSystemAccountsAndFiles(t *testing.T) {
 	}
 }
 
-func TestCheckOwned(t *testing.T) {
+func TestCheckInfo(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "f")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
@@ -110,9 +116,13 @@ func TestCheckOwned(t *testing.T) {
 		{file, false, uid, 0o640, file + " has mode 0600, want 0640"},
 		{file, false, uid + 1, 0o600, file + " is owned by " + strconv.Itoa(uid) + ":" + strconv.Itoa(gid) + ", want " + strconv.Itoa(uid+1) + ":" + strconv.Itoa(gid)},
 	} {
-		err := checkOwned(c.path, c.dir, c.uid, gid, c.perm)
+		fi, err := os.Lstat(c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = checkInfo(c.path, fi, c.dir, c.uid, gid, c.perm)
 		if (c.want == "" && err != nil) || (c.want != "" && (err == nil || err.Error() != c.want)) {
-			t.Errorf("checkOwned(%s, dir=%v, uid=%d, %o) = %v, want %q", c.path, c.dir, c.uid, c.perm, err, c.want)
+			t.Errorf("checkInfo(%s, dir=%v, uid=%d, %o) = %v, want %q", c.path, c.dir, c.uid, c.perm, err, c.want)
 		}
 	}
 }

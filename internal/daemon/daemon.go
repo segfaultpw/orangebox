@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -49,6 +50,9 @@ const (
 	// for the daemon to take a key. An older file was left by a rekey that
 	// died, so nobody was shown its key.
 	rekeyPendingMaxAge = 30 * time.Second
+	// pendingBytes is the size of the seal key file format of the pending
+	// key: a four byte magic, the seq and the key.
+	pendingBytes = 4 + 8 + int64(len(seal.Key{}))
 	// syncDelay matches the store's sync batching, so the newest entries
 	// reach the disk this soon after an append even when no more follow.
 	syncDelay = 100 * time.Millisecond
@@ -373,18 +377,23 @@ func (d *Daemon) reload() {
 // of a pending key and its removal.
 var pendingHook func()
 
+// processUID is the daemon's own uid, which orangebox rekey gives the
+// pending key file; tests replace it.
+var processUID = os.Geteuid
+
 // takePendingKey starts a new chain with the key orangebox rekey left in
 // the state directory, if there is one. A key that is not used is recorded
 // as a critical finding and the current key stays in force.
 func (d *Daemon) takePendingKey() {
 	path := filepath.Join(d.cfg.StateDir, RekeyPendingName)
-	fi, err := os.Lstat(path)
+	li, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return
 	}
+	var fi fs.FileInfo
 	var st seal.State
-	if err == nil && fi.Mode().IsRegular() {
-		st, err = seal.LoadState(path)
+	if err == nil && li.Mode().IsRegular() {
+		fi, st, err = readPending(path)
 	}
 	if pendingHook != nil {
 		pendingHook()
@@ -402,19 +411,14 @@ func (d *Daemon) takePendingKey() {
 		d.rejectRekey(fmt.Sprintf("%s could not be removed, so its key was not used: %v", RekeyPendingName, rerr))
 		return
 	}
-	switch {
-	case err != nil:
-		d.rejectRekey(fmt.Sprintf("%s could not be read: %v", RekeyPendingName, err))
-		return
-	case !fi.Mode().IsRegular():
-		d.rejectRekey(RekeyPendingName + " is not a regular file")
-		return
-	case time.Since(fi.ModTime()) > rekeyPendingMaxAge:
-		d.rejectRekey(fmt.Sprintf("%s was written %s ago, longer than orangebox rekey waits, so nobody was shown its key",
-			RekeyPendingName, time.Since(fi.ModTime()).Round(time.Second)))
-		return
-	case st.Seq != 1:
-		d.rejectRekey(fmt.Sprintf("%s does not hold a root key: it is at seq %d, not 1", RekeyPendingName, st.Seq))
+	if err == nil && !li.Mode().IsRegular() {
+		err = errors.New("it is not a regular file")
+	}
+	if err == nil {
+		err = checkPending(fi, st)
+	}
+	if err != nil {
+		d.rejectRekey(fmt.Sprintf("%s was not used: %v", RekeyPendingName, err))
 		return
 	}
 	if err := d.st.Rekey(st.Key); err != nil {
@@ -422,6 +426,56 @@ func (d *Daemon) takePendingKey() {
 		return
 	}
 	d.lastAppend = time.Now()
+}
+
+// readPending reads the pending key through one descriptor, opened without
+// following a link and without blocking on a FIFO, so what is checked is
+// what is read.
+func readPending(path string) (fs.FileInfo, seal.State, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // the pending key in the configured state directory
+	if err != nil {
+		return nil, seal.State{}, fmt.Errorf("it could not be opened: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, seal.State{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return fi, seal.State{}, errors.New("it is not a regular file")
+	}
+	if fi.Size() != pendingBytes {
+		return fi, seal.State{}, fmt.Errorf("it is %d bytes, not %d", fi.Size(), pendingBytes)
+	}
+	// The descriptor's own link in /proc reopens the same file whatever
+	// happens to its name.
+	st, err := seal.LoadState("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))) //nolint:gosec // descriptors fit in an int
+	if err != nil {
+		return fi, seal.State{}, errors.New("it is not a valid key file")
+	}
+	return fi, st, nil
+}
+
+// checkPending confirms that the pending key is what orangebox rekey
+// writes: mode 0600, owned by the daemon's uid, recent, at seq 1.
+func checkPending(fi fs.FileInfo, st seal.State) error {
+	sys, ok := fi.Sys().(*syscall.Stat_t)
+	switch {
+	case fi.Mode().Perm() != 0o600:
+		return fmt.Errorf("it has mode %04o, not 0600", fi.Mode().Perm())
+	case !ok || int(sys.Uid) != processUID():
+		owner := "unknown"
+		if ok {
+			owner = strconv.FormatUint(uint64(sys.Uid), 10)
+		}
+		return fmt.Errorf("it is owned by uid %s, not the daemon's uid %d", owner, processUID())
+	case time.Since(fi.ModTime()) > rekeyPendingMaxAge:
+		return fmt.Errorf("it was written %s ago, longer than orangebox rekey waits, so nobody was shown its key",
+			time.Since(fi.ModTime()).Round(time.Second))
+	case st.Seq != 1:
+		return fmt.Errorf("it does not hold a root key: it is at seq %d, not 1", st.Seq)
+	}
+	return nil
 }
 
 func (d *Daemon) rejectRekey(why string) {

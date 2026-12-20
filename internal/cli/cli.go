@@ -21,7 +21,9 @@ commands:
                  [--session <id>] [--since <t>] [--until <t>] [--cwd <dir>]
   tail           print the last entries and follow new ones [-n <count>]
   head           print the newest entry as seq=<n> ts=<time> hash=<hex>
-                 exit status 3: printed, but unreadable lines were seen
+                 exit status 3: printed, but unreadable lines were seen; a
+                 partial last line of the newest segment is a write in
+                 progress, not damage, and leaves the status at 0
   verify         check the hash chain, the signatures and the time gaps
                  [--key-file <path> | --no-key] [--max-ratchet <steps>]
                  exit status 0: passed, 1: failed, 2: passed with unclean gaps
@@ -31,6 +33,9 @@ commands:
                  [--state-dir <path>] [--no-systemd]
   rekey          as root: start a new chain with a new key and print it once;
                  orangeboxd must be running [--state-dir <path>] [--no-systemd]
+                 if rekey is killed after writing <state_dir>/rekey.pending,
+                 wait 30 seconds before reloading orangeboxd, which then
+                 discards the file, or remove the file and run rekey again
   hook --harness <name> [--socket <path>]
                  send one hook event from stdin to orangeboxd; always exits 0
                  and prints nothing

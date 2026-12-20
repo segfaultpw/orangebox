@@ -87,8 +87,14 @@ func (f *fakeSystem) SystemctlUser(user string, args ...string) error {
 	return f.record("systemctl-user " + user + " " + strings.Join(args, " "))
 }
 
-func (f *fakeSystem) Chown(path string, uid, gid int) error {
-	return f.record(fmt.Sprintf("chown %s %d:%d", path, uid, gid))
+func (f *fakeSystem) Fchown(file *os.File, uid, gid int) error {
+	return f.record(fmt.Sprintf("chown %s %d:%d", file.Name(), uid, gid))
+}
+
+// present reports whether anything, a link included, is at path.
+func present(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
 }
 
 func (f *fakeSystem) Signal(pid int, sig syscall.Signal) error {
@@ -163,7 +169,7 @@ func TestInitRefusesWithoutRoot(t *testing.T) {
 	if calls := sys.recorded(); len(calls) != 0 {
 		t.Fatalf("calls without root: %v", calls)
 	}
-	if ok, _ := exists(dir); ok {
+	if present(dir) {
 		t.Fatal("init without root created the state directory")
 	}
 }
@@ -239,7 +245,7 @@ func TestInitRefusesLogWithoutKey(t *testing.T) {
 	if code != 1 || out != "" || errs != "orangebox: the log in "+l.dir+" exists but its key is missing; do not run init over it\n" {
 		t.Fatalf("init over a log: %d %q %q", code, out, errs)
 	}
-	if ok, _ := exists(filepath.Join(l.dir, store.KeyFileName)); ok {
+	if present(filepath.Join(l.dir, store.KeyFileName)) {
 		t.Fatal("init wrote a key next to an existing log")
 	}
 }
@@ -253,7 +259,7 @@ func TestInitAddsSudoUserToGroupAndEnablesUnits(t *testing.T) {
 	// place before any systemctl call.
 	sys.onCall = func(call string) {
 		if strings.HasPrefix(call, "systemctl") {
-			if ok, _ := exists(keyPath); !ok {
+			if !present(keyPath) {
 				t.Errorf("%q ran before the key file existed", call)
 			}
 		}
@@ -331,6 +337,35 @@ func TestInitStepFailureKeepsThePrintedKey(t *testing.T) {
 				t.Fatalf("calls %v", calls)
 			}
 		})
+	}
+}
+
+func TestInitWithUnknownSudoUser(t *testing.T) {
+	t.Setenv("SUDO_USER", "bob")
+	dir, cfg := initDir(t)
+	sys := newFakeSystem()
+	code, out, errs := runAdmin(sys, initArgs(dir, cfg)...)
+	want := "orangebox: the account bob does not exist, so it was not added to group orangebox; " +
+		"add your own account with: sudo usermod -aG orangebox <name>. The key printed above is still the valid key for this installation.\n"
+	if code != 1 || errs != want {
+		t.Fatalf("init: %d %q, want stderr %q", code, errs, want)
+	}
+	if !strings.HasPrefix(out, wantInitBlock(loadKey(t, dir).Key)) {
+		t.Fatalf("stdout %q", out)
+	}
+	var steps []string
+	for _, c := range sys.recorded() {
+		if !strings.HasPrefix(c, "chown ") {
+			steps = append(steps, c)
+		}
+	}
+	want2 := []string{
+		"lookup orangebox",
+		"lookup bob",
+		"systemctl enable --now orangeboxd.socket orangeboxd-alerts.socket orangeboxd.service",
+	}
+	if !slices.Equal(steps, want2) {
+		t.Fatalf("steps %q, want %q", steps, want2)
 	}
 }
 
@@ -432,7 +467,7 @@ func TestInitKeyFileFailurePrintsNoKey(t *testing.T) {
 			if code != 1 || out != "" || !strings.HasPrefix(errs, "orangebox: ") || !strings.Contains(errs, c.want) || recoveryCode.MatchString(errs) {
 				t.Fatalf("init: %d %q %q", code, out, errs)
 			}
-			if ok, _ := exists(filepath.Join(dir, store.KeyFileName)); ok {
+			if present(filepath.Join(dir, store.KeyFileName)) {
 				t.Fatal("a key file nobody was shown was left behind")
 			}
 			for _, c := range sys.recorded() {
@@ -453,7 +488,7 @@ func TestInitWithoutDaemonUser(t *testing.T) {
 	if code != 1 || out != "" || errs != want {
 		t.Fatalf("init: %d %q %q", code, out, errs)
 	}
-	if ok, _ := exists(dir); ok {
+	if present(dir) {
 		t.Fatal("init created the state directory without the daemon's user")
 	}
 	sys = newFakeSystem()
@@ -486,7 +521,7 @@ func TestInitRefusesStateDirThatIsNotADirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out, errs := runAdmin(newFakeSystem(), initArgs(dir, cfg)...)
-	want := "orangebox: cannot prepare the state directory: " + dir + " is not a directory\n"
+	want := "orangebox: cannot prepare the state directory: " + dir + " is a symbolic link, not a directory\n"
 	if code != 1 || out != "" || errs != want {
 		t.Fatalf("init: %d %q %q, want %q", code, out, errs, want)
 	}

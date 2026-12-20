@@ -90,61 +90,88 @@ func runInit(args []string, sys System, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, "%v", err)
 	}
-	keyPath := filepath.Join(dir, store.KeyFileName)
-	switch found, err := exists(keyPath); {
-	case err != nil:
-		return fail(stderr, "cannot check for a key file in %s: %s", dir, rootCause(err))
-	case found:
-		return fail(stderr, `already initialized; use "sudo orangebox rekey" to start a new key`)
-	}
-	// A log whose key file is gone must not get a fresh chain: the new key
-	// would leave every old entry unverifiable and hide what removed the key.
-	segs, err := store.ListSegments(dir)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-	case err != nil:
-		return fail(stderr, "cannot read %s: %s", dir, rootCause(err))
-	case len(segs) > 0:
-		return fail(stderr, "the log in %s exists but its key is missing; do not run init over it", dir)
+	var d *stateDir
+	if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+		if d, err = openStateDir(dir); err != nil {
+			return fail(stderr, "cannot prepare the state directory: %s", plainError(err))
+		}
+		defer func() { _ = d.Close() }()
+		if code, ok := checkFresh(d, stderr); !ok {
+			return code
+		}
 	}
 	uid, gid, err := sys.LookupUser(daemonAccount)
 	if err != nil {
 		return fail(stderr, "%s", accountError(err))
 	}
-	if err := prepareStateDir(sys, dir, uid, gid); err != nil {
-		return fail(stderr, "cannot prepare the state directory: %v", err)
+	if d == nil {
+		// The parent of the state directory is root's, so creating it by
+		// name is safe; everything after works on the opened directory.
+		if err := os.Mkdir(dir, stateDirMode); err != nil {
+			return fail(stderr, "cannot prepare the state directory: %s", plainError(err))
+		}
+		if d, err = openStateDir(dir); err != nil {
+			return fail(stderr, "cannot prepare the state directory: %s", plainError(err))
+		}
+		defer func() { _ = d.Close() }()
+	}
+	if err := prepareStateDir(sys, d, uid, gid); err != nil {
+		return fail(stderr, "cannot prepare the state directory: %s", plainError(err))
 	}
 	root, err := seal.NewRoot()
 	if err != nil {
 		return fail(stderr, "cannot generate a key: %s", rootCause(err))
 	}
-	if err := writeKeyFile(sys, keyPath, seal.State{Seq: 1, Key: root}, uid, gid); err != nil {
-		return fail(stderr, "cannot write the key file %s: %s; no key was created", keyPath, keyFileCause(err))
+	created, err := writeKeyFile(sys, d, store.KeyFileName, seal.State{Seq: 1, Key: root}, uid, gid)
+	if err != nil {
+		return fail(stderr, "cannot write the key file %s: %s; no key was created", d.join(store.KeyFileName), keyFileCause(err))
 	}
 	// The key is printed before any step that depends on the rest of the
-	// system, so a failure there cannot lose it.
+	// system, so a failure there cannot lose it. No daemon has read the key
+	// yet, so when it cannot be printed it is withdrawn instead.
 	if _, err := io.WriteString(stdout, keyBlock(root)+initNextSteps); err != nil {
-		_ = os.Remove(keyPath)
+		_, _ = d.removeIfHeld(store.KeyFileName, created)
 		return fail(stderr, "cannot print the key: %s; the key file was removed, run init again", rootCause(err))
 	}
 	return finishInit(a, sys, stdout, stderr)
+}
+
+// checkFresh refuses a state directory that already has a key, or a log
+// whose key is missing: a fresh chain there would leave every old entry
+// unverifiable and hide what removed the key.
+func checkFresh(d *stateDir, stderr io.Writer) (int, bool) {
+	switch found, err := d.exists(store.KeyFileName); {
+	case err != nil:
+		return fail(stderr, "cannot check for a key file in %s: %s", d.path, rootCause(err)), false
+	case found:
+		return fail(stderr, `already initialized; use "sudo orangebox rekey" to start a new key`), false
+	}
+	segs, err := store.ListSegments(d.readPath())
+	switch {
+	case err != nil:
+		return fail(stderr, "cannot read %s: %s", d.path, rootCause(err)), false
+	case len(segs) > 0:
+		return fail(stderr, "the log in %s exists but its key is missing; do not run init over it", d.path), false
+	}
+	return 0, true
 }
 
 // finishInit runs the steps after the key is printed. They do not depend on
 // each other, so each runs even when one before it failed.
 func finishInit(a adminFlags, sys System, stdout, stderr io.Writer) int {
 	failed := false
+	const keyStillValid = " The key printed above is still the valid key for this installation."
 	step := func(what string, err error) {
 		if err != nil {
 			failed = true
-			_, _ = fmt.Fprintf(stderr, "orangebox: %s failed: %s. The key printed above is still the valid key for this installation.\n", what, rootCause(err))
+			_, _ = fmt.Fprintf(stderr, "orangebox: %s failed: %s.%s\n", what, strings.TrimSuffix(rootCause(err), "."), keyStillValid)
 		}
 	}
-	user := os.Getenv("SUDO_USER")
-	if user == "root" {
-		user = ""
+	sudoUser := os.Getenv("SUDO_USER")
+	if sudoUser == "root" {
+		sudoUser = ""
 	}
-	if user == "" {
+	if sudoUser == "" {
 		text := "\nNo sudo user was found, so no account was added to group \"orangebox\". Add yours with:\n" +
 			"  sudo usermod -aG orangebox <user>\n"
 		if !a.noSystemd {
@@ -153,14 +180,23 @@ func finishInit(a adminFlags, sys System, stdout, stderr io.Writer) int {
 		}
 		_, _ = io.WriteString(stdout, text)
 	} else {
-		_, _, err := sys.LookupUser(user)
-		if err == nil {
-			err = sys.AddToGroup(user, daemonAccount)
+		_, _, err := sys.LookupUser(sudoUser)
+		var unknown user.UnknownUserError
+		switch {
+		case errors.As(err, &unknown):
+			failed = true
+			_, _ = fmt.Fprintf(stderr, "orangebox: the account %s does not exist, so it was not added to group %s; "+
+				"add your own account with: sudo usermod -aG %s <name>.%s\n", clean(sudoUser), daemonAccount, daemonAccount, keyStillValid)
+			// No notifier is enabled for an account that does not exist.
+			sudoUser = ""
+		case err != nil:
+			step(fmt.Sprintf("looking up %s", clean(sudoUser)), err)
+		default:
+			step(fmt.Sprintf("adding %s to group %s", sudoUser, daemonAccount), sys.AddToGroup(sudoUser, daemonAccount))
 		}
-		step(fmt.Sprintf("adding %s to group %s", user, daemonAccount), err)
 	}
 	if a.noSystemd {
-		as := user
+		as := sudoUser
 		if as == "" {
 			as = "your user"
 		}
@@ -172,11 +208,11 @@ func finishInit(a adminFlags, sys System, stdout, stderr io.Writer) int {
 	} else {
 		step("enabling and starting "+strings.Join(daemonUnits, " "),
 			sys.Systemctl(append([]string{"enable", "--now"}, daemonUnits...)...))
-		if user != "" {
-			if err := sys.SystemctlUser(user, "enable", "--now", notifyUnit); err != nil {
+		if sudoUser != "" {
+			if err := sys.SystemctlUser(sudoUser, "enable", "--now", notifyUnit); err != nil {
 				_, _ = fmt.Fprintf(stderr, "orangebox: warning: the desktop notifier was not enabled for %s: %s. "+
 					"Findings are still recorded; enable it later as %s with: systemctl --user enable --now %s\n",
-					user, rootCause(err), user, notifyUnit)
+					sudoUser, strings.TrimSuffix(rootCause(err), "."), sudoUser, notifyUnit)
 			}
 		}
 	}
@@ -186,29 +222,20 @@ func finishInit(a adminFlags, sys System, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// prepareStateDir creates the state directory if needed and gives it the
-// owner and mode the daemon needs, then checks both.
-func prepareStateDir(sys System, dir string, uid, gid int) error {
-	fi, err := os.Lstat(dir)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		if err := os.Mkdir(dir, stateDirMode); err != nil {
-			return fmt.Errorf("%s: %s", dir, rootCause(err))
-		}
-	case err != nil:
-		return fmt.Errorf("%s: %s", dir, rootCause(err))
-	case !fi.IsDir():
-		return fmt.Errorf("%s is not a directory", dir)
+// prepareStateDir gives the opened state directory the owner and mode the
+// daemon needs, through its descriptor, then checks both.
+func prepareStateDir(sys System, d *stateDir, uid, gid int) error {
+	if err := d.f.Chmod(stateDirMode); err != nil { //nolint:gosec // members of group orangebox read the log
+		return err
 	}
-	// Mkdir's mode is narrowed by the umask, and an existing directory may
-	// have any mode.
-	if err := os.Chmod(dir, stateDirMode); err != nil { //nolint:gosec // members of group orangebox read the log
-		return fmt.Errorf("%s: %s", dir, rootCause(err))
+	if err := sys.Fchown(d.f, uid, gid); err != nil {
+		return err
 	}
-	if err := sys.Chown(dir, uid, gid); err != nil {
-		return fmt.Errorf("%s: %s", dir, rootCause(err))
+	fi, err := d.f.Stat()
+	if err != nil {
+		return err
 	}
-	return checkOwned(dir, true, uid, gid, stateDirMode)
+	return checkInfo(d.path, fi, true, uid, gid, stateDirMode)
 }
 
 // accountError is the message for a failed lookup of the daemon's account.
@@ -220,8 +247,19 @@ func accountError(err error) string {
 	return fmt.Sprintf("cannot look up user %q: %s", daemonAccount, rootCause(err))
 }
 
-// keyFileCause is the message for a failed key file write: the check's own
-// sentence, or the innermost cause of a system error.
+// plainError is the message for err: the sentence of an error made here,
+// or, for a system call error, the path and its innermost cause.
+func plainError(err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Path + ": " + rootCause(err)
+	}
+	return err.Error()
+}
+
+// keyFileCause is the message for a failed key file write whose path the
+// caller already names: the check's own sentence, or the innermost cause of
+// a system call error.
 func keyFileCause(err error) string {
 	var pe *fs.PathError
 	if errors.As(err, &pe) {
