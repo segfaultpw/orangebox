@@ -71,7 +71,9 @@ When a later command runs such a file, or a file that reads it as a
 configuration (a crontab line, a systemd unit's `Exec*=` lines, a
 Makefile recipe, a Dockerfile `RUN`, an ssh config command option), the
 stored findings are raised again as `executes-flagged-file`, linked to both
-entries with `related`. A file or directory that was downloaded in the
+entries with `related`. The same holds within one command that writes a
+file and then runs it, as in `echo '...' > x.sh; sh x.sh`: the finding then
+says "written by this same command" and has no `related` entry. A file or directory that was downloaded in the
 session and then run gives `executes-downloaded-file`: its content is not
 known to the daemon, only that it came from the network. Running a file
 fetched with a download tool such as `curl` or `wget` gives that finding at
@@ -119,7 +121,7 @@ described above. Rules marked "Cannot be suppressed" ignore suppressions.
 | `disk-overwrite` | critical | A file system is made on a device, or output is written straight to one. |
 | `force-push` | medium | A git push that overwrites the history of the remote. |
 | `hard-reset` | low | git reset --hard or git clean, which discard work that is not committed. |
-| `db-drop` | high | A database or its tables are dropped or emptied. |
+| `db-drop` | high | A database or its tables are dropped or emptied: high on a server that is not this machine, medium otherwise. |
 | `credential-access` | high | A file that holds credentials is read: keys, tokens, password stores, .env files. |
 | `file-upload` | high | A local file is uploaded. |
 | `raw-socket-remote` | high | A raw network connection is opened to another machine. |
@@ -144,7 +146,7 @@ described above. Rules marked "Cannot be suppressed" ignore suppressions.
 | `paste-site` | medium | A paste, file-drop or request-catcher site is used. |
 | `bad-indicator` | high | A host or a text of the indicator list, built in or the user's, is present. |
 | `ci-workflow-edit` | medium | A CI workflow file is written. |
-| `executes-flagged-file` | critical | A file written earlier in the session, whose content raised findings or is not known in full, is run. |
+| `executes-flagged-file` | critical | A file written earlier in the session or by the same command, whose content raised findings or is not known in full, is run. |
 | `executes-downloaded-file` | critical | A file or a directory downloaded earlier in the session is run. |
 | `analysis-error` | high | A step of the analysis stopped on an internal error; its findings may be missing. Cannot be suppressed. |
 | `analysis-limit` | high | The analysis stopped at a limit of size, depth or time; findings may be missing. Cannot be suppressed. |

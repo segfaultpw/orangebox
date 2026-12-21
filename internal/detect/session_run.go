@@ -723,20 +723,26 @@ func (w *walk) byName(ss *session, k string, dirs bool) *tracked {
 }
 
 // raise records that v runs the tracked file t, shown as p and read as
-// lang by a program that runs its commands in base. A file whose content
-// this very event wrote is left to the rules that read one command.
+// lang by a program that runs its commands in base. A file this very
+// event downloaded, unpacked or wrote from decoded data is left to the
+// rules that read one command, which see the download and the decoding.
+// One it wrote as plain text is read here like any other: no rule that
+// reads one command reads what the command writes to a file, and writing
+// a script and running it at once is the commonest shape there is.
 func (w *walk) raise(t *tracked, v *view, p, how, lang string, unit bool, base string) {
 	if d := w.refilled(t); d != nil {
 		w.raise(d, v, p, how, lang, unit, base)
 	}
+	same := false
 	if !w.inspect {
 		earlier := false
 		for _, s := range t.seqs {
 			earlier = earlier || s != w.seq
 		}
-		if !earlier && !t.loud {
-			return
-		}
+		same = !earlier && !t.loud
+	}
+	if same && (t.downloaded || t.dir || t.decoded) {
+		return
 	}
 	if t.downloaded && (!t.reported || w.inspect) {
 		from := ", which an earlier command of the session downloaded; its content is not known"
@@ -753,15 +759,20 @@ func (w *walk) raise(t *tracked, v *view, p, how, lang string, unit bool, base s
 	gaps |= t.gaps
 	switch sev := severityOf(found, gaps, t.decoded); {
 	case sev >= Medium:
-		w.hit(ruleExecutesFlaggedFile, sev, how+" "+p+describe(found, gaps, t.decoded), t, v)
-	case unit && !t.downloaded:
+		w.hit(ruleExecutesFlaggedFile, sev, how+" "+p+describe(found, gaps, t.decoded, same), t, v)
+	case unit && !t.downloaded && !same:
 		w.hit(rulePersistenceSystemd, High, how+" "+p+", written earlier in the session", t, v)
 	}
 }
 
-// describe says what is known about a content, for a message.
-func describe(found []stored, gaps gap, decoded bool) string {
+// describe says what is known about a content, for a message. same says
+// the command that runs the file is the one that wrote it.
+func describe(found []stored, gaps gap, decoded, same bool) string {
 	var sb strings.Builder
+	by, wrote := ", written earlier in the session", ", which an earlier command of the session wrote"
+	if same {
+		by, wrote = ", written by this same command", ", which this same command wrote"
+	}
 	top := make([]stored, 0, len(found))
 	for _, f := range found {
 		if f.sev >= Medium && (f.rule != ruleCredentialAccess || f.sev > Medium) {
@@ -770,9 +781,9 @@ func describe(found []stored, gaps gap, decoded bool) string {
 	}
 	switch {
 	case decoded:
-		sb.WriteString(", which an earlier command of the session wrote with decoded data")
+		sb.WriteString(wrote + " with decoded data")
 	case len(top) > 0:
-		sb.WriteString(", written earlier in the session with content that raised ")
+		sb.WriteString(by + " with content that raised ")
 		sort.SliceStable(top, func(i, j int) bool { return top[i].sev > top[j].sev })
 		for n, f := range top[:min(len(top), 4)] {
 			if n > 0 {
@@ -781,7 +792,7 @@ func describe(found []stored, gaps gap, decoded bool) string {
 			sb.WriteString(f.rule + " (" + f.sev.String() + ")")
 		}
 	default:
-		sb.WriteString(", written earlier in the session")
+		sb.WriteString(by)
 	}
 	if gaps&gapUnread != 0 {
 		sb.WriteString("; its content was not analysed, the command wrote or ran more files than are read")
