@@ -244,3 +244,21 @@ func writeString(buf *bytes.Buffer, s string) {
 	_ = enc.Encode(s)
 	buf.Truncate(buf.Len() - 1)
 }
+
+// ResumeSourceClock is the Source of a resume entry that the daemon wrote
+// because the clocks showed the machine had slept, on a system that does
+// not announce sleep to it.
+const ResumeSourceClock = "clock"
+
+// ResumeData is the data of such a resume entry. A resume entry written on
+// an announcement of the system has no data.
+type ResumeData struct {
+	Source string `json:"source"`
+	// From and To are the wall clock, in RFC 3339 and UTC, when the daemon
+	// last looked before the sleep and when it first looked after it.
+	From string `json:"from"`
+	To   string `json:"to"`
+	// Seconds is how far the wall clock ran ahead of the process between
+	// the two: the sleep.
+	Seconds int64 `json:"seconds"`
+}

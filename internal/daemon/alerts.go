@@ -83,7 +83,13 @@ type alerting struct {
 	// sleepSrc, when set, is watched for suspend and resume. noticeEvery,
 	// sleepRetry and sleepStable, when set, replace their defaults; tests
 	// use them.
-	sleepSrc    sleepSource
+	sleepSrc sleepSource
+	// clockSleep has a resume entry written when the clocks show that the
+	// machine slept, for a system with no sleepSource.
+	clockSleep bool
+	// clocks, when set, is the watcher clockSleep starts, in place of one
+	// on the real clocks; tests use it.
+	clocks      *clockWatch
 	noticeEvery time.Duration
 	sleepRetry  time.Duration
 	sleepStable time.Duration
@@ -106,6 +112,17 @@ func (d *Daemon) startAlerts() (stop func()) {
 			src: d.sleepSrc, out: d.side, log: d.log,
 			retry: orDefault(d.sleepRetry, sleepRetryMin), stable: orDefault(d.sleepStable, sleepStable),
 		}
+		wg.Go(func() { w.run(ctx) })
+	}
+	if d.clockSleep {
+		w := d.clocks
+		if w == nil {
+			wall, mono := realClocks()
+			t := time.NewTicker(clockEvery)
+			context.AfterFunc(ctx, t.Stop)
+			w = &clockWatch{wall: wall, mono: mono, ticks: t.C, margin: clockMargin}
+		}
+		w.out, w.log = d.side, d.log
 		wg.Go(func() { w.run(ctx) })
 	}
 	return func() {

@@ -315,3 +315,13 @@ func TestFits(t *testing.T) {
 		t.Errorf("maxDepth = %d, want 3", d)
 	}
 }
+
+// TestResumeDataFieldNames pins the JSON of the data a resume entry
+// carries when the daemon read the sleep off the clock: verify on another
+// machine reads these names.
+func TestResumeDataFieldNames(t *testing.T) {
+	b, err := json.Marshal(ResumeData{Source: ResumeSourceClock, From: "a", To: "b", Seconds: 7})
+	if err != nil || string(b) != `{"source":"clock","from":"a","to":"b","seconds":7}` {
+		t.Fatalf("%s %v", b, err)
+	}
+}

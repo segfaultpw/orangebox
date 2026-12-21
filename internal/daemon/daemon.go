@@ -224,6 +224,7 @@ func Run(ctx context.Context, cfg config.Config, configPath string) error {
 	d := New(cfg, configPath)
 	d.EnableDetection()
 	d.sleepSrc = systemSleepSource()
+	d.clockSleep = systemClockSleep()
 	return d.Run(ctx)
 }
 
