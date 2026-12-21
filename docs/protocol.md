@@ -74,14 +74,17 @@ open instead, and says so in the log:
   the uid's connections has sent a whole message and waits to be written is
   the new connection closed unread. Both are counted in an
   `intake-conns-full` finding, at most one per uid every 60 seconds.
-- **Bytes of large messages.** The first 64 KiB of every message are read
-  without asking. Beyond that a uid has a budget of 64 MiB. A read that
-  grows past 64 KiB first reserves room for the largest message allowed
+- **Bytes of large messages.** A message shorter than 64 KiB is read
+  without asking. For the rest a uid has a budget of 64 MiB. A read that
+  reaches 64 KiB (a message of exactly 65,536 bytes included, since only
+  reading on shows that it ends there) first reserves room for the largest message allowed
   (`message_max_bytes`, 4 MiB by default, less the first 64 KiB), so about
   16 large reads of one uid fit at once whatever their real size; once the
   message is in, the unused part of the reservation is given back, and the
   rest is held until the entry is written. A read that finds no room waits
-  until its read deadline and is then closed without an ack; such closes
+  until its read deadline and is then closed without an ack; one that gets
+  room has its 2 seconds start again, as it was not read while it waited,
+  so a large message can take up to about 4 seconds in all; such closes
   are counted in an `intake-bytes-full` finding on the same 60-second
   limit. Most hook events are far below 64 KiB and never wait for this
   budget; an event that carries a large file write or tool output is a

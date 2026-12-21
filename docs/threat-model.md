@@ -201,6 +201,9 @@ It can:
   connect. The daemon records `alert-subscribers-full` in the log and sends
   it to the webhook, but it cannot reach your desktop then. The webhook,
   sent by the daemon itself, is the alert channel the agent cannot stop.
+  It can crowd it: at most 1,024 alerts wait for delivery, and a burst of
+  findings the agent raises on purpose pushes older ones out unsent. The
+  burst is itself delivered and recorded.
 - Read the whole log, if your user is in group `orangebox` (which
   `orangebox init` arranges, so that you can read it). Whatever secrets
   passed through the agent's commands are in the log. It can also read
@@ -211,6 +214,12 @@ It can:
 - Do things through programs it started earlier. orangebox records what
   the harness reports: the command that starts a script or a background
   job, not each thing that program does afterwards.
+- Have the harness run commands that are not tool calls. The harness runs
+  commands it reads from files your user can write: hooks in project and
+  user settings, `statusLine`, `apiKeyHelper`, the commands of MCP servers.
+  The write of such a file is recorded, and a write to a settings file
+  raises `oversight-tamper`; the runs that follow are the harness's own and
+  are not events.
 
 It cannot:
 
@@ -544,6 +553,10 @@ key, because verify cannot know about a key it was never given.
   a hash. The agent can arrange that for its own large file writes by
   flooding large messages, which `intake-bytes-full` and `intake-flood`
   report. What was cut is neither analysed nor readable later.
+- **Stored tool input is capped.** A `tool_input` over `input_max_bytes`
+  (1 MiB by default) and a `tool_response` over 8 KiB are stored as their
+  size, their SHA-256 and their first part. The analysis ran on what the
+  hook sent; what is kept to read later is the head.
 - **Retention can stall.** When retention meets a segment whose age it
   cannot tell, it stops there and raises `retention-stalled` (medium, at
   most once a day); the log then grows past `retention_days` until someone

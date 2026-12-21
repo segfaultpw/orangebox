@@ -3,9 +3,11 @@
 A flight recorder for AI coding agents. An aircraft's flight recorder is not
 there to fly the plane; it keeps an account of what happened that nobody on
 board can edit afterwards. orangebox does the same for an agent such as
-Claude Code: every command it runs, every file it writes, every prompt and
-permission decision is written to a local, hash-chained log by a daemon
-running under its own system user. The hook waits at most 400 ms for the
+Claude Code: every tool call the harness reports (the commands it runs,
+the files it writes), every prompt and permission decision is written to a
+local, hash-chained log by a daemon running under its own system user. What
+the harness does not report is not there: what a program does once it has
+been started, and a session whose hooks do not run. The hook waits at most 400 ms for the
 daemon to confirm the entry, so normally a command is on record before it
 runs; past that the hook gives up, so the agent is never held up for longer
 than 400 ms, and the event, if it was sent, is written after the tool may
@@ -329,8 +331,11 @@ systemctl --user enable --now orangebox-notify.service
 ```
 
 The notifier runs as your user, so the agent can stop it. The webhook is
-sent by the daemon itself, and the agent cannot stop it without root. To
-turn it on, set it in `/etc/orangebox/config.toml`:
+sent by the daemon itself, which the agent cannot stop without root. It
+can still crowd it: the daemon keeps 1,024 alerts waiting for delivery,
+and enough forged findings push a real one out before it is sent. That is
+loud in the log and in what does arrive, and every finding is in the log
+either way. To turn it on, set it in `/etc/orangebox/config.toml`:
 
 ```toml
 [webhook]

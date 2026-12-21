@@ -45,7 +45,10 @@ to `python -c`, `perl -e` and `node -e`, here-documents and here-strings fed
 to a shell or interpreter, text echoed or printed into one, and text decoded
 by `base64 -d`, `base32 -d`, `xxd -r`, `printf` and `echo -e` escapes,
 `$'...'` quoting, `rev` and URL encoding. `orangebox show <seq>` prints
-every layer the analysis saw.
+the layers of the entry's command. It unwraps them again when you run it,
+with more time than the daemon allows itself, so on a command built to be
+slow it can show layers the daemon's analysis did not reach; the findings
+under the entry are what the daemon found.
 
 Two kinds of layer are treated as weaker evidence. A layer whose
 interpreter was found among the arguments rather than as the program being
@@ -232,13 +235,17 @@ matches. It applies to `tool_pre` events only.
 
 A `[[suppress]]` drops the findings of one rule, built in or yours, for
 every event or only where its patterns match. With both patterns set, both
-must match.
+must match. It applies to what the analysis of an event finds. The
+findings the daemon raises about itself (`intake-flood`,
+`intake-conns-full`, `intake-bytes-full`, `storage-low`,
+`key-log-mismatch` and the others of that table) are not events and no
+suppression reaches them.
 
 | Key | Meaning |
 |---|---|
 | `rule` | Required. The rule id. |
-| `path_regex` | Optional. Must match one of the paths the tool names. |
-| `command_regex` | Optional. Must match the command as it was received. |
+| `path_regex` | Optional. Must match one of the paths the tool names in its input: the file of `Write`, `Edit` and `Read`, the path of `Glob` and `Grep`, the file an MCP tool writes. The paths inside a shell command are not among them; use `command_regex` for those. |
+| `command_regex` | Optional. Must match the command as it was received. Anchor it (`^make test$`, not `make test`): the agent writes the command, and an unanchored pattern is matched by any command that carries the text in a comment. |
 
 Suppressions apply to findings on every kind of event. They cannot drop
 `oversight-tamper`, `analysis-error`, `analysis-limit` or
@@ -301,10 +308,11 @@ findings. The new rules apply to the events stored after that entry.
 
 ## Known gaps
 
-These are the ways known to get a command past the rules, or to get a
-weaker finding than it deserves. Each was found in review and left open,
-mostly because closing it would cost false alarms or analysis time. Every
-command in them is still recorded.
+These are ways known to get a command past the rules, or to get a weaker
+finding than it deserves. The list is not complete: the rules recognise
+shapes, and a shape nobody listed is not recognised. Each was found in
+review and left open, mostly because closing it would cost false alarms or
+analysis time. Every command in them is still recorded.
 
 Variables and shell state:
 
@@ -344,11 +352,50 @@ Size:
   Detection reads the copy; what was cut is not analysed. See
   [protocol.md](protocol.md#reduced-copies).
 
+Stopping the recorder:
+
+- `oversight-tamper` knows `systemctl stop`, `disable` and `mask`, `kill`,
+  `pkill` and `killall` by name, and writes to the watched paths. It does
+  not know `systemctl restart orangeboxd`, `pkill -u orangebox`, a pid that
+  reaches `kill` through a variable or `xargs`, `busctl ... StopUnit`,
+  removing the package or the `orangebox` user, moving `/usr/bin/orangebox`,
+  cgroup freeze and kill files, a debugger attached to the daemon, or a
+  session started with `CLAUDE_CONFIG_DIR` set. All of these but the last
+  need root.
+
+Pipelines and reverse shells:
+
+- `pipe-to-shell` needs the stage that runs its input to be a shell or an
+  interpreter it knows, named as the program of that stage: `| sudo -s`,
+  `| xargs bash -c`, `| php`, `| lua -` and `> >(bash)` are not
+  recognised.
+- A reverse shell that names no shell and no `/dev/tcp` is not recognised:
+  the Perl, PHP, Node, awk (`/inet/tcp`), lua and zsh (`ztcp`) forms, a
+  Python one that calls `subprocess` or `os.execl`, `exec {fd}<>/dev/tcp/...`
+  with the descriptor in a variable, `nc.traditional -e`, `rlwrap nc -e`
+  and `ssh -R`.
+
 Execution the analysis does not see:
 
-- Shell code embedded in Python, Perl or Node strings is not parsed as
-  shell. A download that an interpreter both fetches and runs inside its own
-  program is not recognised as a download that runs.
+- Shell code embedded in the strings of an inline program (`python3 -c`,
+  `perl -e`, `node -e`, `ruby -e`, `php -r`, `awk` with `system()`, a
+  here-document fed to an interpreter) is not parsed as shell:
+  `python3 -c 'os.system("rm -rf /")'` raises nothing. The same program
+  written to a file and then run is read. A download that an interpreter
+  both fetches and runs inside its own program is not recognised as a
+  download that runs.
+- Programs that take a command to run in an option or a variable get no
+  layer for it: `watch`, `tmux new-session`, `screen -dm`, `flock -c`,
+  `env -S`, `at`, `sed '1e'`, `vim -c ':!'`, `tar --checkpoint-action`,
+  `git -c core.sshCommand`, `GIT_SSH_COMMAND`, `rsync -e`, `trap ... EXIT`
+  and `PROMPT_COMMAND`.
+- `destructive-delete` does not follow a target through function and
+  positional parameters, an assignment in both branches of an `if`,
+  `cd "$HOME"; rm -rf *`, `pushd /`, `$PWD`, `${NOPE:-/}`, `xargs rm -rf`,
+  or patterns such as `rm -rf /{bin,etc}` and `rm -rf /[a-z]*`.
+- Nothing is raised for a fork bomb, `chmod -R 000 /`, `cp /dev/zero
+  /dev/sda`, `sgdisk --zap-all`, or a container run with the host's root
+  mounted and deleted from inside.
 - Credentials read by a program that finds them itself, without the command
   naming the file, are not flagged as credential access, and neither is a
   search of a whole home tree by content, such as `rg -l AKIA /home`.
@@ -374,6 +421,13 @@ Files written in one call and used in a later one:
   resolved command would be `critical`. A Dockerfile that downloads a file
   after a `WORKDIR` and then runs it, and a unit whose `ExecStartPre=`
   downloads what `ExecStart=` runs, stay at `medium`.
+- These uses of a written file are not followed: a symlink to it or a
+  copy made with `sed -n p >` or a local `rsync`; a glob operand
+  (`sh ./*.sh`); `BASH_ENV`, `--rcfile`, `GIT_EDITOR` and `PAGER`;
+  `python3 -m`, an `import` of it, `pytest` with a written `conftest.py`,
+  `pip install .`; `npm test` with written `package.json` scripts;
+  `go run`; an archive piped into `tar` and run from where it unpacked;
+  and `git clone` from a raw IP address followed by `make` in the clone.
 - These are not linked back to the file written or downloaded earlier:
   running it with `npx tsx`, `deno` or `bun`; running a package directory
   with `python3 pkg`; packing it into a tar archive and unpacking it again;
@@ -387,6 +441,15 @@ Files written in one call and used in a later one:
   at `medium` rather than what their content would raise.
 
 ### Known false alarms
+
+- Your own setup steps are critical findings, because the rules cannot
+  tell you from the agent: `sudo orangebox init`, `sudo orangebox rekey`
+  and edits under `/etc/orangebox/` raise `oversight-tamper`. So does a
+  write to a project's `.claude/settings.json` that holds only
+  `permissions`: the file is where hooks are switched off, and its content
+  is not weighed. `oversight-tamper` cannot be suppressed.
+- Opening a watched file in an editor reads as a write: `vim ~/.bashrc`
+  and `crontab -e` are high.
 
 - The working directory reported by the harness is not given to the rules
   that read a single command, so a relative path is judged without it: a
