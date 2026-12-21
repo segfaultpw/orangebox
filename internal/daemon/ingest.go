@@ -4,10 +4,8 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/client"
@@ -322,18 +320,15 @@ func peerCred(c *net.UnixConn) (*entry.Peer, error) {
 		return nil, err
 	}
 	var (
-		cred *syscall.Ucred
-		cerr error
+		peer *entry.Peer
+		perr error
 	)
 	if err := rc.Control(func(fd uintptr) {
-		cred, cerr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED) //nolint:gosec // descriptors fit in an int
+		peer, perr = peerOf(int(fd)) //nolint:gosec // descriptors fit in an int
 	}); err != nil {
 		return nil, err
 	}
-	if cerr != nil {
-		return nil, os.NewSyscallError("getsockopt SO_PEERCRED", cerr)
-	}
-	return &entry.Peer{UID: cred.Uid, GID: cred.Gid, PID: cred.Pid}, nil
+	return peer, perr
 }
 
 func pidOf(p *entry.Peer) string {

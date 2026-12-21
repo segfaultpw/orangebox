@@ -25,9 +25,6 @@ import (
 	"github.com/segfaultpw/orangebox/internal/adapter/opencode"
 )
 
-// DefaultBin is where the package installs the hook client.
-const DefaultBin = "/usr/bin/orangebox"
-
 // hookName is the name the recorder's hook carries where a harness names
 // its hooks.
 const hookName = "orangebox"
@@ -81,18 +78,18 @@ func All() []Harness {
 	return []Harness{
 		{
 			Name: claudecode.Name, Title: "Claude Code", Program: "claude",
-			File:   "/etc/claude-code/managed-settings.d/50-orangebox.json",
+			File:   claudeFile,
 			Events: claudecode.HookEvents(), Packaged: true, timeout: 2, matcher: "*",
 		},
 		{
 			Name: codex.Name, Title: "Codex", Program: "codex",
-			File:   "/etc/codex/hooks.json",
+			File:   codexFile,
 			Events: codex.HookEvents(), timeout: 2,
 			problems: codexProblems, require: codexRequire,
 		},
 		{
 			Name: gemini.Name, Title: "Gemini CLI", Program: "gemini",
-			File:   "/etc/gemini-cli/settings.json",
+			File:   geminiFile,
 			Events: gemini.HookEvents(), timeout: 2000, matcher: "*", named: true,
 			settings: geminiSettings, problems: geminiProblems,
 		},

@@ -19,7 +19,7 @@ import (
 func runNotify(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	return notifyMain(ctx, args, stderr, notify.NewDBusSender)
+	return notifyMain(ctx, args, stderr, notify.NewDesktopSender)
 }
 
 // notifyMain is runNotify until ctx is done, with connect giving the

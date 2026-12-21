@@ -23,14 +23,11 @@ import (
 var opencodePlugin string
 
 const (
-	opencodePluginFile = "/etc/opencode/plugins/orangebox.js"
-	opencodeConfig     = "/etc/opencode/opencode.json"
-	opencodeConfigC    = "/etc/opencode/opencode.jsonc"
 	// opencodeID is the id the plugin defines, by which a configuration
 	// turns it on and off.
 	opencodeID = "orangebox"
 	// pluginBin is the line of the plugin that names the hook client.
-	pluginBin = `const BIN = "` + DefaultBin + `"`
+	pluginBin = `const BIN = "/usr/bin/orangebox"`
 )
 
 // renderPlugin is the plugin with bin as the hook client it runs.

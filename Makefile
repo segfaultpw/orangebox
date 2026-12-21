@@ -1,4 +1,4 @@
-.PHONY: build test test-load fmt lint check
+.PHONY: build test test-load fmt lint check vet-darwin
 
 # -trimpath keeps the builder's paths out of the binaries. They are static
 # and not position independent on purpose: a Go PIE built without cgo asks
@@ -48,8 +48,15 @@ check:
 	@$(LIST_GO_DIRS) && unformatted=$$(gofmt -l $$dirs) && \
 		{ test -z "$$unformatted" || { echo "gofmt needed on:"; echo "$$unformatted"; exit 1; }; }
 	go vet ./...
+	$(MAKE) vet-darwin
 	$(MAKE) lint
 	$(MAKE) test
+
+# Nothing runs on macOS yet. Vetting for it compiles every package and its
+# tests there, so that the files a port starts from keep compiling.
+vet-darwin:
+	GOOS=darwin GOARCH=arm64 go vet ./...
+	GOOS=darwin GOARCH=amd64 go vet ./...
 
 .PHONY: install uninstall package-arch
 

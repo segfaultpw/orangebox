@@ -14,11 +14,6 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// codexRequirements is the file whose settings no user of Codex can
-// override. Hooks are a feature a config.toml can turn off, a user's own
-// included, unless this file requires it on.
-const codexRequirements = "/etc/codex/requirements.toml"
-
 const requireHooks = "[features]\nhooks = true\n"
 
 var featuresHeader = regexp.MustCompile(`(?m)^[ \t]*\[features\][ \t]*(#.*)?$`)
@@ -156,9 +151,9 @@ var userHome = os.UserHomeDir
 func geminiProblems(root string, doc map[string]json.RawMessage) []string {
 	var problems []string
 	if on, names := geminiHooksConfig(doc); !on {
-		problems = append(problems, filepath.Join(root, "/etc/gemini-cli/settings.json")+" turns hooks off (hooksConfig.enabled)")
+		problems = append(problems, filepath.Join(root, geminiFile)+" turns hooks off (hooksConfig.enabled)")
 	} else if slices.ContainsFunc(names, disablesRecorder) {
-		problems = append(problems, filepath.Join(root, "/etc/gemini-cli/settings.json")+" disables the orangebox hook (hooksConfig.disabled)")
+		problems = append(problems, filepath.Join(root, geminiFile)+" disables the orangebox hook (hooksConfig.disabled)")
 	}
 	home, err := userHome()
 	if err != nil || root != "" {

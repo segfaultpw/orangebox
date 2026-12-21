@@ -1013,7 +1013,7 @@ func passedListener(t *testing.T, dir, name string, fd int) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Dup3(int(f.Fd()), fd, syscall.O_CLOEXEC); err != nil {
+	if err := dupCloexec(int(f.Fd()), fd); err != nil {
 		t.Fatal(err)
 	}
 	_ = f.Close()

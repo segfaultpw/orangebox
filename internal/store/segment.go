@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -146,11 +145,11 @@ func renameNoReplace(root *os.Root, from, to string) error {
 	}
 	var rerr error
 	if err := rc.Control(func(fd uintptr) {
-		rerr = unix.Renameat2(int(fd), from, int(fd), to, unix.RENAME_NOREPLACE) //nolint:gosec // descriptors fit in an int
+		rerr = renameExclusive(int(fd), from, to) //nolint:gosec // descriptors fit in an int
 	}); err != nil {
 		return err
 	}
-	if errors.Is(rerr, unix.EINVAL) || errors.Is(rerr, unix.ENOSYS) {
+	if renameExclusiveUnsupported(rerr) {
 		if _, err := root.Lstat(to); !errors.Is(err, fs.ErrNotExist) {
 			return &os.LinkError{Op: "rename", Old: from, New: to, Err: unix.EEXIST}
 		}
@@ -260,7 +259,7 @@ func fdatasync(f *os.File) error {
 		return fmt.Errorf("sync %s: %w", f.Name(), err)
 	}
 	var serr error
-	if err := rc.Control(func(fd uintptr) { serr = syscall.Fdatasync(int(fd)) }); err != nil {
+	if err := rc.Control(func(fd uintptr) { serr = syncData(int(fd)) }); err != nil {
 		return fmt.Errorf("sync %s: %w", f.Name(), err)
 	}
 	if serr != nil {

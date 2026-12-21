@@ -16,9 +16,6 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// DefaultPath is where the daemon reads its configuration.
-const DefaultPath = "/etc/orangebox/config.toml"
-
 // Severities in increasing order, as accepted by the min_severity keys.
 var Severities = []string{"info", "low", "medium", "high", "critical"}
 
@@ -72,9 +69,9 @@ type Webhook struct {
 // Default returns the configuration used for keys the file leaves out.
 func Default() Config {
 	return Config{
-		StateDir:         "/var/lib/orangebox",
-		RunDir:           "/run/orangebox",
-		RulesDir:         "/etc/orangebox/rules.d",
+		StateDir:         defaultStateDir,
+		RunDir:           defaultRunDir,
+		RulesDir:         defaultRulesDir,
 		SegmentMaxBytes:  256 << 20,
 		HeartbeatSeconds: 60,
 		InputMaxBytes:    1 << 20,
@@ -86,7 +83,7 @@ func Default() Config {
 		Webhook:          Webhook{MinSeverity: "high"},
 		DedupSeconds:     60,
 
-		ManagedSettingsPath: "/etc/claude-code/managed-settings.d/50-orangebox.json",
+		ManagedSettingsPath: defaultManagedSettings,
 	}
 }
 

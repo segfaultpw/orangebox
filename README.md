@@ -627,6 +627,34 @@ mkdir -p "$HOME/.cache/orangebox-test"
 TMPDIR="$HOME/.cache/orangebox-test" make test-load
 ```
 
+### macOS
+
+orangebox runs on Linux. The tree also compiles for macOS, and `make
+check` vets it for both of its architectures so that it keeps compiling,
+but nothing was run there and no package exists: it is where a port
+starts, not a port.
+
+What differs between the two systems is in files named `_linux.go` and
+`_darwin.go`, and the rest is shared:
+
+| Part | Linux | macOS file, and its state |
+|---|---|---|
+| Exclusive rename and sync of a segment | `renameat2`, `fdatasync` | `internal/store/segment_darwin.go`: `renameatx_np` and `F_FULLFSYNC`, compiled and not run |
+| The process behind a connection | `SO_PEERCRED` | `internal/daemon/peer_darwin.go`: `LOCAL_PEERCRED` and `LOCAL_PEERPID`, compiled and not run |
+| Suspend and resume entries | logind | `internal/daemon/sleep_darwin.go`: nothing is watched |
+| Desktop notifications | the freedesktop service | `internal/notify/sender_darwin.go`: returns an error |
+| The pid of the running daemon, for `rekey` | `/proc/locks` | `internal/cli/sys_darwin.go`: returns an error |
+| A descriptor as a path | `/proc/self/fd` | `internal/fdpath/fdpath_darwin.go`: `/dev/fd`, which does not look names up below a directory |
+| Default paths of the daemon | `internal/config/paths_linux.go` | `internal/config/paths_darwin.go`: provisional |
+| System-wide files of the harnesses | `internal/harness/paths_linux.go` | `internal/harness/paths_darwin.go`: provisional, not checked against the harnesses |
+
+Not split, and still written for Linux: `orangebox init` and `status`,
+which call `systemctl`, `usermod` and read the units (the `system`
+interface in `internal/cli/sys.go` is where another service manager goes);
+the sockets systemd passes to the daemon, which creates its own when it
+gets none; the paths the detection rules know as the recorder's and the
+harnesses' own; and everything under `packaging/`.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).

@@ -223,7 +223,7 @@ func Run(ctx context.Context, cfg config.Config, configPath string) error {
 	}
 	d := New(cfg, configPath)
 	d.EnableDetection()
-	d.sleepSrc = logindSource{}
+	d.sleepSrc = systemSleepSource()
 	return d.Run(ctx)
 }
 

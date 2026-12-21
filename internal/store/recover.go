@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
+	"github.com/segfaultpw/orangebox/internal/fdpath"
 	"github.com/segfaultpw/orangebox/internal/seal"
 )
 
@@ -432,9 +432,9 @@ func (s *Store) inspectNextKey() sideFile {
 	case open.Size() != nextKeyBytes:
 		return sideFile{kind: sideDamaged, why: fmt.Sprintf("it is %d bytes, not %d", open.Size(), nextKeyBytes)}
 	}
-	// The descriptor's own link in /proc reopens the same file whatever
-	// happens to its name.
-	st, err := seal.LoadState("/proc/self/fd/" + strconv.Itoa(int(f.Fd()))) //nolint:gosec // descriptors fit in an int
+	// The descriptor's own path reopens the same file whatever happens to
+	// its name.
+	st, err := seal.LoadState(fdpath.Of(int(f.Fd()))) //nolint:gosec // descriptors fit in an int
 	if err != nil {
 		return sideFile{kind: sideDamaged, why: "it is not a valid key file"}
 	}
