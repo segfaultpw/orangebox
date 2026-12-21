@@ -44,7 +44,7 @@ func TestOpencodeInstallAndRemove(t *testing.T) {
 		t.Fatalf("second install: %q %v", notes, err)
 	}
 	// Another client is another plugin file.
-	if notes, err = h.Install(root, DefaultBin); err != nil || len(notes) != 1 || !strings.Contains(read(t, plugin), pluginBin) {
+	if notes, err = h.Install(root, DefaultBin); err != nil || len(notes) != 1 || !strings.Contains(read(t, plugin), binLine(DefaultBin)) {
 		t.Fatalf("install with the default client: %q %v", notes, err)
 	}
 
@@ -133,7 +133,7 @@ func TestOpencodeProblems(t *testing.T) {
 		t.Fatalf("install did not bring the plugin up to date: %+v", st)
 	}
 	// A client that is not orangebox is not this plugin either.
-	write(t, plugin, strings.Replace(read(t, plugin), pluginBin, `const BIN = "/tmp/other"`, 1))
+	write(t, plugin, strings.Replace(read(t, plugin), binLine(DefaultBin), `const BIN = "/tmp/other"`, 1))
 	if st, _ := h.State(root); st.OK() {
 		t.Fatalf("a plugin that runs another program reads as the recorder's: %+v", st)
 	}
@@ -316,4 +316,10 @@ process.exit(0)
 			t.Errorf("a session of another location was sent: %v", m)
 		}
 	}
+}
+
+// binLine is the line of an installed plugin that names the hook client bin.
+func binLine(bin string) string {
+	quoted, _ := json.Marshal(bin)
+	return "const BIN = " + string(quoted)
 }

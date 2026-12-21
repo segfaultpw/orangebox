@@ -110,7 +110,7 @@ func TestCodexInstallAndRemove(t *testing.T) {
 		t.Fatalf("%d events registered, want %d", len(hooks), len(h.Events))
 	}
 	want := map[string]any{"hooks": []any{map[string]any{
-		"type": "command", "command": "/usr/bin/orangebox hook --harness codex", "timeout": float64(2),
+		"type": "command", "command": DefaultBin + " hook --harness codex", "timeout": float64(2),
 	}}}
 	if got := hooks["PreToolUse"].([]any)[0]; !reflect.DeepEqual(got, want) {
 		t.Errorf("group %v, want %v", got, want)
@@ -299,7 +299,7 @@ func TestGeminiInstall(t *testing.T) {
 		t.Errorf("other settings were lost: %v", doc)
 	}
 	want := map[string]any{"matcher": "*", "hooks": []any{map[string]any{
-		"name": "orangebox", "type": "command", "command": "/usr/bin/orangebox hook --harness gemini-cli", "timeout": float64(2000),
+		"name": "orangebox", "type": "command", "command": DefaultBin + " hook --harness gemini-cli", "timeout": float64(2000),
 	}}}
 	hooks := doc["hooks"].(map[string]any)
 	if got := hooks["BeforeTool"].([]any)[0]; !reflect.DeepEqual(got, want) || len(hooks) != 8 {

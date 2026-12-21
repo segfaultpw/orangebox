@@ -11,9 +11,9 @@ import (
 
 func TestDefaultsMatchSpec(t *testing.T) {
 	want := Config{
-		StateDir:         "/var/lib/orangebox",
-		RunDir:           "/run/orangebox",
-		RulesDir:         "/etc/orangebox/rules.d",
+		StateDir:         wantStateDir,
+		RunDir:           wantRunDir,
+		RulesDir:         wantRulesDir,
 		SegmentMaxBytes:  256 << 20,
 		HeartbeatSeconds: 60,
 		InputMaxBytes:    1 << 20,
@@ -26,16 +26,16 @@ func TestDefaultsMatchSpec(t *testing.T) {
 		Webhook:          Webhook{URL: "", MinSeverity: "high"},
 		DedupSeconds:     60,
 
-		ManagedSettingsPath: "/etc/claude-code/managed-settings.d/50-orangebox.json",
+		ManagedSettingsPath: wantManagedSettings,
 	}
 	if got := Default(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Default() = %+v\nwant        %+v", got, want)
 	}
 	d := Default()
-	if d.IngestSocket() != "/run/orangebox/ingest.sock" || d.AlertsSocket() != "/run/orangebox/alerts.sock" {
+	if d.IngestSocket() != wantRunDir+"/ingest.sock" || d.AlertsSocket() != wantRunDir+"/alerts.sock" {
 		t.Fatalf("sockets %q %q", d.IngestSocket(), d.AlertsSocket())
 	}
-	if DefaultPath != "/etc/orangebox/config.toml" {
+	if DefaultPath != wantDefaultPath {
 		t.Fatalf("DefaultPath = %q", DefaultPath)
 	}
 }

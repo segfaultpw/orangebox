@@ -16,9 +16,7 @@ import (
 )
 
 const (
-	// daemonAccount is the user and group orangeboxd runs as.
-	daemonAccount = "orangebox"
-	stateDirMode  = 0o750
+	stateDirMode = 0o750
 	// chainFileMode is that of the log's segments: the name of the first
 	// chain is as public as the headers it goes into.
 	chainFileMode = 0o640
@@ -39,7 +37,7 @@ with root cannot be detected. If you lose it, run "sudo orangebox rekey".
 `
 
 const initNextSteps = `
-Log out and back in so your user picks up the "orangebox" group, then run:
+Log out and back in so your user picks up the "` + daemonAccount + `" group, then run:
   orangebox status
 Claude Code is recorded from its next session on. To record Codex,
 Gemini CLI and OpenCode as well, run:
@@ -205,8 +203,8 @@ func finishInit(a adminFlags, sys System, stdout, stderr io.Writer) int {
 		sudoUser = ""
 	}
 	if sudoUser == "" {
-		text := "\nNo sudo user was found, so no account was added to group \"orangebox\". Add yours with:\n" +
-			"  sudo usermod -aG orangebox <user>\n"
+		text := "\nNo sudo user was found, so no account was added to group \"" + daemonAccount + "\". Add yours with:\n" +
+			"  " + groupAddCommand("<user>") + "\n"
 		if !a.noSystemd {
 			text += "and enable the desktop notifier as that user with:\n" +
 				"  systemctl --user enable --now " + notifyUnit + "\n"
@@ -219,7 +217,7 @@ func finishInit(a adminFlags, sys System, stdout, stderr io.Writer) int {
 		case errors.As(err, &unknown):
 			failed = true
 			_, _ = fmt.Fprintf(stderr, "orangebox: the account %s does not exist, so it was not added to group %s; "+
-				"add your own account with: sudo usermod -aG %s <name>.%s\n", clean(sudoUser), daemonAccount, daemonAccount, keyStillValid)
+				"add your own account with: %s.%s\n", clean(sudoUser), daemonAccount, groupAddCommand("<name>"), keyStillValid)
 			// No notifier is enabled for an account that does not exist.
 			sudoUser = ""
 		case err != nil:

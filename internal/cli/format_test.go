@@ -241,7 +241,7 @@ func TestNoColorWhenNotATerminal(t *testing.T) {
 func TestPermissionErrorMessage(t *testing.T) {
 	dir := t.TempDir()
 	err := fmt.Errorf("open log directory: %w", &fs.PathError{Op: "openat", Path: dir, Err: fs.ErrPermission})
-	want := "orangebox: cannot read " + dir + `: add your user to group "orangebox" (sudo usermod -aG orangebox $USER) and log in again`
+	want := "orangebox: cannot read " + dir + ": " + wantGroupHint
 	if got := readError(dir, err); got != want {
 		t.Fatalf("readError = %q\nwant        %q", got, want)
 	}
@@ -260,7 +260,7 @@ func TestPermissionErrorMessage(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
 	for _, cmd := range []string{"log", "alerts", "sessions", "head"} {
 		code, out, errs := runMain([]string{cmd, "--dir", locked}, nil)
-		wantErr := "orangebox: cannot read " + locked + `: add your user to group "orangebox" (sudo usermod -aG orangebox $USER) and log in again` + "\n"
+		wantErr := "orangebox: cannot read " + locked + ": " + wantGroupHint + "\n"
 		if code != 1 || out != "" || errs != wantErr {
 			t.Errorf("%s: %d %q %q", cmd, code, out, errs)
 		}

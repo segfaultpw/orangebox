@@ -848,7 +848,7 @@ func TestUnreadableDirGivesGroupHint(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(i.StateDir, 0o750) })
-	hint := "orangebox: cannot read " + i.StateDir + `: add your user to group "orangebox" (sudo usermod -aG orangebox $USER) and log in again` + "\n"
+	hint := "orangebox: cannot read " + i.StateDir + ": " + wantGroupHint + "\n"
 	for _, args := range [][]string{
 		{"log"}, {"alerts"}, {"sessions"}, {"tail"}, {"head"}, {"show", "1"}, {"verify", "--no-key"},
 	} {

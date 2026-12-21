@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	groupHint      = `add your user to group "orangebox" (sudo usermod -aG orangebox $USER) and log in again`
+	groupHint      = `add your user to group "` + daemonAccount + `" (` + groupAddUser + `) and log in again`
 	notInitialized = "orangebox: not initialized, run: sudo orangebox init"
 )
 

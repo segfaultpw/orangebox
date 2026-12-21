@@ -102,12 +102,12 @@ func TestManagedSettingsIsValidAndCoversEveryEvent(t *testing.T) {
 }
 
 func TestDefaultConfigLoadsToDefaults(t *testing.T) {
-	cfg, sum, err := config.Load("config.toml")
+	cfg, sum, err := config.Load(defaultConfigFile)
 	if err != nil {
 		t.Fatalf("load packaged config: %v", err)
 	}
 	if sum == [32]byte{} {
-		t.Fatal("config.Load did not find packaging/config.toml")
+		t.Fatalf("config.Load did not find packaging/%s", defaultConfigFile)
 	}
 	if !reflect.DeepEqual(cfg, config.Default()) {
 		t.Fatalf("packaged config loads to\n%+v\nwant the defaults\n%+v", cfg, config.Default())
@@ -116,7 +116,7 @@ func TestDefaultConfigLoadsToDefaults(t *testing.T) {
 	// Every key is shipped commented out with its default value, so the
 	// file documents the defaults without pinning them across upgrades.
 	// Uncommented, it must still load to the defaults and name every key.
-	uncommented := uncommentSettings(readFile(t, "config.toml"))
+	uncommented := uncommentSettings(readFile(t, defaultConfigFile))
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, uncommented, 0o600); err != nil {
 		t.Fatal(err)

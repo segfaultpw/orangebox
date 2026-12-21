@@ -38,7 +38,7 @@ type fakeSystem struct {
 
 func newFakeSystem() *fakeSystem {
 	self := [2]int{os.Getuid(), os.Getgid()}
-	return &fakeSystem{users: map[string][2]int{"orangebox": self, "alice": self}, fail: map[string]error{}}
+	return &fakeSystem{users: map[string][2]int{wantAccount: self, "alice": self}, fail: map[string]error{}}
 }
 
 func (f *fakeSystem) record(call string) error {
@@ -134,7 +134,7 @@ func wantInitBlock(k seal.Key) string {
 		"You need it for \"orangebox verify\". Without it, tampering by a process\n" +
 		"with root cannot be detected. If you lose it, run \"sudo orangebox rekey\".\n" +
 		"\n" +
-		"Log out and back in so your user picks up the \"orangebox\" group, then run:\n" +
+		"Log out and back in so your user picks up the \"" + wantAccount + "\" group, then run:\n" +
 		"  orangebox status\n" +
 		"Claude Code is recorded from its next session on. To record Codex,\n" +
 		"Gemini CLI and OpenCode as well, run:\n" +
@@ -364,7 +364,7 @@ func TestInitStepFailureKeepsThePrintedKey(t *testing.T) {
 	}{
 		"group": {
 			fail: "addgroup",
-			want: "orangebox: adding alice to group orangebox failed: boom. The key printed above is still the valid key for this installation.\n",
+			want: "orangebox: adding alice to group " + wantAccount + " failed: boom. The key printed above is still the valid key for this installation.\n",
 		},
 		"units": {
 			fail: "systemctl enable",
@@ -399,8 +399,8 @@ func TestInitWithUnknownSudoUser(t *testing.T) {
 	dir, cfg := initDir(t)
 	sys := newFakeSystem()
 	code, out, errs := runAdmin(sys, initArgs(dir, cfg)...)
-	want := "orangebox: the account bob does not exist, so it was not added to group orangebox; " +
-		"add your own account with: sudo usermod -aG orangebox <name>. The key printed above is still the valid key for this installation.\n"
+	want := "orangebox: the account bob does not exist, so it was not added to group " + wantAccount + "; " +
+		"add your own account with: " + wantGroupAdd("<name>") + ". The key printed above is still the valid key for this installation.\n"
 	if code != 1 || errs != want {
 		t.Fatalf("init: %d %q, want stderr %q", code, errs, want)
 	}
@@ -434,8 +434,8 @@ func TestInitWithoutSudoUser(t *testing.T) {
 				t.Fatalf("init: %d %q %q", code, out, errs)
 			}
 			want := wantInitBlock(printedKey(t, dir, out)) + "\n" +
-				"No sudo user was found, so no account was added to group \"orangebox\". Add yours with:\n" +
-				"  sudo usermod -aG orangebox <user>\n" +
+				"No sudo user was found, so no account was added to group \"" + wantAccount + "\". Add yours with:\n" +
+				"  " + wantGroupAdd("<user>") + "\n" +
 				"and enable the desktop notifier as that user with:\n" +
 				"  systemctl --user enable --now orangebox-notify.service\n"
 			if out != want {
@@ -503,7 +503,7 @@ func TestInitKeyFileFailurePrintsNoKey(t *testing.T) {
 		},
 		"owner not applied": {
 			prepare: func(sys *fakeSystem, keyPath string) {
-				sys.users["orangebox"] = [2]int{os.Getuid() + 1, os.Getgid()}
+				sys.users[wantAccount] = [2]int{os.Getuid() + 1, os.Getgid()}
 			},
 			want: "cannot prepare the state directory: ",
 		},
@@ -536,7 +536,7 @@ func TestInitKeyFileFailurePrintsNoKey(t *testing.T) {
 func TestInitWithoutDaemonUser(t *testing.T) {
 	dir, cfg := initDir(t)
 	sys := newFakeSystem()
-	delete(sys.users, "orangebox")
+	delete(sys.users, wantAccount)
 	code, out, errs := runAdmin(sys, initArgs(dir, cfg)...)
 	want := "orangebox: user \"orangebox\" does not exist; install the orangebox package (or run sudo make install) first\n"
 	if code != 1 || out != "" || errs != want {
