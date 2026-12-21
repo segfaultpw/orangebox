@@ -382,9 +382,37 @@ var netcatSpec = optSpec{short: "IiMmOPpqsTVWwXxecgGo", long: set(
 	"--wait", "--idle-timeout", "--output", "--hex-dump", "--append-output", "--max-conns", "--allow", "--deny",
 )}
 
+// netcatRunsCommand reads -c, which takes a command in ncat and the
+// traditional netcat and asks for TLS, with no value, in the OpenBSD one.
+// Read as an option with a value, the TLS form leaves the host as the
+// value and the port as the only operand: nc -c example.com 443. A
+// command form has the host and the port as operands, or listens.
+func netcatRunsCommand(opts []opt, ops []string) bool {
+	for _, o := range opts {
+		if o.name != "-c" {
+			continue
+		}
+		tls := len(ops) == 1 && isDigits(ops[0]) && !strings.ContainsAny(o.val, "/ \t;|&") && !hasOpt(opts, "-l", "--listen")
+		if !tls {
+			return true
+		}
+	}
+	return false
+}
+
+// isDigits reports a word made of decimal digits only.
+func isDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
 func (cs *catState) netcat(v *view) {
 	opts, ops := scanArgs(v.args, netcatSpec)
-	if hasOpt(opts, "-e", "-c", "--exec", "--sh-exec", "--lua-exec") {
+	if hasOpt(opts, "-e", "--exec", "--sh-exec", "--lua-exec") || netcatRunsCommand(opts, ops) {
 		cs.rs.add(ruleReverseShell, Critical, v.base+" runs a program on a network connection", v.evidence())
 	}
 	if hasOpt(opts, "-U", "--unixsock") {
