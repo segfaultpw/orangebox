@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/segfaultpw/orangebox/internal/entry"
-	"github.com/segfaultpw/orangebox/internal/fdpath"
 	"github.com/segfaultpw/orangebox/internal/seal"
 )
 
@@ -432,9 +431,9 @@ func (s *Store) inspectNextKey() sideFile {
 	case open.Size() != nextKeyBytes:
 		return sideFile{kind: sideDamaged, why: fmt.Sprintf("it is %d bytes, not %d", open.Size(), nextKeyBytes)}
 	}
-	// The descriptor's own path reopens the same file whatever happens to
-	// its name.
-	st, err := seal.LoadState(fdpath.Of(int(f.Fd()))) //nolint:gosec // descriptors fit in an int
+	// Read through the descriptor: the file that was checked, whatever
+	// happens to its name.
+	st, err := seal.ReadState(f)
 	if err != nil {
 		return sideFile{kind: sideDamaged, why: "it is not a valid key file"}
 	}

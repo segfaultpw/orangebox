@@ -263,3 +263,52 @@ func inode(t *testing.T, path string) uint64 {
 	}
 	return st.Ino
 }
+
+// TestReadStateReadsAnOpenFile: a key file that is already open is read
+// through its descriptor, whatever has become of its name.
+func TestReadStateReadsAnOpenFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "seal.key")
+	want := State{Seq: 7, Key: Key{1, 2, 3}}
+	if err := SaveState(path, want); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadState(f)
+	if err != nil || got != want {
+		t.Fatalf("ReadState = %+v %v, want %+v", got, err, want)
+	}
+	// It reads the file from its start, wherever the descriptor stands.
+	if got, err = ReadState(f); err != nil || got != want {
+		t.Fatalf("second ReadState = %+v %v", got, err)
+	}
+}
+
+// TestReadStateRejectsWhatIsNotAKeyFile: the checks are those of LoadState.
+func TestReadStateRejectsWhatIsNotAKeyFile(t *testing.T) {
+	for name, data := range map[string][]byte{
+		"short":     []byte("OBX1"),
+		"long":      bytes.Repeat([]byte{1}, keyFileSize+1),
+		"bad magic": bytes.Repeat([]byte{1}, keyFileSize),
+		"empty":     nil,
+	} {
+		path := filepath.Join(t.TempDir(), "k")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadState(f); err == nil {
+			t.Errorf("%s: read as a key file", name)
+		}
+		_ = f.Close()
+	}
+}

@@ -177,7 +177,11 @@ func checkFresh(d *stateDir, stderr io.Writer) (int, bool) {
 	case found:
 		return fail(stderr, "%s exists, left by an interrupted rekey; do not run init over it", d.join(store.NextKeyFileName)), false
 	}
-	segs, err := store.ListSegments(d.readPath())
+	logDir, err := d.readPath()
+	if err != nil {
+		return fail(stderr, "cannot read %s: %s", d.path, rootCause(err)), false
+	}
+	segs, err := store.ListSegments(logDir)
 	switch {
 	case err != nil:
 		return fail(stderr, "cannot read %s: %s", d.path, rootCause(err)), false

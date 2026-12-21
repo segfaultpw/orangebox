@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -34,11 +35,28 @@ func LoadState(path string) (State, error) {
 	if err != nil {
 		return State{}, fmt.Errorf("read key file: %w", err)
 	}
+	return decodeState(path, data)
+}
+
+// ReadState reads and validates the key file f is open on, from its start
+// and through the descriptor, so it reads that file whatever has become of
+// its name.
+func ReadState(f *os.File) (State, error) {
+	// One byte more than a key file holds shows a file that is too long.
+	data := make([]byte, keyFileSize+1)
+	n, err := f.ReadAt(data, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return State{}, fmt.Errorf("read key file: %w", err)
+	}
+	return decodeState(f.Name(), data[:n])
+}
+
+func decodeState(name string, data []byte) (State, error) {
 	if len(data) != keyFileSize {
-		return State{}, fmt.Errorf("key file %s has %d bytes, want %d", path, len(data), keyFileSize)
+		return State{}, fmt.Errorf("key file %s has %d bytes, want %d", name, len(data), keyFileSize)
 	}
 	if !bytes.HasPrefix(data, []byte(magic)) {
-		return State{}, fmt.Errorf("key file %s has a bad magic number", path)
+		return State{}, fmt.Errorf("key file %s has a bad magic number", name)
 	}
 	var s State
 	s.Seq = binary.BigEndian.Uint64(data[len(magic) : len(magic)+8])

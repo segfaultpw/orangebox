@@ -17,7 +17,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/segfaultpw/orangebox/internal/daemon"
-	"github.com/segfaultpw/orangebox/internal/fdpath"
 	"github.com/segfaultpw/orangebox/internal/seal"
 )
 
@@ -127,13 +126,6 @@ func openStateDir(path string) (*stateDir, error) {
 }
 
 func (d *stateDir) Close() error { return d.f.Close() }
-
-// readPath names the opened directory for code that takes a path, such as
-// the store's readers. It resolves to this directory even if its name is
-// replaced, and those readers do not follow links out of it.
-func (d *stateDir) readPath() string {
-	return fdpath.Of(d.fd)
-}
 
 func (d *stateDir) join(name string) string { return filepath.Join(d.path, name) }
 

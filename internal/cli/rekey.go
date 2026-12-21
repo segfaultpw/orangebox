@@ -104,13 +104,17 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 	}
 	// The log is read up to its end now, so the entries the handover writes
 	// are the only ones read later.
-	fl, err := followerAtEnd(d.readPath())
+	logDir, err := d.readPath()
+	if err != nil {
+		return failRead(stderr, dir, err)
+	}
+	fl, err := followerAtEnd(logDir)
 	if err != nil {
 		return failRead(stderr, dir, err)
 	}
 	// The new chain's tag covers its ordinal, which is settled now: the one
 	// after the chain the log is in.
-	chains, lastSeq, err := store.Chains(d.readPath())
+	chains, lastSeq, err := store.Chains(logDir)
 	if err != nil {
 		return failRead(stderr, dir, err)
 	}

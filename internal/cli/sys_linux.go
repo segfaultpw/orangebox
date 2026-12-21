@@ -7,7 +7,16 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/segfaultpw/orangebox/internal/fdpath"
 )
+
+// readPath names the opened directory for code that takes a path, such as
+// the store's readers. It resolves to this directory even if its name is
+// replaced, and those readers do not follow links out of it.
+func (d *stateDir) readPath() (string, error) {
+	return fdpath.Of(d.fd), nil
+}
 
 // lockHolder is the pid of the process that holds the lock on the file
 // lock describes, or 0 when no process holds it.
