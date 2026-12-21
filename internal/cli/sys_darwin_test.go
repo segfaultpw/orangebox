@@ -3,10 +3,69 @@ package cli
 import (
 	"io/fs"
 	"os"
+	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+// needsLockHolder skips a test that finds the running daemon by the lock
+// it holds, which macOS cannot.
+func needsLockHolder(t *testing.T) {
+	t.Helper()
+	t.Skip(errNoLockHolder.Error())
+}
+
+// TestHostSystemCommandLines: the four things init and rekey ask of the
+// service manager, carried out with launchd, and anything else refused.
+func TestHostSystemCommandLines(t *testing.T) {
+	var got []string
+	h := hostSystem{command: func(name string, args ...string) error {
+		got = append(got, strings.Join(append([]string{name}, args...), " "))
+		return nil
+	}}
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{
+		h.AddToGroup("alice", "_orangebox"),
+		h.Systemctl(append([]string{"enable", "--now"}, daemonUnits...)...),
+		h.SystemctlUser(me.Username, "enable", "--now", notifyUnit),
+		h.Systemctl("is-active", "--quiet", "orangeboxd.service"),
+		h.Systemctl("reload", "orangeboxd.service"),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{
+		"/usr/sbin/dseditgroup -o edit -a alice -t user _orangebox",
+		"/bin/launchctl enable system/pw.segfault.orangeboxd",
+		"/bin/launchctl bootstrap system /Library/LaunchDaemons/pw.segfault.orangeboxd.plist",
+		"/bin/launchctl bootstrap gui/" + me.Uid + " /Library/LaunchAgents/pw.segfault.orangebox.notify.plist",
+		"/bin/launchctl print system/pw.segfault.orangeboxd",
+		"/bin/launchctl kill HUP system/pw.segfault.orangeboxd",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("commands %q, want %q", got, want)
+	}
+	got = nil
+	if err := h.Systemctl("stop", "orangeboxd.service"); err == nil || len(got) != 0 {
+		t.Fatalf("stop: %v after %q", err, got)
+	}
+	if err := h.SystemctlUser(me.Username, "disable", notifyUnit); err == nil || len(got) != 0 {
+		t.Fatalf("disable for a user: %v after %q", err, got)
+	}
+	if err := h.SystemctlUser("orangebox-no-such-user", "enable", "--now", notifyUnit); err == nil || len(got) != 0 {
+		t.Fatalf("an unknown user: %v after %q", err, got)
+	}
+	h.command = func(string, ...string) error { return os.ErrNotExist }
+	if err := h.Systemctl("is-active", "--quiet", "orangeboxd.service"); err == nil {
+		t.Fatal("a job launchctl cannot print counts as active")
+	}
+}
 
 // TestReadPathIsTheOpenedDirectory: the path root reads the log by is the
 // directory's name while that name still leads to the directory opened.

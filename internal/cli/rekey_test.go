@@ -143,10 +143,11 @@ func TestRekeyRefusesWhenNotInitialized(t *testing.T) {
 }
 
 func TestRekeyRefusesWhenDaemonIsNotRunning(t *testing.T) {
+	needsLockHolder(t)
 	l := newTestLog(t)
 	l.event(bash("ls", "s"), "")
 	want := "orangebox: orangeboxd is not running, and a rekey needs it to seal the handover with the current key. " +
-		"Start it with \"sudo systemctl start orangeboxd.service\" and run rekey again\n"
+		wantStartHint + "\n"
 	args := []string{"rekey", "--state-dir", l.dir, "--config", filepath.Join(l.dir, "absent.toml")}
 	check := func(name string, sys *fakeSystem, args []string) {
 		t.Helper()
@@ -212,7 +213,7 @@ func TestRekeyThroughSystemd(t *testing.T) {
 		t.Fatalf("stdout:\n%s\nwant:\n%s", out, wantRekeyBlock(next, 4))
 	}
 	assertGone(t, r.pending)
-	want := []string{"systemctl is-active --quiet orangeboxd.service", "lookup orangebox", "chown " + r.pending + " " + owner, "systemctl reload orangeboxd.service"}
+	want := []string{"systemctl is-active --quiet orangeboxd.service", "lookup " + wantAccount, "chown " + r.pending + " " + owner, "systemctl reload orangeboxd.service"}
 	if calls := sys.recorded(); !slices.Equal(calls, want) {
 		t.Fatalf("calls %q, want %q", calls, want)
 	}
@@ -227,6 +228,7 @@ func TestRekeyThroughSystemd(t *testing.T) {
 }
 
 func TestRekeyWithoutSystemdSignalsTheLockHolder(t *testing.T) {
+	needsLockHolder(t)
 	r := newRekeyLog(t)
 	sys := newFakeSystem()
 	onReload(sys, r.take)
@@ -690,6 +692,7 @@ func openTestDir(t *testing.T, dir string) *stateDir {
 }
 
 func TestDaemonPIDFindsTheLockHolder(t *testing.T) {
+	needsLockHolder(t)
 	dir := t.TempDir()
 	d := openTestDir(t, dir)
 	if pid, err := daemonPID(d); pid != 0 || err != nil {

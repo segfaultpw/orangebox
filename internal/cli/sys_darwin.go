@@ -6,16 +6,55 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
+// errNoLockHolder is why rekey cannot signal the daemon itself on macOS.
+var errNoLockHolder = errors.New("rekey without launchd is not supported on macOS: the process that holds the state lock cannot be found there")
+
 // lockHolder is the pid of the process that holds the lock on the file
-// lock describes, or 0 when no process holds it. Linux reads it from
-// /proc/locks; macOS has no such list, and what takes its place there is
-// not written yet.
+// lock describes. Linux reads it from /proc/locks. macOS has no such list,
+// F_GETLK does not name the holder of a flock, and a pid file would let the
+// daemon's account choose the process root signals, so there is none: on
+// macOS rekey reaches the daemon through launchd.
 func lockHolder(unix.Stat_t) (int, error) {
-	return 0, errors.New("finding the running orangeboxd is not implemented on macOS")
+	return 0, errNoLockHolder
+}
+
+func (h hostSystem) AddToGroup(name, group string) error {
+	return dsAddToGroup(h.command, name, group)
+}
+
+// Systemctl carries out with launchd the three things init and rekey ask
+// of the daemon's service, see System.
+func (h hostSystem) Systemctl(args ...string) error {
+	switch {
+	case len(args) >= 2 && args[0] == "enable" && args[1] == "--now":
+		return launchdStartDaemon(h.command)
+	case len(args) >= 1 && args[0] == "is-active":
+		if !launchdLoaded(h.command) {
+			return errors.New("launchd does not hold the job " + daemonLabel)
+		}
+		return nil
+	case len(args) >= 1 && args[0] == "reload":
+		return launchdReloadDaemon(h.command)
+	}
+	return fmt.Errorf("launchd has no counterpart for %q", strings.Join(args, " "))
+}
+
+// SystemctlUser starts the notifier in the graphical session of the user
+// name, see System.
+func (h hostSystem) SystemctlUser(name string, args ...string) error {
+	if len(args) < 2 || args[0] != "enable" || args[1] != "--now" {
+		return fmt.Errorf("launchd has no counterpart for %q", strings.Join(args, " "))
+	}
+	uid, _, err := h.LookupUser(name)
+	if err != nil {
+		return err
+	}
+	return launchdStartNotifier(h.command, uid)
 }
 
 // readPath names the opened directory for code that takes a path, such as

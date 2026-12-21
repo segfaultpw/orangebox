@@ -329,7 +329,7 @@ func TestInitAddsSudoUserToGroupAndEnablesUnits(t *testing.T) {
 		}
 	}
 	want := []string{
-		"addgroup alice orangebox",
+		"addgroup alice " + wantAccount,
 		"systemctl enable --now orangeboxd.socket orangeboxd-alerts.socket orangeboxd.service",
 		"systemctl-user alice enable --now orangebox-notify.service",
 	}
@@ -351,7 +351,7 @@ func TestInitNotifyFailureIsOnlyAWarning(t *testing.T) {
 		t.Fatalf("stdout %q", out)
 	}
 	want := "orangebox: warning: the desktop notifier was not enabled for alice: Failed to connect to bus: No medium found. " +
-		"Findings are still recorded; enable it later as alice with: systemctl --user enable --now orangebox-notify.service\n"
+		"Findings are still recorded; " + wantNotifierLater + "\n"
 	if errs != want {
 		t.Fatalf("stderr %q, want %q", errs, want)
 	}
@@ -368,7 +368,7 @@ func TestInitStepFailureKeepsThePrintedKey(t *testing.T) {
 		},
 		"units": {
 			fail: "systemctl enable",
-			want: "orangebox: enabling and starting orangeboxd.socket orangeboxd-alerts.socket orangeboxd.service failed: boom. " +
+			want: "orangebox: " + wantStartStep + " failed: boom. " +
 				"The key printed above is still the valid key for this installation.\n",
 		},
 	}
@@ -414,7 +414,7 @@ func TestInitWithUnknownSudoUser(t *testing.T) {
 		}
 	}
 	want2 := []string{
-		"lookup orangebox",
+		"lookup " + wantAccount,
 		"lookup bob",
 		"systemctl enable --now orangeboxd.socket orangeboxd-alerts.socket orangeboxd.service",
 	}
@@ -436,8 +436,7 @@ func TestInitWithoutSudoUser(t *testing.T) {
 			want := wantInitBlock(printedKey(t, dir, out)) + "\n" +
 				"No sudo user was found, so no account was added to group \"" + wantAccount + "\". Add yours with:\n" +
 				"  " + wantGroupAdd("<user>") + "\n" +
-				"and enable the desktop notifier as that user with:\n" +
-				"  systemctl --user enable --now orangebox-notify.service\n"
+				wantNotifierForThatUser
 			if out != want {
 				t.Fatalf("stdout:\n%s\nwant:\n%s", out, want)
 			}
@@ -459,10 +458,7 @@ func TestInitWithoutSystemd(t *testing.T) {
 		t.Fatalf("init: %d %q %q", code, out, errs)
 	}
 	want := wantInitBlock(printedKey(t, dir, out)) + "\n" +
-		"No units were enabled (--no-systemd). Start them with:\n" +
-		"  systemctl enable --now orangeboxd.socket orangeboxd-alerts.socket orangeboxd.service\n" +
-		"  systemctl --user enable --now orangebox-notify.service   (as alice)\n" +
-		"or, without systemd, run orangeboxd as user orangebox.\n"
+		wantNoManager
 	if out != want {
 		t.Fatalf("stdout:\n%s\nwant:\n%s", out, want)
 	}
@@ -471,7 +467,7 @@ func TestInitWithoutSystemd(t *testing.T) {
 			t.Fatalf("systemctl call %q with --no-systemd", c)
 		}
 	}
-	if !slices.Contains(sys.recorded(), "addgroup alice orangebox") {
+	if !slices.Contains(sys.recorded(), "addgroup alice "+wantAccount) {
 		t.Fatalf("calls %v", sys.recorded())
 	}
 }
@@ -538,7 +534,7 @@ func TestInitWithoutDaemonUser(t *testing.T) {
 	sys := newFakeSystem()
 	delete(sys.users, wantAccount)
 	code, out, errs := runAdmin(sys, initArgs(dir, cfg)...)
-	want := "orangebox: user \"orangebox\" does not exist; install the orangebox package (or run sudo make install) first\n"
+	want := "orangebox: user \"" + wantAccount + "\" does not exist; install the orangebox package (or run sudo make install) first\n"
 	if code != 1 || out != "" || errs != want {
 		t.Fatalf("init: %d %q %q", code, out, errs)
 	}
@@ -546,9 +542,9 @@ func TestInitWithoutDaemonUser(t *testing.T) {
 		t.Fatal("init created the state directory without the daemon's user")
 	}
 	sys = newFakeSystem()
-	sys.fail["lookup orangebox"] = errors.New("open /etc/passwd: permission denied")
+	sys.fail["lookup "+wantAccount] = errors.New("open /etc/passwd: permission denied")
 	code, out, errs = runAdmin(sys, initArgs(dir, cfg)...)
-	want = "orangebox: cannot look up user \"orangebox\": open /etc/passwd: permission denied\n"
+	want = "orangebox: cannot look up user \"" + wantAccount + "\": open /etc/passwd: permission denied\n"
 	if code != 1 || out != "" || errs != want {
 		t.Fatalf("init: %d %q %q", code, out, errs)
 	}

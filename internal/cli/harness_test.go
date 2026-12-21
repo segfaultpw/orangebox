@@ -53,7 +53,7 @@ func TestHarnessCommand(t *testing.T) {
 	if code != 0 || errs != "" || len(lines) != 4 ||
 		!strings.HasPrefix(lines[0], "claude-code  not in PATH") || !strings.Contains(lines[0], "not recorded: ") ||
 		!strings.HasPrefix(lines[1], "codex        /usr/bin/codex") || !strings.HasPrefix(lines[2], "gemini-cli   not in PATH") ||
-		!strings.HasPrefix(lines[3], "opencode     not in PATH") || !strings.Contains(lines[3], "etc/opencode/plugins/orangebox.js does not run orangebox") {
+		!strings.HasPrefix(lines[3], "opencode     not in PATH") || !strings.Contains(lines[3], opencodePluginRel+" does not run orangebox") {
 		t.Fatalf("list: %d %q\n%s", code, errs, out)
 	}
 
@@ -64,7 +64,7 @@ func TestHarnessCommand(t *testing.T) {
 		!strings.HasSuffix(out, "new sessions are recorded.\n") {
 		t.Fatalf("install: %d %q\n%s", code, errs, out)
 	}
-	if _, err := os.Stat(filepath.Join(root, "etc/gemini-cli/settings.json")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(root, geminiSettingsRel)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a harness that is not installed was given hooks: %v", err)
 	}
 	// By name, with the program the hooks run given.
@@ -72,14 +72,14 @@ func TestHarnessCommand(t *testing.T) {
 	if code != 0 || errs != "" || !strings.Contains(out, "gemini-cli: ") || !strings.Contains(out, "claude-code: its hooks come with the orangebox package") {
 		t.Fatalf("install by name: %d %q\n%s", code, errs, out)
 	}
-	data, err := os.ReadFile(filepath.Join(root, "etc/gemini-cli/settings.json"))
+	data, err := os.ReadFile(filepath.Join(root, geminiSettingsRel))
 	if err != nil || !strings.Contains(string(data), `"/usr/local/bin/orangebox hook --harness gemini-cli"`) {
 		t.Fatalf("the settings of Gemini CLI: %v\n%s", err, data)
 	}
 	// OpenCode takes a plugin and an entry in its system configuration.
 	code, out, errs = runHarnessAs(1000, "install", "opencode", "--root", root)
-	if code != 0 || errs != "" || !strings.Contains(out, "opencode: "+filepath.Join(root, "etc/opencode/plugins/orangebox.js")+" now runs orangebox on all 9 hook events") ||
-		!strings.Contains(out, "etc/opencode/opencode.json now turns the orangebox plugin on") {
+	if code != 0 || errs != "" || !strings.Contains(out, "opencode: "+filepath.Join(root, opencodePluginRel)+" now runs orangebox on all 9 hook events") ||
+		!strings.Contains(out, opencodeConfigRel+" now turns the orangebox plugin on") {
 		t.Fatalf("install opencode: %d %q\n%s", code, errs, out)
 	}
 	code, out, _ = runHarnessAs(1000, "list", "--root", root)
@@ -98,8 +98,8 @@ func TestHarnessCommand(t *testing.T) {
 	// Without a name, remove takes every harness that has the hooks and
 	// says nothing of the others.
 	code, out, errs = runHarnessAs(1000, "remove", "--root", root)
-	if code != 0 || errs != "" || out != "gemini-cli: the orangebox hooks were taken out of "+filepath.Join(root, "etc/gemini-cli/settings.json")+"\n"+
-		"opencode: the orangebox hooks were taken out of "+filepath.Join(root, "etc/opencode/plugins/orangebox.js")+"\n" {
+	if code != 0 || errs != "" || out != "gemini-cli: the orangebox hooks were taken out of "+filepath.Join(root, geminiSettingsRel)+"\n"+
+		"opencode: the orangebox hooks were taken out of "+filepath.Join(root, opencodePluginRel)+"\n" {
 		t.Fatalf("remove all: %d %q\n%s", code, errs, out)
 	}
 }
@@ -132,7 +132,7 @@ func TestHarnessCommandErrors(t *testing.T) {
 	}
 	// A file that cannot be rewritten fails the command and is left alone.
 	root := t.TempDir()
-	path := filepath.Join(root, "etc/gemini-cli/settings.json")
+	path := filepath.Join(root, geminiSettingsRel)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -183,10 +183,10 @@ func TestCheckHarnesses(t *testing.T) {
 	if _, err := oc.Install(root, harness.DefaultBin); err != nil {
 		t.Fatal(err)
 	}
-	if got = ofHarness("opencode"); len(got) != 1 || !got[0].ok || !strings.HasSuffix(got[0].text, "etc/opencode/plugins/orangebox.js runs orangebox on all 9 hook events") {
+	if got = ofHarness("opencode"); len(got) != 1 || !got[0].ok || !strings.HasSuffix(got[0].text, opencodePluginRel+" runs orangebox on all 9 hook events") {
 		t.Fatalf("opencode recorded: %+v", got)
 	}
-	if err := os.WriteFile(filepath.Join(root, "etc/opencode/opencode.json"), []byte(`{"plugins":["-orangebox"]}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, opencodeConfigRel), []byte(`{"plugins":["-orangebox"]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if got = ofHarness("opencode"); len(got) != 1 || got[0].ok || !strings.Contains(got[0].text, "does not turn the orangebox plugin on") {

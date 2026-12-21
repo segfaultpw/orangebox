@@ -96,7 +96,7 @@ func runRekey(args []string, sys System, stdout, stderr io.Writer) int {
 	}
 	if !running {
 		return fail(stderr, "orangeboxd is not running, and a rekey needs it to seal the handover with the current key. "+
-			`Start it with "sudo systemctl start orangeboxd.service" and run rekey again`)
+			daemonStartHint)
 	}
 	uid, gid, err := sys.LookupUser(daemonAccount)
 	if err != nil {

@@ -1,4 +1,17 @@
 package e2e
 
+import "testing"
+
 // wantGroupHint is what a reader outside the daemon's group is told on macOS.
 const wantGroupHint = `add your user to group "_orangebox" (sudo dseditgroup -o edit -a $USER -t user _orangebox) and log in again`
+
+// wantStartHint is how rekey says to start a daemon that is not running.
+const wantStartHint = "Start it with \"sudo launchctl bootstrap system /Library/LaunchDaemons/pw.segfault.orangeboxd.plist\" and run rekey again"
+
+// needsLockHolder skips a test that finds the running daemon by the lock
+// it holds, which macOS cannot: rekey reaches the daemon through launchd
+// there, and these tests run it without a service manager.
+func needsLockHolder(t *testing.T) {
+	t.Helper()
+	t.Skip("rekey without launchd is not supported on macOS: the process that holds the state lock cannot be found there")
+}

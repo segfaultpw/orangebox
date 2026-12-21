@@ -48,6 +48,7 @@ func fileHolds(t *testing.T, path string, key seal.Key) bool {
 // a file exists: after init, while a rekey's key waits for the daemon,
 // and after the daemon took it.
 func TestRootKeysNeverReachTheDisk(t *testing.T) {
+	needsLockHolder(t)
 	t.Setenv("SUDO_USER", "alice")
 	dir, cfg := initDir(t)
 	sys := newFakeSystem()

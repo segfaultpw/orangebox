@@ -69,6 +69,7 @@ func writeKeys(t *testing.T, dir string, keys ...seal.Key) string {
 }
 
 func TestRekeyEndToEnd(t *testing.T) {
+	needsLockHolder(t)
 	i := Start(t)
 	hook(t, i, "userpromptsubmit")
 	hook(t, i, "pretooluse_bash")
@@ -167,6 +168,7 @@ func TestRekeyEndToEnd(t *testing.T) {
 // two keys that are in force, in either order, every entry verifies, and
 // verify warns with status 2 about the rekey that did not take effect.
 func TestRekeyWhoseKeyIsLost(t *testing.T) {
+	needsLockHolder(t)
 	i := Start(t)
 	hook(t, i, "userpromptsubmit")
 	code, out, errs := i.rekey()
@@ -313,12 +315,13 @@ func TestDaemonStartsWithAnUnremovableTemporaryKeyFile(t *testing.T) {
 }
 
 func TestRekeyNeedsTheRunningDaemon(t *testing.T) {
+	needsLockHolder(t)
 	i := Start(t)
 	hook(t, i, "pretooluse_bash")
 	i.Stop()
 	code, out, errs := i.rekey()
 	want := "orangebox: orangeboxd is not running, and a rekey needs it to seal the handover with the current key. " +
-		"Start it with \"sudo systemctl start orangeboxd.service\" and run rekey again\n"
+		wantStartHint + "\n"
 	if code != 1 || out != "" || errs != want {
 		t.Fatalf("rekey with the daemon stopped: %d %q %q", code, out, errs)
 	}

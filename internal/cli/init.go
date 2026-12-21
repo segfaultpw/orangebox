@@ -210,8 +210,7 @@ func finishInit(a adminFlags, sys System, stdout, stderr io.Writer) int {
 		text := "\nNo sudo user was found, so no account was added to group \"" + daemonAccount + "\". Add yours with:\n" +
 			"  " + groupAddCommand("<user>") + "\n"
 		if !a.noSystemd {
-			text += "and enable the desktop notifier as that user with:\n" +
-				"  systemctl --user enable --now " + notifyUnit + "\n"
+			text += notifierForThatUser
 		}
 		_, _ = io.WriteString(stdout, text)
 	} else {
@@ -235,19 +234,15 @@ func finishInit(a adminFlags, sys System, stdout, stderr io.Writer) int {
 		if as == "" {
 			as = "your user"
 		}
-		_, _ = fmt.Fprintf(stdout, "\nNo units were enabled (--no-systemd). Start them with:\n"+
-			"  systemctl enable --now %s\n"+
-			"  systemctl --user enable --now %s   (as %s)\n"+
-			"or, without systemd, run orangeboxd as user %s.\n",
-			strings.Join(daemonUnits, " "), notifyUnit, as, daemonAccount)
+		_, _ = io.WriteString(stdout, noManagerText(as))
 	} else {
-		step("enabling and starting "+strings.Join(daemonUnits, " "),
+		step(startDaemonStep,
 			sys.Systemctl(append([]string{"enable", "--now"}, daemonUnits...)...))
 		if sudoUser != "" {
 			if err := sys.SystemctlUser(sudoUser, "enable", "--now", notifyUnit); err != nil {
 				_, _ = fmt.Fprintf(stderr, "orangebox: warning: the desktop notifier was not enabled for %s: %s. "+
-					"Findings are still recorded; enable it later as %s with: systemctl --user enable --now %s\n",
-					sudoUser, strings.TrimSuffix(rootCause(err), "."), sudoUser, notifyUnit)
+					"Findings are still recorded; %s\n",
+					sudoUser, strings.TrimSuffix(rootCause(err), "."), notifierLater(sudoUser))
 			}
 		}
 	}

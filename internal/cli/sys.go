@@ -21,9 +21,15 @@ import (
 )
 
 // System is what init and rekey need from the machine besides the state
-// directory: the root check, accounts, systemd and signals. Main uses the
-// real one; MainWith takes a fake, so these commands run in tests without
-// root or a system bus.
+// directory: the root check, accounts, the service manager and signals.
+// Main uses the real one; MainWith takes a fake, so these commands run in
+// tests without root or a system bus.
+//
+// Systemctl and SystemctlUser are named for systemd and take its words.
+// init and rekey use four of them: "enable --now" of the daemon's units,
+// "is-active --quiet" and "reload" of its service, and "enable --now" of
+// the notifier for one user. On macOS the host carries those four out
+// with launchd and refuses anything else.
 type System interface {
 	Geteuid() int
 	LookupUser(name string) (uid, gid int, err error)
@@ -62,24 +68,12 @@ func (hostSystem) LookupUser(name string) (int, int, error) {
 	return uid, gid, nil
 }
 
-func (h hostSystem) AddToGroup(name, group string) error {
-	return h.command("usermod", "-aG", group, name)
-}
-
-func (h hostSystem) Systemctl(args ...string) error {
-	return h.command("systemctl", args...)
-}
-
-func (h hostSystem) SystemctlUser(name string, args ...string) error {
-	return h.command("systemctl", append([]string{"--user", "--machine=" + name + "@"}, args...)...)
-}
-
 func (hostSystem) Fchown(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
 
 func (hostSystem) Signal(pid int, sig syscall.Signal) error { return syscall.Kill(pid, sig) }
 
 // runCommand runs a program and turns a failure into the last line it
-// printed, which is where systemctl and usermod say what went wrong.
+// printed, which is where the system's own tools say what went wrong.
 func runCommand(name string, args ...string) error {
 	out, err := exec.CommandContext(context.Background(), name, args...).CombinedOutput() //nolint:gosec // the programs and arguments are fixed by init and rekey
 	if err == nil {

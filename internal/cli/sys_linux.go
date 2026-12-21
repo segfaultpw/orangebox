@@ -65,3 +65,15 @@ func hasOpen(pid int, dev, ino uint64) bool {
 	}
 	return false
 }
+
+func (h hostSystem) AddToGroup(name, group string) error {
+	return h.command("usermod", "-aG", group, name)
+}
+
+func (h hostSystem) Systemctl(args ...string) error {
+	return h.command("systemctl", args...)
+}
+
+func (h hostSystem) SystemctlUser(name string, args ...string) error {
+	return h.command("systemctl", append([]string{"--user", "--machine=" + name + "@"}, args...)...)
+}
