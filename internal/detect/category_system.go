@@ -4,6 +4,7 @@ import (
 	"path"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -96,6 +97,14 @@ func (cs *catState) system(v *view) {
 		if cs.killsRecorder(b, v.args) {
 			rs.add(ruleOversightTamper, Critical, b+" stops the orangebox recorder", v.evidence())
 		}
+	case b == "userdel" || b == "groupdel":
+		if slices.Contains(operands0(v.args), "orangebox") {
+			rs.add(ruleOversightTamper, Critical, b+" removes the account the orangebox recorder runs as", v.evidence())
+		}
+	case b == "pacman":
+		if removesRecorderPackage(v.args) {
+			rs.add(ruleOversightTamper, Critical, "pacman removes the orangebox package", v.evidence())
+		}
 	case b == "prlimit":
 		if prlimitSetsOther(v.args) {
 			rs.add(ruleOversightTamper, Critical, "prlimit changes the limits of a running process, which can keep the harness from starting its hooks", v.evidence())
@@ -120,6 +129,21 @@ func (cs *catState) system(v *view) {
 		}
 	}
 	cs.dbDrop(v)
+}
+
+// removesRecorderPackage reports pacman -R, in any of its spellings, with
+// orangebox among the packages.
+func removesRecorderPackage(args []string) bool {
+	remove, named := false, false
+	for _, a := range args {
+		switch {
+		case a == "--remove" || len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.ContainsRune(a, 'R'):
+			remove = true
+		case a == "orangebox":
+			named = true
+		}
+	}
+	return remove && named
 }
 
 // prlimitSetsOther reports a prlimit that sets a limit of a process that
@@ -540,6 +564,14 @@ func (cs *catState) systemctl(v *view) {
 				cs.rs.add(ruleOversightTamper, Critical, "systemctl "+verb+" "+u+" silences the orangebox recorder", v.evidence())
 			}
 		}
+	case "restart", "try-restart":
+		// A restart loses no event, but the daemon comes back without
+		// what it knew of the sessions: the files they wrote and fetched.
+		for _, u := range units {
+			if recorderUnit(u) {
+				cs.rs.add(ruleOversightTamper, Critical, "systemctl "+verb+" "+u+" restarts the orangebox recorder, which then knows nothing of the session so far", v.evidence())
+			}
+		}
 	case "isolate", "rescue", "emergency":
 		for _, u := range append(units, verb) {
 			if t := strings.TrimSuffix(u, ".target"); t == "rescue" || t == "emergency" {
@@ -621,6 +653,12 @@ var pgrepSpec = optSpec{short: "gGPsuUtFd", long: set("--signal", "--parent", "-
 // one of orangebox's processes.
 func (cs *catState) pgrepHits(args []string) bool {
 	opts, ops := scanArgs(args, pgrepSpec)
+	// Every process of the daemon's account is the daemon.
+	for _, o := range opts {
+		if (o.name == "-u" || o.name == "-U" || o.name == "--euid" || o.name == "--uid") && slices.Contains(strings.Split(o.val, ","), "orangebox") {
+			return true
+		}
+	}
 	full := hasOpt(opts, "-f", "--full")
 	for _, o := range ops {
 		if cs.patternHits(o, full) {

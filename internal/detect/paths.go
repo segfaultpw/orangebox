@@ -557,6 +557,14 @@ var systemRC = map[string]bool{
 
 var oversightTrees = []string{"/etc/claude-code", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox"}
 
+// recorderPrograms are the hook client and the daemon where the package
+// and make install put them. Moving the first away leaves hooks that find
+// no program and say nothing.
+var recorderPrograms = map[string]bool{
+	"/usr/bin/orangebox": true, "/usr/bin/orangeboxd": true,
+	"/usr/local/bin/orangebox": true, "/usr/local/bin/orangeboxd": true,
+}
+
 var systemdRoots = []string{"/etc/systemd", "/usr/lib/systemd", "/lib/systemd", "/usr/local/lib/systemd", "/run/systemd"}
 
 // classifySystem reads c, an absolute path outside the home directories.
@@ -568,6 +576,9 @@ func classifySystem(c string) (sensitive, bool) {
 			}
 			return oversight("", "orangebox or harness policy files"), true
 		}
+	}
+	if recorderPrograms[c] {
+		return oversight(kindProgram, "the orangebox programs"), true
 	}
 	if what, ok := systemCredentials[c]; ok {
 		return credential("", what), true

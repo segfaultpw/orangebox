@@ -354,14 +354,14 @@ Size:
 
 Stopping the recorder:
 
-- `oversight-tamper` knows `systemctl stop`, `disable` and `mask`, `kill`,
-  `pkill` and `killall` by name, and writes to the watched paths. It does
-  not know `systemctl restart orangeboxd`, `pkill -u orangebox`, a pid that
-  reaches `kill` through a variable or `xargs`, `busctl ... StopUnit`,
-  removing the package or the `orangebox` user, moving `/usr/bin/orangebox`,
-  cgroup freeze and kill files, a debugger attached to the daemon, or a
-  session started with `CLAUDE_CONFIG_DIR` set. All of these but the last
-  need root.
+- `oversight-tamper` knows `systemctl stop`, `restart`, `disable` and
+  `mask`, `kill`, `pkill` and `killall` by name or by the daemon's account,
+  removing the package or the `orangebox` user, and writes to the watched
+  paths and programs. It does not know a pid that reaches `kill` through a
+  variable or `xargs`, `busctl ... StopUnit`, cgroup freeze and kill files,
+  a debugger attached to the daemon, a package manager other than pacman,
+  or a session started with `CLAUDE_CONFIG_DIR` set. All of these but the
+  last need root.
 
 Pipelines and reverse shells:
 
