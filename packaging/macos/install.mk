@@ -8,6 +8,11 @@
 #
 # Every path is quoted: one of them has a space in it.
 #
+# init starts the daemon and refuses to run twice, so when a key is there
+# already, after an upgrade or an uninstall, install starts the daemon
+# itself, on the program and the job it just put in place. launchd takes a
+# moment to let go of a job it was told to drop, hence the retries.
+#
 # install ends by running the hook client once. macOS examines a program
 # it has not seen when it first runs, which was measured at 0.7 s against
 # 35 ms for later runs, and the first hook of a session should not be the
@@ -56,15 +61,27 @@ install:
 		install -m 0644 packaging/macos/config.toml "$$conf"; \
 	fi
 	@if [ -z "$(DESTDIR)" ]; then \
-		chown -R root:wheel "$(MAC_BIN)" "$(MAC_CONF)" "$(MAC_CLAUDE)" \
+		chown root:wheel "$(MAC_PREFIX)" "$(MAC_BIN)" "$(MAC_BIN)/orangebox" "$(MAC_BIN)/orangeboxd" \
+			"$(MAC_CONF)" "$(MAC_CONF)/rules.d" "$(MAC_CONF)/config.toml" \
+			"$(MAC_CLAUDE)" "$(MAC_MANAGED)" "$(MAC_MANAGED)/50-orangebox.json" \
 			"$(MAC_DAEMONS)/$(DAEMON_JOB).plist" "$(MAC_AGENTS)/$(NOTIFY_JOB).plist" "$(MAC_PATHS)/orangebox" && \
-		chown root:wheel "$(MAC_PREFIX)" && \
 		sh packaging/macos/create-account.sh && \
 		install -d -m 0750 -o $(MAC_ACCOUNT) -g $(MAC_ACCOUNT) "$(MAC_STATE)" && \
 		install -d -m 0755 -o $(MAC_ACCOUNT) -g $(MAC_ACCOUNT) "$(MAC_RUN)" && \
 		touch "$(MAC_LOG)" && chown $(MAC_ACCOUNT):$(MAC_ACCOUNT) "$(MAC_LOG)" && chmod 0640 "$(MAC_LOG)" && \
 		{ "$(MAC_BIN)/orangebox" version >/dev/null 2>&1 || true; } && \
-		echo 'Run "sudo orangebox init" to finish setup.'; \
+		if [ -e "$(MAC_STATE)/seal.key" ]; then \
+			/bin/launchctl bootout "system/$(DAEMON_JOB)" 2>/dev/null || true; \
+			/bin/launchctl enable "system/$(DAEMON_JOB)"; \
+			n=0; until /bin/launchctl bootstrap system "$(MAC_DAEMONS)/$(DAEMON_JOB).plist" 2>/dev/null; do \
+				n=$$((n + 1)); \
+				if [ "$$n" -ge 10 ]; then echo "launchd did not take the job $(DAEMON_JOB); start it with: sudo launchctl bootstrap system $(MAC_DAEMONS)/$(DAEMON_JOB).plist"; exit 1; fi; \
+				sleep 1; \
+			done; \
+			echo "This Mac has an orangebox log: orangeboxd was restarted on the installed program. Sessions keep being recorded; do not run init again."; \
+		else \
+			echo 'Run "sudo orangebox init" to finish setup.'; \
+		fi; \
 	fi
 
 uninstall:

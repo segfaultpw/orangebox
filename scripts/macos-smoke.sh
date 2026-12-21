@@ -55,6 +55,19 @@ work=$(mktemp -d)
 keys="$work/keys"
 umask 077
 : > "$keys"
+# The keys of this run go with it, passed or failed: the log they belong
+# to is this script's own.
+trap 'rm -rf "$work"' EXIT
+
+# daemon_pid prints the pid launchd shows for the daemon, or nothing.
+daemon_pid() {
+	sudo /bin/launchctl print "system/$JOB" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }'
+}
+
+# daemon_answers succeeds when the daemon takes events.
+daemon_answers() {
+	sudo "$BIN/orangebox" status 2>/dev/null | grep -q '^ok    daemon'
+}
 
 # as_root runs orangebox as root, which may read the log whether or not this
 # session already holds the daemon's group.
@@ -164,6 +177,28 @@ cat "$work/verify.out"
 { [ "$code" = 0 ] || [ "$code" = 2 ]; } || fail "verify after the restart exited $code"
 ! grep -q FAILED "$work/verify.out" || fail "verify after the restart reports a failure"
 
+step "launchd brings a killed daemon back"
+before=$(daemon_pid)
+[ -n "$before" ] || fail_daemon "launchd shows no pid for $JOB"
+sudo kill -9 "$before"
+n=0
+until after=$(daemon_pid) && [ -n "$after" ] && [ "$after" != "$before" ] && daemon_answers; do
+	n=$((n + 1))
+	[ "$n" -lt 30 ] || fail_daemon "launchd did not bring the daemon back within 30 s of its being killed"
+	sleep 1
+done
+echo "pid $before was killed; pid $after answers after about $n s"
+
+step "install over a running daemon"
+before=$(daemon_pid)
+# shellcheck disable=SC2024 # the output file is this user's own
+sudo make install > "$work/reinstall.out" 2>&1 || { cat "$work/reinstall.out"; fail "make install over a running daemon"; }
+grep -q 'orangeboxd was restarted' "$work/reinstall.out" || { cat "$work/reinstall.out"; fail "install did not say it restarted the daemon"; }
+wait_for daemon_answers || fail_daemon "the daemon did not come back after the reinstall"
+[ "$(daemon_pid)" != "$before" ] || fail_daemon "the daemon was not restarted on the installed program"
+verify > "$work/verify.out" 2>&1 || code=$?
+! grep -q FAILED "$work/verify.out" || { cat "$work/verify.out"; fail "verify after the reinstall reports a failure"; }
+
 if [ "$existing" = yes ]; then
 	echo "== done; the existing install was left in place"
 	exit 0
@@ -177,6 +212,18 @@ for p in "$BIN/orangebox" "$BIN/orangeboxd" "/Library/LaunchDaemons/$JOB.plist" 
 done
 ! sudo /bin/launchctl print "system/$JOB" >/dev/null 2>&1 || fail "launchd still holds $JOB"
 sudo test -e "$STATE/seal.key" || fail "uninstall removed the log"
+
+step "install again on the log that was left: the daemon starts without init"
+# shellcheck disable=SC2024 # the output file is this user's own
+sudo make install > "$work/again.out" 2>&1 || { cat "$work/again.out"; fail "make install on the log that was left"; }
+grep -q 'orangeboxd was restarted' "$work/again.out" || { cat "$work/again.out"; fail "install did not start the daemon on the log that was left"; }
+wait_for daemon_answers || fail_daemon "the daemon did not start after the second install"
+"$BIN/orangebox" hook --harness claude-code < testdata/claudecode/pretooluse_bash.json || fail "the hook exited $?"
+verify > "$work/verify.out" 2>&1 || code=$?
+cat "$work/verify.out"
+! grep -q FAILED "$work/verify.out" || fail "verify on the log that was left reports a failure"
+sudo make uninstall > /dev/null
+! sudo /bin/launchctl print "system/$JOB" >/dev/null 2>&1 || fail "launchd still holds $JOB after the second uninstall"
 
 if [ "$remove_state" = yes ]; then
 	step "remove the state directory and the account"

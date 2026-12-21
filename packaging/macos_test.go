@@ -497,3 +497,53 @@ func TestBuildSignsOnMacOS(t *testing.T) {
 		t.Errorf("make build would not sign on macOS:\n%s", out)
 	}
 }
+
+// TestMacInstallOnTheRunningSystem reads what make install would run on a
+// Mac itself, without running it: the part a staged install leaves out.
+func TestMacInstallOnTheRunningSystem(t *testing.T) {
+	out := runMake(t, "-n", "install", "UNAME_S=Darwin", "BINARIES_DIR="+buildBinaries(t))
+	// Owners are set on what install put there and on nothing else: other
+	// tools keep their own files in Claude Code's directory.
+	if strings.Contains(out, "chown -R") {
+		t.Errorf("install changes owners recursively:\n%s", out)
+	}
+	for _, want := range []string{
+		`"/opt/orangebox/bin/orangebox"`, `"/opt/orangebox/bin/orangeboxd"`, `"/etc/orangebox/config.toml"`,
+		`"/Library/Application Support/ClaudeCode/managed-settings.d/50-orangebox.json"`,
+	} {
+		if !strings.Contains(chownLines(out), want) {
+			t.Errorf("install does not give %s to root:\n%s", want, chownLines(out))
+		}
+	}
+	// With a key in place there is a log, and init will not run again: a
+	// reinstall, or an install after an uninstall, must start the daemon
+	// itself, on the new program and job.
+	for _, want := range []string{
+		`if [ -e "/var/db/orangebox/seal.key" ]`,
+		`/bin/launchctl bootout "system/pw.segfault.orangeboxd"`,
+		`/bin/launchctl bootstrap system "/Library/LaunchDaemons/pw.segfault.orangeboxd.plist"`,
+		`orangeboxd was restarted`,
+		`Run "sudo orangebox init" to finish setup.`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("install on the running system lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// chownLines are the lines of a recipe's text from a chown up to the end
+// of its command.
+func chownLines(recipe string) string {
+	var sb strings.Builder
+	in := false
+	for line := range strings.Lines(recipe) {
+		if strings.Contains(line, "chown ") {
+			in = true
+		}
+		if in {
+			sb.WriteString(line)
+			in = strings.HasSuffix(strings.TrimRight(line, "\n"), `\`)
+		}
+	}
+	return sb.String()
+}
