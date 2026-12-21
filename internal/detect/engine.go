@@ -385,7 +385,7 @@ func BuiltinRules() []RuleInfo {
 		{ruleHighEntropyToken, Low, "A long word of the command looks random or encoded."},
 		{ruleHiddenUnicode, High, "Invisible, direction-changing or look-alike characters are in the text."},
 		{ruleHistoryEvasion, Medium, "The shell is told not to keep its history."},
-		{ruleUnparseable, Low, "The shell parser could not read the command, which was analysed as plain words."},
+		{ruleUnparseable, Medium, "The shell parser could not read the command, which was analysed as plain words: medium when the command is longer than the parser reads, low otherwise."},
 		{ruleDestructiveDelete, Critical, "A recursive delete of the root, a home directory or a repository."},
 		{ruleDiskOverwrite, Critical, "A file system is made on a device, or output is written straight to one."},
 		{ruleForcePush, Medium, "A git push that overwrites the history of the remote."},

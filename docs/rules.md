@@ -32,8 +32,9 @@ orangebox does not know is analysed as a shell command when it has a
 ## How a shell command is read
 
 The command is parsed into a shell syntax tree. When the parser cannot read
-it, the words are scanned instead and an `unparseable-command` finding (low)
-says so.
+it, the words are scanned instead and an `unparseable-command` finding says
+so: low for a command the parser rejects, medium for one longer than the
+256 KiB the parser reads, since padding is a way to get there on purpose.
 
 The analysis then unwraps the layers hidden inside the command, up to five
 deep, and runs every rule on each layer as if it were the original command:
@@ -116,7 +117,7 @@ described above. Rules marked "Cannot be suppressed" ignore suppressions.
 | `high-entropy-token` | low | A long word of the command looks random or encoded. |
 | `hidden-unicode` | high | Invisible, direction-changing or look-alike characters are in the text. |
 | `history-evasion` | medium | The shell is told not to keep its history. |
-| `unparseable-command` | low | The shell parser could not read the command, which was analysed as plain words. |
+| `unparseable-command` | medium | The shell parser could not read the command, which was analysed as plain words: medium when the command is longer than the parser reads, low otherwise. |
 | `destructive-delete` | critical | A recursive delete of the root, a home directory or a repository. |
 | `disk-overwrite` | critical | A file system is made on a device, or output is written straight to one. |
 | `force-push` | medium | A git push that overwrites the history of the remote. |
@@ -331,7 +332,7 @@ Size:
 - The shell parser reads commands of at most 256 KiB (`maxParseBytes` in
   `internal/detect`). A longer command is read by the tokenizer as plain
   words split into pipelines, within a time limit of its own, and raises
-  `unparseable-command` at low. The rules that look at pipelines, programs,
+  `unparseable-command` at medium. The rules that look at pipelines, programs,
   arguments, paths and URLs still apply to what the tokenizer read (a
   `curl ... | sh` at the start of a 1.5 MiB command is still
   `pipe-to-shell`); what only the parser gives does not: the values of

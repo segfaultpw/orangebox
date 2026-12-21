@@ -972,3 +972,18 @@ func keys(m map[string]bool) []string {
 	slices.Sort(out)
 	return out
 }
+
+// TestUnparseableBySizeIsMedium: a command padded past what the parser
+// reads loses the findings that need the values of its variables, so the
+// finding that says it was not parsed must not be one that is skimmed over.
+func TestUnparseableBySizeIsMedium(t *testing.T) {
+	padded := "cd / && rm -rf * " + strings.Repeat("# padding padding padding\n", (maxParseBytes+4096)/26)
+	fs := New(RuleSet{}).Analyze(1, shEv(padded))
+	if got := pairs(fs); !got["unparseable-command/medium"] || got["unparseable-command/low"] {
+		t.Errorf("a command of %d bytes: %v, want unparseable-command at medium", len(padded), got)
+	}
+	fs = New(RuleSet{}).Analyze(1, shEv(`echo "unterminated`))
+	if got := pairs(fs); !got["unparseable-command/low"] || got["unparseable-command/medium"] {
+		t.Errorf("a short command the parser rejects: %v, want unparseable-command at low", got)
+	}
+}

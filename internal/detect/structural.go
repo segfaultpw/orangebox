@@ -44,7 +44,14 @@ func structuralTimed(l Layer, s Script, clk *clock) []Finding {
 		rs.highEntropy(l.Text)
 		return rs.out
 	}
-	if l.Depth == 0 && !s.Parsed {
+	switch {
+	case l.Depth != 0 || s.Parsed:
+	case len(l.Text) > maxParseBytes:
+		// Length is the one cause the sender chooses freely: padding a
+		// command past the bound takes the values of its variables, and
+		// with them findings such as a delete of /, out of the analysis.
+		rs.add(ruleUnparseable, Medium, "the command is longer than the 256 KiB the shell parser reads; it was analysed as plain words, without the values of variables, loops or functions", l.Text)
+	default:
 		rs.add(ruleUnparseable, Low, "the shell parser could not read the command; it was analysed as plain words", l.Text)
 	}
 	for _, p := range s.Pipelines {
