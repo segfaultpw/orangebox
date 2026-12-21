@@ -1,8 +1,10 @@
 [Unit]
 Description=orangebox desktop notifications
 Documentation=https://github.com/segfaultpw/orangebox
-PartOf=graphical-session.target
-After=graphical-session.target
+# Not tied to graphical-session.target: sessions started by sway, i3 or
+# Hyprland often never reach it, and the notifier would never start. It
+# starts with the user's manager, and while there is no notification
+# service it tries again as alerts arrive.
 
 [Service]
 ExecStart=/usr/bin/orangebox notify
@@ -11,4 +13,4 @@ Restart=on-failure
 RestartSec=5s
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target

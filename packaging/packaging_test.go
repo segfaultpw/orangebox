@@ -219,7 +219,7 @@ func TestUnitsDeclareRequiredSettings(t *testing.T) {
 		"systemd/orangebox-notify.service": {
 			"ExecStart=/usr/bin/orangebox notify",
 			"Restart=on-failure",
-			"WantedBy=graphical-session.target",
+			"WantedBy=default.target",
 		},
 	}
 	for file, want := range cases {
