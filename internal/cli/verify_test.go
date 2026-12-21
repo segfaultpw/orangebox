@@ -468,3 +468,42 @@ func TestHookBudgetIsTheHooksLimit(t *testing.T) {
 		t.Fatalf("HookBudget = %v", HookBudget)
 	}
 }
+
+// TestWriteVerifyReportSleptGaps: a gap the daemon reported as sleep when
+// the machine woke is listed as slept and is no warning; an unclean gap
+// beside it still is.
+func TestWriteVerifyReportSleptGaps(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC)
+	rep := verify.Report{
+		Entries: 40, FirstSeq: 1, LastSeq: 40, FirstTS: t0, LastTS: t0.Add(12 * time.Hour),
+		LastAge: 12 * time.Second, ChainOK: true, MACChecked: true, MACOK: true,
+		Gaps: []verify.Gap{
+			{AfterSeq: 10, From: t0.Add(time.Hour), To: t0.Add(9 * time.Hour), Slept: true},
+			{AfterSeq: 20, From: t0.Add(10 * time.Hour), To: t0.Add(11 * time.Hour), Clean: true},
+		},
+	}
+	var buf bytes.Buffer
+	if code := writeVerify(&buf, rep, "key from prompt", time.UTC, map[uint64]entry.Kind{20: entry.KindDaemonStop}); code != 0 {
+		t.Fatalf("exit %d\n%s", code, buf.String())
+	}
+	want := "Gaps:        2 clean (1 stop, 1 slept), 0 unclean\n" +
+		"             slept   after seq 10: 2026-12-21 09:00:00 to 2026-12-21 17:00:00 (8h0m0s), reported on wake\n" +
+		"             stop    after seq 20: 2026-12-21 18:00:00 to 2026-12-21 19:00:00 (1h0m0s)\n"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("report:\n%s\nwant in it:\n%s", buf.String(), want)
+	}
+
+	rep.Gaps = []verify.Gap{rep.Gaps[0]}
+	buf.Reset()
+	if code := writeVerify(&buf, rep, "key from prompt", time.UTC, nil); code != 0 ||
+		!strings.Contains(buf.String(), "Gaps:        1 clean (slept), 0 unclean\n") {
+		t.Fatalf("only slept gaps: exit %d\n%s", code, buf.String())
+	}
+
+	rep.Gaps = append(rep.Gaps, verify.Gap{AfterSeq: 30, From: t0.Add(10 * time.Hour), To: t0.Add(11 * time.Hour)})
+	buf.Reset()
+	if code := writeVerify(&buf, rep, "key from prompt", time.UTC, nil); code != 2 ||
+		!strings.Contains(buf.String(), "Gaps:        1 clean (slept), 1 unclean\n") {
+		t.Fatalf("a slept and an unclean gap: exit %d\n%s", code, buf.String())
+	}
+}

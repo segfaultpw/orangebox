@@ -463,10 +463,22 @@ other than events carry their details in `data`:
   seq 1.
 - `refused`: `count` entries the store could not write between the times
   `from` and `to`, `events` of them events whose hooks were acknowledged.
+- `resume`: no data when the system announced the wake (logind on Linux,
+  after a `suspend` entry). On macOS nothing announces sleep to the
+  daemon, so there is no `suspend` entry: the daemon compares the wall
+  clock with its own clock, which stands still during sleep, every five
+  seconds, and when the wall clock ran more than 30 seconds ahead it
+  writes a `resume` with `source` `clock`, the wall clock at its last
+  look before the sleep (`from`) and at its first look after it (`to`),
+  and the `seconds` slept. A clock set forward looks the same. `verify`
+  lists a gap as `slept` instead of unclean when such an entry follows it
+  within three heartbeats and its `from` and `to` cover all of the gap but
+  three heartbeats.
 
 ```text
 prune:   {"cutoff":"<time>","segments":[{"name":"<segment>","first_seq":N,"last_seq":M}]}
 refused: {"count":N,"events":M,"from":"<time>","to":"<time>"}
+resume:  {"source":"clock","from":"<time>","to":"<time>","seconds":N}
 ```
 
 While free space is below the storage floor, an event entry keeps its

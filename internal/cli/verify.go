@@ -178,9 +178,13 @@ func gapKinds(dir string, gaps []verify.Gap) (map[uint64]entry.Kind, error) {
 }
 
 // gapLabel names a gap for the report: suspend or stop for a clean gap,
-// by the entry before it, and unclean otherwise.
+// by the entry before it, slept for one the daemon reported as sleep when
+// the machine woke, and unclean otherwise.
 func gapLabel(g verify.Gap, before map[uint64]entry.Kind) string {
-	if !g.Clean {
+	switch {
+	case g.Slept:
+		return "slept"
+	case !g.Clean:
 		return "unclean"
 	}
 	switch before[g.AfterSeq] {
@@ -401,7 +405,7 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 	var uncleanGaps int
 	cleanBy := map[string]int{}
 	for _, g := range rep.Gaps {
-		if g.Clean {
+		if g.Clean || g.Slept {
 			cleanBy[gapLabel(g, before)]++
 		} else {
 			uncleanGaps++
@@ -412,8 +416,13 @@ func writeVerify(w io.Writer, rep verify.Report, keys string, loc *time.Location
 	} else {
 		line("Gaps:", fmt.Sprintf("%s, %d unclean", cleanSummary(cleanBy), uncleanGaps))
 		for _, g := range rep.Gaps {
-			more(fmt.Sprintf("%-7s after seq %s: %s to %s (%s)", gapLabel(g, before), thousands(g.AfterSeq),
-				g.From.In(loc).Format(time.DateTime), g.To.In(loc).Format(time.DateTime), g.To.Sub(g.From).Round(time.Second)))
+			text := fmt.Sprintf("%-7s after seq %s: %s to %s (%s)", gapLabel(g, before), thousands(g.AfterSeq),
+				g.From.In(loc).Format(time.DateTime), g.To.In(loc).Format(time.DateTime), g.To.Sub(g.From).Round(time.Second))
+			if g.Slept {
+				// Nothing was on record before this sleep, unlike a suspend.
+				text += ", reported on wake"
+			}
+			more(text)
 		}
 	}
 	if rep.ClockStepCount > 0 {
@@ -502,7 +511,7 @@ func chainText(c verify.KeyChain) string {
 func cleanSummary(by map[string]int) string {
 	total := 0
 	var parts []string
-	for _, label := range []string{"suspend", "stop", "clean"} {
+	for _, label := range []string{"suspend", "stop", "slept", "clean"} {
 		if n := by[label]; n > 0 {
 			total += n
 			if label != "clean" {

@@ -78,11 +78,14 @@ type Options struct {
 }
 
 // Gap is a pause of more than three heartbeats after the latest time seen so
-// far. Clean means the entry before it is daemon_stop or suspend.
+// far. Clean means the entry before it is daemon_stop or suspend. Slept
+// means the daemon, on a system that does not announce sleep to it, wrote
+// right after the gap that its clocks showed the machine asleep for it.
 type Gap struct {
 	AfterSeq uint64
 	From, To time.Time
 	Clean    bool
+	Slept    bool
 }
 
 // ClockStep is a step back in time of more than three heartbeats between two
@@ -292,7 +295,10 @@ func Run(o Options) (Report, error) {
 
 type verifier struct {
 	maxPause time.Duration
-	r        Report
+	// unexplained are the indexes in r.Gaps of the recent gaps that are
+	// neither clean nor slept.
+	unexplained []int
+	r           Report
 	// mac is made at the first usable entry, which tells where the first
 	// chain starts.
 	mac    *keyChains
@@ -619,18 +625,75 @@ func (v *verifier) observeTime(b entry.Body, ts time.Time) {
 	case !v.timed:
 		v.r.FirstTS, v.maxTS = ts, ts
 	case ts.Sub(v.maxTS) > v.maxPause:
-		v.r.Gaps = append(v.r.Gaps, Gap{
+		g := Gap{
 			AfterSeq: v.timeSeq,
 			From:     v.maxTS,
 			To:       ts,
 			Clean:    v.timeKind == entry.KindDaemonStop || v.timeKind == entry.KindSuspend,
-		})
+		}
+		if !g.Clean {
+			v.unexplained = append(v.unexplained, len(v.r.Gaps))
+		}
+		v.r.Gaps = append(v.r.Gaps, g)
+	}
+	if len(v.unexplained) > 0 {
+		v.explainGaps(b, ts)
 	}
 	if ts.After(v.maxTS) {
 		v.maxTS = ts
 	}
 	v.timed, v.timeSeq, v.timeKind = true, b.Seq, b.Kind
 	v.r.LastTS = ts
+}
+
+// explainGaps takes the entry b, written at ts, to the gaps nothing has
+// explained yet. A gap that ended more than maxPause ago stays as it is:
+// the daemon says that the machine slept within seconds of the wake. A
+// resume entry that carries what the daemon's clocks showed marks a gap
+// slept when all of the gap but maxPause, which is no gap by itself, lies
+// in the time the clocks account for.
+func (v *verifier) explainGaps(b entry.Body, ts time.Time) {
+	from, to, slept := clockSleep(b)
+	open := v.unexplained[:0]
+	for _, i := range v.unexplained {
+		g := &v.r.Gaps[i]
+		if ts.Sub(g.To) > v.maxPause {
+			continue
+		}
+		if slept && g.To.Sub(g.From)-overlap(g.From, g.To, from, to) <= v.maxPause {
+			g.Slept = true
+			continue
+		}
+		open = append(open, i)
+	}
+	v.unexplained = open
+}
+
+// clockSleep reads the time a resume entry says the machine slept, when
+// the entry is one the daemon wrote from its clocks.
+func clockSleep(b entry.Body) (from, to time.Time, ok bool) {
+	if b.Kind != entry.KindResume || len(b.Data) == 0 {
+		return from, to, false
+	}
+	var d entry.ResumeData
+	if json.Unmarshal(b.Data, &d) != nil || d.Source != entry.ResumeSourceClock {
+		return from, to, false
+	}
+	from, ferr := time.Parse(time.RFC3339Nano, d.From)
+	to, terr := time.Parse(time.RFC3339Nano, d.To)
+	return from, to, ferr == nil && terr == nil && from.Before(to)
+}
+
+// overlap is how much of the time from a0 to a1 lies between b0 and b1.
+func overlap(a0, a1, b0, b1 time.Time) time.Duration {
+	start, end := a0, a1
+	if b0.After(start) {
+		start = b0
+	}
+	if b1.Before(end) {
+		end = b1
+	}
+	return max(end.Sub(start), 0)
 }
 
 // keyChains checks MACs. It splits the log into key chains at the rekey
