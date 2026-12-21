@@ -402,8 +402,10 @@ func TestSendEventSplitsAShortBudget(t *testing.T) {
 		t.Fatalf("SendEvent took %v, bound %v", took, bound)
 	}
 	<-got
-	if wait := (<-got).at.Sub(start); wait < budget*5/8 {
-		t.Fatalf("the copy came after %v, before five eighths of %v", wait, budget)
+	// On a slow machine the scaled budget's five eighths pass FullTry,
+	// which is then what the whole event gets.
+	if wait, whole := (<-got).at.Sub(start), min(FullTry, budget*5/8); wait < whole {
+		t.Fatalf("the copy came after %v, before the %v the whole event gets of %v", wait, whole, budget)
 	}
 }
 
