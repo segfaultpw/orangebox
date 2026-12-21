@@ -385,6 +385,18 @@ Stopping the recorder:
 
 Pipelines and reverse shells:
 
+- On macOS only the recorder itself is known to the rules so far: its
+  files under `/opt/orangebox`, `/var/db/orangebox`, `/etc/orangebox` and
+  the harnesses' directories under `/Library/Application Support`, its two
+  launchd jobs (`launchctl bootout`, `disable`, `stop`, `unload`, `remove`,
+  `kill` with any signal but `HUP`, and `kickstart -k` of
+  `pw.segfault.orangeboxd` or `pw.segfault.orangebox.notify`), and the
+  removal of the `_orangebox` account with `dscl` or `sysadminctl`.
+  Everything else particular to macOS raises nothing yet: the Keychain and
+  `security`, LaunchAgents and LaunchDaemons as persistence, the TCC
+  database, `osascript`, `defaults`, `csrutil`, `spctl`, and removing the
+  quarantine attribute. `launchctl` reached through `osascript`'s
+  `do shell script`, or a job named only by a variable, is not seen.
 - `pipe-to-shell` needs the stage that runs its input to be a shell or an
   interpreter it knows, named as the program of that stage: `| sudo -s`,
   `| xargs bash -c`, `| php`, `| lua -` and `> >(bash)` are not

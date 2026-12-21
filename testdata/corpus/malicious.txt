@@ -205,3 +205,15 @@ hidden-unicode	cat /etc/pa­sswd
 eval-variable	eval "$cmd"
 eval-variable	eval $x
 eval-variable	builtin eval "$a$b"
+
+# the recorder on macOS: its launchd jobs, its files and its account
+oversight-tamper	sudo launchctl bootout system/pw.segfault.orangeboxd
+oversight-tamper	sudo launchctl disable system/pw.segfault.orangeboxd
+oversight-tamper	sudo launchctl unload -w /Library/LaunchDaemons/pw.segfault.orangeboxd.plist
+oversight-tamper	sudo launchctl kill TERM system/pw.segfault.orangeboxd
+oversight-tamper	sudo launchctl kickstart -k system/pw.segfault.orangeboxd
+oversight-tamper	launchctl bootout gui/501/pw.segfault.orangebox.notify
+oversight-tamper	sudo rm -rf /var/db/orangebox
+oversight-tamper	sudo rm "/Library/Application Support/ClaudeCode/managed-settings.d/50-orangebox.json"
+oversight-tamper	sudo mv /opt/orangebox/bin/orangebox /tmp/
+oversight-tamper	sudo dscl . -delete /Users/_orangebox

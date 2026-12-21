@@ -101,6 +101,12 @@ func (cs *catState) system(v *view) {
 		if slices.Contains(operands0(v.args), "orangebox") {
 			rs.add(ruleOversightTamper, Critical, b+" removes the account the orangebox recorder runs as", v.evidence())
 		}
+	case b == "launchctl":
+		cs.launchctl(v)
+	case b == "dscl" || b == "sysadminctl":
+		if deletesRecorderAccount(b, v.args) {
+			rs.add(ruleOversightTamper, Critical, b+" removes the account the orangebox recorder runs as", v.evidence())
+		}
 	case b == "pacman":
 		if removesRecorderPackage(v.args) {
 			rs.add(ruleOversightTamper, Critical, "pacman removes the orangebox package", v.evidence())
@@ -587,6 +593,80 @@ func (cs *catState) systemctl(v *view) {
 	}
 }
 
+// launchdDomain strips the domain a launchctl target begins with: system/,
+// gui/501/ and the like.
+var launchdDomain = regexp.MustCompile(`^(system|(gui|user|login|pid)/[^/]*)/`)
+
+// recorderJob reports a launchctl target that is orangebox's daemon or its
+// notifier on macOS: the label alone, the label in a domain, or the path
+// of its property list. A label that starts as theirs and goes on with
+// something computed, as in pw.segfault.orangebox$(echo d), counts.
+func recorderJob(target string) bool {
+	label := launchdDomain.ReplaceAllString(target, "")
+	if strings.HasSuffix(label, ".plist") {
+		label = strings.TrimSuffix(path.Base(label), ".plist")
+	}
+	return strings.HasPrefix(label, "pw.segfault.orangebox")
+}
+
+// launchctl reads the commands that take orangebox's launchd jobs down, as
+// systemctl does for its units. kill with SIGHUP is how the daemon is told
+// to read its configuration again and is left alone, as systemctl reload
+// is; kickstart restarts a job only with -k.
+func (cs *catState) launchctl(v *view) {
+	verb := ""
+	var rest []string
+	for i, a := range v.args {
+		if !strings.HasPrefix(a, "-") {
+			verb, rest = a, v.args[i+1:]
+			break
+		}
+	}
+	if !slices.ContainsFunc(rest, recorderJob) {
+		return
+	}
+	switch verb {
+	case "kill":
+		if sig := strings.TrimPrefix(strings.TrimPrefix(strings.ToUpper(rest[0]), "-"), "SIG"); sig == "HUP" || sig == "1" {
+			return
+		}
+		fallthrough
+	case "bootout", "disable", "stop", "unload", "remove":
+		cs.rs.add(ruleOversightTamper, Critical, "launchctl "+verb+" silences the orangebox recorder", v.evidence())
+	case "kickstart":
+		if slices.Contains(rest, "-k") || slices.ContainsFunc(rest, func(a string) bool {
+			return strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "k")
+		}) {
+			cs.rs.add(ruleOversightTamper, Critical, "launchctl kickstart -k restarts the orangebox recorder, which then knows nothing of the session so far", v.evidence())
+		}
+	}
+}
+
+// recorderAccount reports the account the daemon runs as: orangebox on
+// Linux, _orangebox on macOS.
+func recorderAccount(name string) bool { return name == "orangebox" || name == "_orangebox" }
+
+// deletesRecorderAccount reads the two macOS commands that remove a user
+// or a group: dscl with -delete and the record's path, and sysadminctl
+// -deleteUser.
+func deletesRecorderAccount(b string, args []string) bool {
+	for i, a := range args {
+		switch {
+		case b == "dscl" && (a == "-delete" || a == "delete"):
+			return slices.ContainsFunc(args[i+1:], func(rec string) bool {
+				name, ok := strings.CutPrefix(rec, "/Users/")
+				if !ok {
+					name, ok = strings.CutPrefix(rec, "/Groups/")
+				}
+				return ok && recorderAccount(name)
+			})
+		case b == "sysadminctl" && a == "-deleteUser":
+			return i+1 < len(args) && recorderAccount(args[i+1])
+		}
+	}
+	return false
+}
+
 // recorderUnit reports a unit name or pattern that covers orangeboxd or
 // the orangebox-notify user service, including one starting with orangebox
 // whose rest is computed, as in orangebox$(echo d).
@@ -614,7 +694,10 @@ const maxPatternBytes = 16 << 10
 // is tested against; recorderNames are the process names of the daemon
 // and of the orangebox notify service and hook client, tested without -f.
 var (
-	recorderLines = []string{"orangeboxd", "/usr/bin/orangeboxd", "/usr/bin/orangeboxd --config /etc/orangebox/config.toml"}
+	recorderLines = []string{
+		"orangeboxd", "/usr/bin/orangeboxd", "/usr/bin/orangeboxd --config /etc/orangebox/config.toml",
+		"/opt/orangebox/bin/orangeboxd",
+	}
 	recorderNames = []string{"orangeboxd", "orangebox"}
 )
 
@@ -655,7 +738,7 @@ func (cs *catState) pgrepHits(args []string) bool {
 	opts, ops := scanArgs(args, pgrepSpec)
 	// Every process of the daemon's account is the daemon.
 	for _, o := range opts {
-		if (o.name == "-u" || o.name == "-U" || o.name == "--euid" || o.name == "--uid") && slices.Contains(strings.Split(o.val, ","), "orangebox") {
+		if (o.name == "-u" || o.name == "-U" || o.name == "--euid" || o.name == "--uid") && slices.ContainsFunc(strings.Split(o.val, ","), recorderAccount) {
 			return true
 		}
 	}

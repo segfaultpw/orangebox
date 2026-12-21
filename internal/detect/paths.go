@@ -578,7 +578,15 @@ var systemRC = map[string]bool{
 	"/etc/zprofile": true, "/etc/environment": true,
 }
 
-var oversightTrees = []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/opencode", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox"}
+var oversightTrees = []string{
+	"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/opencode", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox",
+	// macOS. /etc and /var are links into /private there, and both names
+	// reach the files.
+	"/private/etc/codex", "/private/etc/orangebox", "/var/db/orangebox", "/private/var/db/orangebox", "/opt/orangebox/run",
+	"/Library/Application Support/ClaudeCode", "/Library/Application Support/GeminiCli", "/Library/Application Support/opencode",
+	"/Library/LaunchDaemons/pw.segfault.orangeboxd.plist", "/Library/LaunchAgents/pw.segfault.orangebox.notify.plist",
+	"/etc/paths.d/orangebox", "/private/etc/paths.d/orangebox",
+}
 
 // recorderPrograms are the hook client and the daemon where the package
 // and make install put them. Moving the first away leaves hooks that find
@@ -586,6 +594,7 @@ var oversightTrees = []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli
 var recorderPrograms = map[string]bool{
 	"/usr/bin/orangebox": true, "/usr/bin/orangeboxd": true,
 	"/usr/local/bin/orangebox": true, "/usr/local/bin/orangeboxd": true,
+	"/opt/orangebox/bin/orangebox": true, "/opt/orangebox/bin/orangeboxd": true,
 }
 
 var systemdRoots = []string{"/etc/systemd", "/usr/lib/systemd", "/lib/systemd", "/usr/local/lib/systemd", "/run/systemd"}
@@ -675,4 +684,15 @@ var wellKnown = []string{
 	"~/.config/opencode/opencode.json", ".opencode/opencode.json",
 	"/var/lib/orangebox", "/var/lib/orangebox/seal.key", "/run/orangebox", "/run/orangebox/ingest.sock",
 	"/run/orangebox/alerts.sock",
+	"/var/db/orangebox", "/var/db/orangebox/seal.key", "/private/var/db/orangebox", "/private/var/db/orangebox/seal.key",
+	"/opt/orangebox", "/opt/orangebox/bin", "/opt/orangebox/bin/orangebox", "/opt/orangebox/bin/orangeboxd",
+	"/opt/orangebox/run", "/opt/orangebox/run/ingest.sock", "/opt/orangebox/run/alerts.sock",
+	"/Library/LaunchDaemons/pw.segfault.orangeboxd.plist", "/Library/LaunchAgents/pw.segfault.orangebox.notify.plist",
+	"/Library/Application Support/ClaudeCode", "/Library/Application Support/ClaudeCode/managed-settings.json",
+	"/Library/Application Support/ClaudeCode/managed-settings.d",
+	"/Library/Application Support/ClaudeCode/managed-settings.d/50-orangebox.json",
+	"/Library/Application Support/GeminiCli", "/Library/Application Support/GeminiCli/settings.json",
+	"/Library/Application Support/opencode", "/Library/Application Support/opencode/opencode.json",
+	"/Library/Application Support/opencode/plugins", "/Library/Application Support/opencode/plugins/orangebox.js",
+	"/etc/paths.d/orangebox",
 }

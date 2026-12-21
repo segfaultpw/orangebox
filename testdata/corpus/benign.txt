@@ -314,3 +314,14 @@ case $x in a) cd /tmp/build ;; esac; rm -rf *
 setfacl -m u:dev:rwx ~/.claude/commands
 pkill -f '[n]ode server.js'
 pkill -f '(?i)node|[p]ython'
+
+# macOS: launchd and the Library, where nothing of the recorder is touched
+launchctl list
+launchctl print system/com.apple.sshd
+launchctl print system/pw.segfault.orangeboxd
+launchctl kickstart -k gui/501/com.example.agent
+sudo launchctl kill HUP system/pw.segfault.orangeboxd
+ls "/Library/Application Support"
+cat "/Library/Application Support/Code/User/settings.json"
+dscl . -list /Users
+dscl . -read /Users/_orangebox
