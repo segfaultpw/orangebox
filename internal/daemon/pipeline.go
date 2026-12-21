@@ -130,7 +130,9 @@ func (d *Daemon) runObserver(o Observer, b entry.Body, ev *event.Event) (drafts 
 // a message that is no envelope.
 func (d *Daemon) draft(r *request) (dr store.Draft, ev event.Event, wrapped bool, received []byte) {
 	if !r.cut {
-		if harness, raw, ok := parseEnvelope(r.msg); ok {
+		// An event nested so deep that its entry could not be read back is
+		// kept like a message that is no envelope: whole, and encoded.
+		if harness, raw, ok := parseEnvelope(r.msg); ok && entry.Fits(raw) {
 			dr, ev = d.eventDraft(r.peer, harness, raw)
 			return dr, ev, false, raw
 		}

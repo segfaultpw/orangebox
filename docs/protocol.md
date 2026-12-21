@@ -159,7 +159,7 @@ Nothing is ever dropped for failing to parse:
 | A valid envelope for a harness with an adapter | The event, normalized by the adapter. In the stored raw, a `tool_input` over 1 MiB or a `tool_response` over 8 KiB (the defaults) is then replaced by `{"truncated": true, "size": ..., "sha256": ..., "head": ...}`: its size, its SHA-256 and its first part. |
 | A valid envelope whose `event` the adapter cannot read (not a JSON object) | The event as received, with `harness` as given and `event` set to `other`. |
 | A valid envelope for a harness without an adapter | The event as received, with `harness` as given and `event` set to `other`. Every string in it gets the indicator rules. |
-| Anything else: not JSON, a wrong or extra key, `v` other than `1`, an empty `harness`, or a message over the limit | The message base64 encoded as `raw: {"unparsed_b64": "..."}`, with `"truncated": true` when it was over the limit and cut to it, harness `unknown` and `event` set to `other`. Its strings, or the whole message when it is not JSON, get the indicator rules. |
+| Anything else: not JSON, a wrong or extra key, `v` other than `1`, an empty `harness`, a message over the limit, or an `event` nested so deep (close to 10,000 arrays and objects inside one another) that its entry could not be read back | The message base64 encoded as `raw: {"unparsed_b64": "..."}`, with `"truncated": true` when it was over the limit and cut to it, harness `unknown` and `event` set to `other`. Its strings, or the whole message when it is not JSON, get the indicator rules. |
 
 ## Submitting from a shell
 

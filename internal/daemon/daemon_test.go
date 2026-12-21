@@ -423,6 +423,43 @@ func unparsedOf(t *testing.T, rec store.Record) (msg []byte, truncated bool) {
 	return b, u.Truncated
 }
 
+// TestEventNestedPastWhatAReaderParsesIsStoredEncoded: an event valid by
+// itself and nested as deep as encoding/json reads would, two levels deeper
+// in its entry, make a line that fails verify for good. It is stored like a
+// message that is no envelope, and the log stays readable.
+func TestEventNestedPastWhatAReaderParsesIsStoredEncoded(t *testing.T) {
+	e := newEnv(t)
+	r := e.start()
+	for _, harness := range []string{"claude-code", "no-such-harness"} {
+		for depth := 9996; depth <= 10000; depth++ {
+			deep := []byte(strings.Repeat("[", depth) + strings.Repeat("]", depth))
+			if !json.Valid(deep) {
+				continue
+			}
+			r.send(harness, deep)
+			rec := lastOfKind(t, r.records(), entry.KindEvent)
+			if entry.Fits(deep) {
+				if string(rec.Body.Raw) != string(deep) || rec.Body.Harness != harness {
+					t.Fatalf("%s at depth %d: an event that fits was not stored as it came", harness, depth)
+				}
+				continue
+			}
+			msg, truncated := unparsedOf(t, rec)
+			if truncated || !bytes.Contains(msg, deep) || rec.Body.Harness != unknownHarness {
+				t.Fatalf("%s at depth %d: stored as harness %q, %d bytes, truncated %v", harness, depth, rec.Body.Harness, len(msg), truncated)
+			}
+		}
+	}
+	r.send("claude-code", fixture(t, "stop"))
+	if rec := lastOfKind(t, r.records(), entry.KindEvent); rec.Body.Harness != "claude-code" {
+		t.Fatalf("the event after the deep ones: %+v", rec.Body)
+	}
+	r.stop()
+	if rep, err := verify.Run(verify.Options{Dir: e.cfg.StateDir, Roots: seal.Roots(e.root)}); err != nil || !rep.OK() {
+		t.Fatalf("verify after deep events: %+v, %v", rep, err)
+	}
+}
+
 func TestMalformedEnvelopeStoredAsOther(t *testing.T) {
 	r := newEnv(t).start()
 	unparsed := [][]byte{

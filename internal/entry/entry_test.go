@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/segfaultpw/orangebox/internal/seal"
@@ -235,5 +236,82 @@ func TestMACOKRejectsMalformedFields(t *testing.T) {
 func TestDecodeRejectsBrokenBody(t *testing.T) {
 	if _, err := (Line{Body: json.RawMessage(`{"seq":"x"}`)}).Decode(); err == nil {
 		t.Fatal("expected an error")
+	}
+}
+
+func nested(depth int) json.RawMessage {
+	return json.RawMessage(strings.Repeat("[", depth) + strings.Repeat("]", depth))
+}
+
+// TestSealNeverWritesALineThatCannotBeReadBack: a field is nested two
+// levels deeper in the line than by itself, and encoding/json refuses a
+// document past a depth of its own. A value at that edge is valid alone
+// and would make a line no reader can parse.
+func TestSealNeverWritesALineThatCannotBeReadBack(t *testing.T) {
+	var sealed, refused int
+	for _, depth := range []int{1, 999, 1000, 1001, 5000, 9990, 9995, 9996, 9997, 9998, 9999, 10000, 10001, 10002} {
+		for name, set := range map[string]func(*Body, json.RawMessage){
+			"norm": func(b *Body, v json.RawMessage) { b.Norm = v },
+			"raw":  func(b *Body, v json.RawMessage) { b.Raw = v },
+			"data": func(b *Body, v json.RawMessage) { b.Data = v },
+		} {
+			b := sampleBody()
+			set(&b, nested(depth))
+			line, err := Seal(b, testKey(1))
+			if (err == nil) != Fits(nested(depth)) {
+				t.Fatalf("%s at depth %d: Seal gave %v and Fits %v", name, depth, err, Fits(nested(depth)))
+			}
+			if err != nil {
+				refused++
+				continue
+			}
+			sealed++
+			var back Line
+			if err := json.Unmarshal(line.Encode(), &back); err != nil {
+				t.Fatalf("%s at depth %d: the sealed line cannot be read back: %v", name, depth, err)
+			}
+			if _, err := back.Decode(); err != nil || !back.HashOK() {
+				t.Fatalf("%s at depth %d: the body cannot be read back: %v", name, depth, err)
+			}
+		}
+	}
+	if !Fits(nested(5000)) || Fits(nested(10001)) || sealed == 0 || refused == 0 {
+		t.Fatalf("%d sealed and %d refused: the depths no longer span the reader's limit", sealed, refused)
+	}
+	// The value that is valid alone and unreadable in a line.
+	edge := -1
+	for depth := 9990; depth <= 10002; depth++ {
+		if json.Valid(nested(depth)) && !Fits(nested(depth)) {
+			edge = depth
+			break
+		}
+	}
+	if edge < 0 {
+		t.Fatal("no depth is valid alone and refused in a line: the check has nothing to catch")
+	}
+}
+
+func TestFits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v    string
+		want bool
+	}{
+		{"scalar", `1`, true},
+		{"object", `{"a":[{"b":null}]}`, true},
+		{"not JSON", `{"a":`, false},
+		{"two values", `{} {}`, false},
+		{"empty", ``, false},
+		// Brackets in a string are no nesting, whatever precedes them.
+		{"brackets in a string", `"` + strings.Repeat("[", 20000) + `"`, true},
+		{"escaped quote", `["\"` + strings.Repeat("[{", 20000) + `\\"]`, true},
+		{"deep objects", strings.Repeat(`{"a":`, 10001) + `1` + strings.Repeat(`}`, 10001), false},
+	} {
+		if got := Fits(json.RawMessage(tc.v)); got != tc.want {
+			t.Errorf("%s: Fits = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if d := maxDepth([]byte(`{"a":[1,{"b":"]]]}"}],"c":[]}`)); d != 3 {
+		t.Errorf("maxDepth = %d, want 3", d)
 	}
 }

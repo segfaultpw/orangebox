@@ -160,10 +160,68 @@ func (b Body) marshal() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// wrapDepth is how deep a field of the body sits in a line: inside the
+// body, which is inside the line.
+const wrapDepth = 2
+
+// shallow is a nesting no reader refuses however a value is wrapped. Below
+// it Fits needs no copy of the value.
+const shallow = 1000
+
+// Fits reports whether v is JSON a reader of the log can parse once it is
+// a field of an entry. A value is nested wrapDepth levels deeper in the
+// line than it is by itself, and encoding/json refuses a document past a
+// depth of its own, so a value that is valid alone can make a line nobody
+// can read.
+func Fits(v json.RawMessage) bool {
+	if !json.Valid(v) {
+		return false
+	}
+	if maxDepth(v) < shallow {
+		return true
+	}
+	wrapped := make([]byte, 0, len(v)+2*wrapDepth)
+	wrapped = append(wrapped, "[["...)
+	wrapped = append(wrapped, v...)
+	wrapped = append(wrapped, "]]"...)
+	// The reader's own check: json.Unmarshal validates with the same
+	// scanner before it decodes.
+	return json.Valid(wrapped)
+}
+
+// maxDepth is the deepest nesting of arrays and objects in valid JSON.
+func maxDepth(v []byte) int {
+	var depth, deepest int
+	inString := false
+	for i := 0; i < len(v); i++ {
+		switch c := v[i]; {
+		case inString:
+			switch c {
+			case '\\':
+				i++
+			case '"':
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == '[' || c == '{':
+			if depth++; depth > deepest {
+				deepest = depth
+			}
+		case c == ']' || c == '}':
+			depth--
+		}
+	}
+	return deepest
+}
+
 func oneLine(v json.RawMessage) ([]byte, error) {
 	v = bytes.Trim(v, " \t\r\n")
 	if !json.Valid(v) {
 		return nil, errors.New("not valid JSON")
+	}
+	if !Fits(v) {
+		return nil, errors.New("nested too deep to be read back")
 	}
 	if !bytes.ContainsAny(v, "\r\n") {
 		return v, nil
