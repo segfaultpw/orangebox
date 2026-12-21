@@ -36,5 +36,7 @@ func run(m *testing.M) int {
 			return 1
 		}
 	}
+	firstRun(OrangeboxBin, "version")
+	firstRun(OrangeboxdBin, "-h")
 	return m.Run()
 }

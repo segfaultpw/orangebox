@@ -1,6 +1,10 @@
 package e2e
 
-import "testing"
+import (
+	"context"
+	"os/exec"
+	"testing"
+)
 
 // wantGroupHint is what a reader outside the daemon's group is told on macOS.
 const wantGroupHint = `add your user to group "_orangebox" (sudo dseditgroup -o edit -a $USER -t user _orangebox) and log in again`
@@ -25,3 +29,12 @@ var (
 	notifierArgs  = []string{"--min-severity", "critical"}
 	notifierFails = false
 )
+
+// firstRun runs a program that was just built once, whatever it answers.
+// macOS examines a program it has not seen before when it first runs,
+// which took 0.7 s on the Mac this was measured on against 35 ms for
+// every later run. The tests bound the time of single hooks, and the
+// first of them would pay for that.
+func firstRun(bin string, args ...string) {
+	_ = exec.CommandContext(context.Background(), bin, args...).Run() //nolint:gosec // the binary TestMain built
+}

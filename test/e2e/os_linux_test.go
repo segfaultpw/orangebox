@@ -18,3 +18,6 @@ var (
 	notifierArgs  []string
 	notifierFails = true
 )
+
+// firstRun is for a system that makes the first run of a new program slow.
+func firstRun(string, ...string) {}
