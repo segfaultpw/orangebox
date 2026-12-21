@@ -781,15 +781,20 @@ func describe(found []stored, gaps gap, decoded, same bool) string {
 	}
 	switch {
 	case decoded:
-		sb.WriteString(wrote + " with decoded data")
+		sb.WriteString(wrote)
+		sb.WriteString(" with decoded data")
 	case len(top) > 0:
-		sb.WriteString(by + " with content that raised ")
+		sb.WriteString(by)
+		sb.WriteString(" with content that raised ")
 		sort.SliceStable(top, func(i, j int) bool { return top[i].sev > top[j].sev })
 		for n, f := range top[:min(len(top), 4)] {
 			if n > 0 {
 				sb.WriteString(", ")
 			}
-			sb.WriteString(f.rule + " (" + f.sev.String() + ")")
+			sb.WriteString(f.rule)
+			sb.WriteString(" (")
+			sb.WriteString(f.sev.String())
+			sb.WriteString(")")
 		}
 	default:
 		sb.WriteString(by)
@@ -816,16 +821,23 @@ func describe(found []stored, gaps gap, decoded, same bool) string {
 		sb.WriteString("; the content was only partly analysed, it holds more commands than are read")
 	}
 	if gaps&gapIncludes != 0 {
-		sb.WriteString("; the content was only partly analysed, it includes more than " + strconv.Itoa(maxIncludes) + " files")
+		sb.WriteString("; the content was only partly analysed, it includes more than ")
+		sb.WriteString(strconv.Itoa(maxIncludes))
+		sb.WriteString(" files")
 	}
 	if gaps&gapPattern != 0 {
-		sb.WriteString("; the content was only partly analysed, a pattern it includes files by matches more than " + strconv.Itoa(maxGlobMatches))
+		sb.WriteString("; the content was only partly analysed, a pattern it includes files by matches more than ")
+		sb.WriteString(strconv.Itoa(maxGlobMatches))
 	}
 	if gaps&gapPatterns != 0 {
-		sb.WriteString("; the content was only partly analysed, the command has more than " + strconv.Itoa(maxScans) + " patterns of file names searched")
+		sb.WriteString("; the content was only partly analysed, the command has more than ")
+		sb.WriteString(strconv.Itoa(maxScans))
+		sb.WriteString(" patterns of file names searched")
 	}
 	if gaps&gapClosure != 0 {
-		sb.WriteString("; the content was only partly analysed, it includes more than " + strconv.Itoa(maxClosure) + " files in all")
+		sb.WriteString("; the content was only partly analysed, it includes more than ")
+		sb.WriteString(strconv.Itoa(maxClosure))
+		sb.WriteString(" files in all")
 	}
 	return sb.String()
 }
@@ -1250,7 +1262,9 @@ func (w *walk) shellEach(cmds []string, st *site, deep bool, drop map[string]boo
 		case g != nil:
 			// The line break keeps a comment at the end of the command
 			// from taking the parenthesis.
-			g.text.WriteString("( " + cmd + "\n)\n")
+			g.text.WriteString("( ")
+			g.text.WriteString(cmd)
+			g.text.WriteString("\n)\n")
 		case *spent < maxEventLines:
 			*spent++
 			found = addStored(found, without(w.shellFound(cmd, deep, st, dir), drop))

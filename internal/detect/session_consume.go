@@ -333,7 +333,10 @@ func cronCommands(out *commands, text string) {
 		var sb strings.Builder
 		for i, name := range names {
 			if strings.Contains(cmd, "$"+name) || strings.Contains(cmd, "${"+name+"}") {
-				sb.WriteString(name + "=" + requote(values[i]) + "; ")
+				sb.WriteString(name)
+				sb.WriteString("=")
+				sb.WriteString(requote(values[i]))
+				sb.WriteString("; ")
 			}
 		}
 		sb.WriteString(cmd)
@@ -602,7 +605,8 @@ func makeCommands(out *commands, text string) {
 			if !oneShell {
 				run(l[1:])
 			} else {
-				whole.WriteString(strings.TrimLeft(l[1:], "\t @-+") + "\n")
+				whole.WriteString(strings.TrimLeft(l[1:], "\t @-+"))
+				whole.WriteString("\n")
 			}
 			return
 		}
@@ -758,7 +762,8 @@ func dockerCommands(out *commands, text string) {
 				out.addIn(at, body.String())
 				body.Reset()
 			} else {
-				body.WriteString(l + "\n")
+				body.WriteString(l)
+				body.WriteString("\n")
 			}
 			return
 		}
