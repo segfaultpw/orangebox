@@ -7,6 +7,11 @@
 # the daemon is not root, so its sockets are in a directory that stays.
 #
 # Every path is quoted: one of them has a space in it.
+#
+# install ends by running the hook client once. macOS examines a program
+# it has not seen when it first runs, which was measured at 0.7 s against
+# 35 ms for later runs, and the first hook of a session should not be the
+# one to wait for that.
 
 MAC_PREFIX := /opt/orangebox
 MAC_BIN := $(MAC_PREFIX)/bin
@@ -19,6 +24,9 @@ MAC_DAEMONS := /Library/LaunchDaemons
 MAC_AGENTS := /Library/LaunchAgents
 MAC_PATHS := /etc/paths.d
 MAC_ACCOUNT := _orangebox
+# What the daemon prints. It is created here for the daemon's account,
+# which cannot create a file in /var/log itself.
+MAC_LOG := /var/log/orangeboxd.log
 DAEMON_JOB := pw.segfault.orangeboxd
 NOTIFY_JOB := pw.segfault.orangebox.notify
 
@@ -54,6 +62,8 @@ install:
 		sh packaging/macos/create-account.sh && \
 		install -d -m 0750 -o $(MAC_ACCOUNT) -g $(MAC_ACCOUNT) "$(MAC_STATE)" && \
 		install -d -m 0755 -o $(MAC_ACCOUNT) -g $(MAC_ACCOUNT) "$(MAC_RUN)" && \
+		touch "$(MAC_LOG)" && chown $(MAC_ACCOUNT):$(MAC_ACCOUNT) "$(MAC_LOG)" && chmod 0640 "$(MAC_LOG)" && \
+		{ "$(MAC_BIN)/orangebox" version >/dev/null 2>&1 || true; } && \
 		echo 'Run "sudo orangebox init" to finish setup.'; \
 	fi
 
@@ -63,7 +73,7 @@ uninstall:
 		uid=$$(stat -f %u /dev/console 2>/dev/null || true); \
 		if [ -n "$$uid" ] && [ "$$uid" != 0 ]; then /bin/launchctl bootout "gui/$$uid/$(NOTIFY_JOB)" 2>/dev/null || true; fi; \
 		if [ -x "$(MAC_BIN)/orangebox" ]; then "$(MAC_BIN)/orangebox" harness remove; fi; \
-		rm -f "$(MAC_RUN)/ingest.sock" "$(MAC_RUN)/alerts.sock"; \
+		rm -f "$(MAC_RUN)/ingest.sock" "$(MAC_RUN)/alerts.sock" "$(MAC_LOG)"; \
 		if [ -d "$(MAC_RUN)" ]; then rmdir "$(MAC_RUN)" 2>/dev/null || true; fi; \
 	fi
 	rm -f "$(DESTDIR)$(MAC_BIN)/orangebox" "$(DESTDIR)$(MAC_BIN)/orangeboxd" \

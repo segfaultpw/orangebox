@@ -30,6 +30,20 @@ done
 step() { printf '== %s\n' "$*"; }
 fail() { printf 'FAILED: %s\n' "$*" >&2; exit 1; }
 
+# fail_daemon is fail for a step that depends on the daemon running: it
+# first shows what launchd and the daemon say.
+fail_daemon() {
+	echo "-- launchctl print system/$JOB" >&2
+	sudo /bin/launchctl print "system/$JOB" 2>&1 | sed -n '1,60p' >&2 || true
+	echo "-- /var/log/orangeboxd.log" >&2
+	sudo tail -n 40 /var/log/orangeboxd.log >&2 || true
+	echo "-- $STATE and $RUN" >&2
+	sudo ls -la "$STATE" "$RUN" >&2 || true
+	echo "-- what init printed besides the key" >&2
+	grep -v 'obx1' "$work/init.out" "$work/init.err" >&2 || true
+	fail "$@"
+}
+
 [ "$(uname -s)" = Darwin ] || fail "this script is for macOS"
 [ "$(id -u)" != 0 ] || fail "run it as your own user; it calls sudo where it needs root"
 [ -f go.mod ] && [ -d packaging/macos ] || fail "run it from the top of an orangebox checkout"
@@ -101,15 +115,15 @@ else
 fi
 
 step "the daemon runs as $ACCOUNT"
-wait_for test -S "$RUN/ingest.sock" || fail "$RUN/ingest.sock did not appear within 10 s; see /var/log/orangeboxd.log"
+wait_for test -S "$RUN/ingest.sock" || fail_daemon "$RUN/ingest.sock did not appear within 10 s"
 pid=$(sudo /bin/launchctl print "system/$JOB" | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
-[ -n "$pid" ] || fail "launchd shows no pid for $JOB"
+[ -n "$pid" ] || fail_daemon "launchd shows no pid for $JOB"
 [ "$(ps -o user= -p "$pid" | tr -d ' ')" = "$ACCOUNT" ] || fail "the daemon runs as $(ps -o user= -p "$pid"), not as $ACCOUNT"
 
 step "a hook event is recorded"
 out=$("$BIN/orangebox" hook --harness claude-code < testdata/claudecode/pretooluse_bash.json 2>&1) || fail "the hook exited $?"
 [ -z "$out" ] || fail "the hook printed: $out"
-wait_for sh -c "sudo '$BIN/orangebox' log --json | grep -q '\"tool_pre\"'" || fail "the event is not in the log"
+wait_for sh -c "sudo '$BIN/orangebox' log --json | grep -q '\"tool_pre\"'" || fail_daemon "the event is not in the log"
 
 step "status"
 as_root status > "$work/status.out" 2>&1 || true
@@ -143,7 +157,7 @@ fi
 
 step "restart"
 sudo /bin/launchctl kickstart -k "system/$JOB"
-wait_for sh -c "sudo '$BIN/orangebox' status | grep -q '^ok    daemon'" || fail "the daemon did not come back within 10 s"
+wait_for sh -c "sudo '$BIN/orangebox' status | grep -q '^ok    daemon'" || fail_daemon "the daemon did not come back within 10 s"
 code=0
 verify > "$work/verify.out" 2>&1 || code=$?
 cat "$work/verify.out"

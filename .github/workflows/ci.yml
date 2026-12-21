@@ -41,5 +41,8 @@ jobs:
         with:
           go-version: "1.27"
       - run: go vet ./...
-      - run: go test -short -timeout 30m ./...
+      # The install comes first: it is the part only this job runs, and
+      # it takes a minute where the tests take ten.
       - run: scripts/macos-smoke.sh --remove-state
+      - run: go test -short -timeout 30m ./...
+        if: ${{ !cancelled() }}
