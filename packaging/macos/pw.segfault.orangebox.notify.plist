@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  orangebox desktop notifications, for every user who logs in to the
+  graphical session. A user outside group _orangebox cannot read the alert
+  stream; orangebox notify then keeps trying at its own pace and does not
+  exit, and ThrottleInterval keeps launchd from restarting one that does
+  fail in a tight loop. To turn it off for yourself:
+    launchctl disable gui/$(id -u)/pw.segfault.orangebox.notify
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>pw.segfault.orangebox.notify</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/orangebox/bin/orangebox</string>
+		<string>notify</string>
+	</array>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+</dict>
+</plist>

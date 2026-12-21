@@ -6,9 +6,22 @@
 # an environment the agent can set, and the hook and verify run in it.
 BUILD_FLAGS := -trimpath -ldflags "-s -w"
 
+# The system the Makefile runs on, which decides what install does and
+# whether build signs; a test sets it to try the other system's recipes.
+UNAME_S ?= $(shell uname -s 2>/dev/null)
+
+# On macOS every program is loaded by dyld, which reads
+# DYLD_INSERT_LIBRARIES and its like from the environment: the door
+# LD_PRELOAD is on Linux, which the static build closes there. The hardened
+# runtime makes dyld ignore those variables. The signature is ad hoc: it
+# names nobody, and a program built here was never downloaded, so
+# Gatekeeper has nothing to ask about it.
 build:
 	CGO_ENABLED=0 go build $(BUILD_FLAGS) -o bin/orangebox ./cmd/orangebox
 	CGO_ENABLED=0 go build $(BUILD_FLAGS) -o bin/orangeboxd ./cmd/orangeboxd
+ifeq ($(UNAME_S),Darwin)
+	/usr/bin/codesign -s - -o runtime -f bin/orangebox bin/orangeboxd
+endif
 
 # go test stops a package after ten minutes unless told otherwise, and
 # internal/detect took nine under the race detector on a GitHub runner.
@@ -81,6 +94,12 @@ USER_UNITS := orangebox-notify.service
 # rewritten as the files are installed.
 REWRITE_BIN := sed 's,/usr/bin/,$(INSTALL_BIN)/,g'
 
+# macOS has its own places, service manager and accounts, and takes neither
+# PREFIX nor the variables above.
+ifeq ($(UNAME_S),Darwin)
+include packaging/macos/install.mk
+else
+
 install:
 	@for b in orangebox orangeboxd; do \
 		test -x "$(BINARIES_DIR)/$$b" || { echo "$(BINARIES_DIR)/$$b not found, run make build first"; exit 1; }; \
@@ -134,6 +153,8 @@ uninstall:
 	done
 	@if [ -z "$(DESTDIR)" ] && [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
 	@echo "/var/lib/orangebox, which holds the log and its key, was left in place."
+
+endif
 
 # package-arch builds the Arch package from the working tree, without a
 # release tag or the network, in a temporary directory (ARCH_BUILD_DIR when

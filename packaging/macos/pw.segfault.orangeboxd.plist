@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The orangebox audit trail daemon. It runs as its own account, so that the
+  user an agent works as cannot touch the log. launchd keeps it running only
+  while the key exists, which "sudo orangebox init" creates: before that the
+  daemon has nothing to seal with and would be restarted in a loop.
+  NumberOfFiles leaves room for the connections of a dozen users at their
+  cap (flood.max_conns_per_uid, 1024 by default), the alert subscribers and
+  the log. The hook of every tool call waits for this process, hence
+  Interactive.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>pw.segfault.orangeboxd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/orangebox/bin/orangeboxd</string>
+	</array>
+	<key>UserName</key>
+	<string>_orangebox</string>
+	<key>GroupName</key>
+	<string>_orangebox</string>
+	<key>Umask</key>
+	<integer>23</integer>
+	<key>KeepAlive</key>
+	<dict>
+		<key>PathState</key>
+		<dict>
+			<key>/var/db/orangebox/seal.key</key>
+			<true/>
+		</dict>
+	</dict>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>16384</integer>
+	</dict>
+	<key>HardResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>16384</integer>
+	</dict>
+	<key>StandardErrorPath</key>
+	<string>/var/log/orangeboxd.log</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>

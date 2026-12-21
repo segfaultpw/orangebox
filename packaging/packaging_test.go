@@ -441,6 +441,7 @@ var installedDirs = []installed{
 }
 
 func TestMakeInstallIntoDestdir(t *testing.T) {
+	linuxInstall(t)
 	bin := buildBinaries(t)
 	dest := t.TempDir()
 	runMake(t, "install", "DESTDIR="+dest, "BINARIES_DIR="+bin)
@@ -471,6 +472,7 @@ func TestMakeInstallIntoDestdir(t *testing.T) {
 }
 
 func TestMakeInstallWithPrefixRewritesBinaryPaths(t *testing.T) {
+	linuxInstall(t)
 	bin := buildBinaries(t)
 	dest := t.TempDir()
 	runMake(t, "install", "DESTDIR="+dest, "BINARIES_DIR="+bin, "PREFIX=/usr/local")
@@ -498,6 +500,7 @@ func TestMakeInstallWithPrefixRewritesBinaryPaths(t *testing.T) {
 }
 
 func TestMakeInstallRefusesMissingBinaries(t *testing.T) {
+	linuxInstall(t)
 	dest := t.TempDir()
 	out, err := makeCmd(t, "install", "DESTDIR="+dest, "BINARIES_DIR="+t.TempDir()).CombinedOutput()
 	if err == nil {
@@ -512,6 +515,7 @@ func TestMakeInstallRefusesMissingBinaries(t *testing.T) {
 }
 
 func TestMakeUninstallKeepsStateAndLocalChanges(t *testing.T) {
+	linuxInstall(t)
 	bin := buildBinaries(t)
 
 	t.Run("pristine", func(t *testing.T) {
@@ -564,6 +568,7 @@ func TestMakeUninstallKeepsStateAndLocalChanges(t *testing.T) {
 // expands while reading the Makefile and the recipes, which is where a go
 // command would hide.
 func TestMakeInstallNeedsNoGo(t *testing.T) {
+	linuxInstall(t)
 	makeBin, err := exec.LookPath("make")
 	if err != nil {
 		t.Skip("make is not installed")
@@ -615,6 +620,7 @@ func withoutPath(env []string) []string {
 }
 
 func TestMakeUninstallRemindsToStopUnits(t *testing.T) {
+	linuxInstall(t)
 	out := runMake(t, "uninstall", "DESTDIR="+t.TempDir())
 	want := "Stop and disable the units first: sudo systemctl disable --now orangeboxd.service orangeboxd.socket orangeboxd-alerts.socket\n"
 	if !strings.HasPrefix(out, want) {
@@ -683,6 +689,7 @@ printf 'GOPATH=%s\nGOMODCACHE=%s\nGOCACHE=%s\n' "$GOPATH" "$GOMODCACHE" "$GOCACH
 // with make install stubbed out, on a tree with and without the README and
 // docs, and checks where the license and the documentation land.
 func TestPKGBUILDPackageInstallsDocsWhenPresent(t *testing.T) {
+	linuxInstall(t)
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash is not installed")
