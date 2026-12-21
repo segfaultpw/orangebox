@@ -210,7 +210,21 @@ member, `orangebox_reduced`:
 | `envelope_bytes`, `envelope_sha256` | Size and SHA-256 of the whole message the hook first tried to send. |
 | `members` | For each top-level member the copy changed: `path` (a JSON Pointer), `bytes` and `sha256` of its JSON text as the event held it, and `"json": true`. |
 | `cut` | For each value cut to its head: `path` (a JSON Pointer, RFC 6901), and `bytes` and `sha256` of the whole value: of the string's own bytes, or, with `"json": true`, of the JSON text of an object or array. |
-| `unparsed`, `head` | Only for an event that was not a JSON object: `head` is the beginning of its text. |
+| `unparsed`, `head` | Only for an event the hook did not read as a JSON object: `head` is the beginning of its text. |
+
+Two more cases give a copy of the marker and the head alone, with
+`unparsed` set, although the event may have been a JSON object:
+
+- Reducing reads the event's structure, which an event of tens of
+  thousands of nested containers can make slow. When the reduced copy is
+  not ready by half of the time left, or reducing fails, the head goes
+  instead, and its `reason` ends with "reducing it took too long or failed,
+  so this is the head of its text".
+- `orangebox hook` reads at most 4 MiB of an event. A longer one is cut
+  JSON, which would be no envelope, so the hook sends the head of what it
+  read with the reason "the event is longer than the 4194304 bytes the
+  hook reads; ...". `event_bytes` and the hashes are then those of the
+  bytes read, not of the event.
 
 The end of a real copy of a `Write` of 1 MiB, its content cut to 4,096
 bytes:

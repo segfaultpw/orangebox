@@ -239,3 +239,29 @@ func TestReduceAWideTopLevel(t *testing.T) {
 		t.Fatalf("marker of a wide event: unparsed %v, head of %d bytes", r.Unparsed, len(r.Head))
 	}
 }
+
+// TestReduceWithAHarnessNameLongerThanTheLimit: no room at all is left for
+// the copy. It is then the marker alone, and nothing panics.
+func TestReduceWithAHarnessNameLongerThanTheLimit(t *testing.T) {
+	harness := strings.Repeat("h", ReducedMax+1024)
+	raw := []byte(`{"hook_event_name":"Stop","pad":"` + strings.Repeat("p", 1<<20) + `"}`)
+	for name, f := range map[string]func(string, []byte, int, string) []byte{"Reduce": Reduce, "ReduceHead": ReduceHead} {
+		out := f(harness, raw, ReducedMax, "test reason")
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(out, &top); err != nil {
+			t.Fatalf("%s: the copy is no JSON object: %v", name, err)
+		}
+		if r, ok := event.ReductionOf(top); !ok || !r.Unparsed || r.Head != "" {
+			t.Fatalf("%s: marker %+v, want the marker alone", name, r)
+		}
+	}
+}
+
+func TestReduceHeadIsTheUnparsedCopy(t *testing.T) {
+	raw := []byte(`{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"content":"` + strings.Repeat("A", 1<<20) + `"}}`)
+	out := ReduceHead("claude-code", raw, ReducedMax, "test reason")
+	r := checkReduction(t, raw, out)
+	if !r.Unparsed || !strings.HasPrefix(string(raw), r.Head) || len(r.Head) < 32<<10 {
+		t.Fatalf("marker unparsed %v with a head of %d bytes", r.Unparsed, len(r.Head))
+	}
+}

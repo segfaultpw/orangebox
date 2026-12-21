@@ -2,6 +2,7 @@ package cli
 
 import (
 	"flag"
+	"fmt"
 	"io"
 	"time"
 
@@ -39,24 +40,34 @@ func Hook(args []string, stdin io.Reader) (code int) {
 	if err := fs.Parse(args); err != nil || fs.NArg() > 0 {
 		return 0
 	}
-	raw := readInput(stdin, defaults.MessageMaxBytes, deadline)
-	if left := time.Until(deadline); left > 0 {
+	raw, cut := readInput(stdin, defaults.MessageMaxBytes, deadline)
+	left := time.Until(deadline)
+	switch {
+	case left <= 0:
+	case cut:
+		reason := fmt.Sprintf("the event is longer than the %d bytes the hook reads; this is the head of those bytes, and the size and hash are theirs, not the event's", len(raw))
+		_ = client.SendHead(*sock, *harness, raw, reason, left)
+	default:
 		_, _ = client.SendEvent(*sock, *harness, raw, left)
 	}
 	return 0
 }
 
 // readInput returns up to limit bytes of r, or what arrived by deadline when
-// r does not reach EOF in time. The reading goroutine is abandoned at the
-// deadline; the hook process exits right after.
-func readInput(r io.Reader, limit int, deadline time.Time) []byte {
+// r does not reach EOF in time; cut says r held more than limit bytes. The
+// reading goroutine is abandoned at the deadline; the hook process exits
+// right after.
+func readInput(r io.Reader, limit int, deadline time.Time) (out []byte, cut bool) {
 	if r == nil {
-		return nil
+		return nil, false
 	}
 	chunks := make(chan []byte, 16)
 	go func() {
+		// A panic in a goroutine ends the process with status 2, which the
+		// harness reads as a hook that blocks the tool.
+		defer func() { _ = recover() }()
 		defer close(chunks)
-		lr := io.LimitReader(r, int64(limit))
+		lr := io.LimitReader(r, int64(limit)+1)
 		for {
 			buf := make([]byte, readChunk)
 			n, err := lr.Read(buf)
@@ -70,16 +81,18 @@ func readInput(r io.Reader, limit int, deadline time.Time) []byte {
 	}()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	var out []byte
 	for {
 		select {
 		case c, ok := <-chunks:
 			if !ok {
-				return out
+				if len(out) > limit {
+					return out[:limit], true
+				}
+				return out, false
 			}
 			out = append(out, c...)
 		case <-timer.C:
-			return out
+			return out[:min(len(out), limit)], len(out) > limit
 		}
 	}
 }

@@ -553,6 +553,11 @@ key, because verify cannot know about a key it was never given.
   a hash. The agent can arrange that for its own large file writes by
   flooding large messages, which `intake-bytes-full` and `intake-flood`
   report. What was cut is neither analysed nor readable later.
+- **An event over 4 MiB is recorded as its head.** `orangebox hook` reads
+  at most 4 MiB. Of a longer event the log holds a marker and the first
+  part of its text, in which the session, the tool and the path usually
+  are, but not as fields: such an entry has no normalized tool, path or
+  session, and only the indicator rules read it.
 - **Stored tool input is capped.** A `tool_input` over `input_max_bytes`
   (1 MiB by default) and a `tool_response` over 8 KiB are stored as their
   size, their SHA-256 and their first part. The analysis ran on what the

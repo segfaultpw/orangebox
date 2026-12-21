@@ -38,19 +38,7 @@ const (
 // JSON object, or one whose top level alone is too large, becomes an
 // object of the marker alone, with the head of its text.
 func Reduce(harness string, raw []byte, limit int, reason string) []byte {
-	empty := Envelope(harness, nil)
-	room := limit - len(empty)
-	env := sha256.New()
-	env.Write(empty[:len(empty)-1])
-	env.Write(raw)
-	env.Write(empty[len(empty)-1:])
-	mark := event.Reduction{
-		Reason:         reason,
-		EventBytes:     len(raw),
-		EventSHA256:    hashHex(raw),
-		EnvelopeBytes:  len(empty) + len(raw),
-		EnvelopeSHA256: hex.EncodeToString(env.Sum(nil)),
-	}
+	mark, room := newMark(harness, raw, limit, reason)
 	if root, levels, ok := parseTree(raw); ok && root.kind == '{' {
 		r := reducer{raw: raw, mark: mark, root: root, levels: levels}
 		if out, ok := r.fits(room); ok {
@@ -59,6 +47,32 @@ func Reduce(harness string, raw []byte, limit int, reason string) []byte {
 	}
 	mark.Unparsed = true
 	return unparsedCopy(raw, mark, room)
+}
+
+// ReduceHead returns the copy Reduce gives an event it cannot read: the
+// marker alone, with the head of the event's text. It does not look at the
+// event's structure, so its time depends on the event's size only.
+func ReduceHead(harness string, raw []byte, limit int, reason string) []byte {
+	mark, room := newMark(harness, raw, limit, reason)
+	mark.Unparsed = true
+	return unparsedCopy(raw, mark, room)
+}
+
+// newMark is the marker of a copy of raw for harness, and the room an
+// envelope of limit bytes leaves the copy.
+func newMark(harness string, raw []byte, limit int, reason string) (event.Reduction, int) {
+	empty := Envelope(harness, nil)
+	env := sha256.New()
+	env.Write(empty[:len(empty)-1])
+	env.Write(raw)
+	env.Write(empty[len(empty)-1:])
+	return event.Reduction{
+		Reason:         reason,
+		EventBytes:     len(raw),
+		EventSHA256:    hashHex(raw),
+		EnvelopeBytes:  len(empty) + len(raw),
+		EnvelopeSHA256: hex.EncodeToString(env.Sum(nil)),
+	}, max(limit-len(empty), 0)
 }
 
 // unparsedCopy is the marker alone, with as much of the head of raw as
@@ -73,7 +87,7 @@ func unparsedCopy(raw []byte, mark event.Reduction, room int) []byte {
 		}
 		// Escaping can make the head several times longer in JSON than in
 		// raw; the next try scales it down by what this one was over by.
-		n = min(n*3/4, n*room/len(out))
+		n = max(min(n*3/4, n*room/len(out)), 0)
 	}
 }
 

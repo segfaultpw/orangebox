@@ -175,15 +175,29 @@ func TestHookSilentAndZeroOnEveryFailure(t *testing.T) {
 		t.Fatalf("%d event entries for %d hooks that reached the daemon", len(evs), len(stored))
 	}
 	for k, r := range evs {
-		if ev := normOf(t, r); r.Body.Harness != "unknown" || ev.Event != event.Other {
+		// Input that is no JSON makes no envelope and is stored as a
+		// message of no harness. Input over the hook's cap is sent as the
+		// marked head of what was read, which is an envelope.
+		harness := "unknown"
+		if stored[k].name == "5 MiB stdin" {
+			harness = "claude-code"
+		}
+		if ev := normOf(t, r); r.Body.Harness != harness || ev.Event != event.Other {
 			t.Fatalf("%s: stored as harness %q event %q", stored[k].name, r.Body.Harness, ev.Event)
 		}
 	}
-	var last struct {
-		Truncated bool `json:"truncated"`
+	var last map[string]struct {
+		Reason     string `json:"reason"`
+		EventBytes int    `json:"event_bytes"`
+		Unparsed   bool   `json:"unparsed"`
+		Head       string `json:"head"`
 	}
-	if err := json.Unmarshal(evs[3].Body.Raw, &last); err != nil || !last.Truncated {
-		t.Fatalf("5 MiB stdin stored without the truncated mark: %v", err)
+	if err := json.Unmarshal(evs[3].Body.Raw, &last); err != nil {
+		t.Fatalf("5 MiB stdin: raw is no object: %v", err)
+	}
+	if m := last[event.ReducedKey]; !m.Unparsed || m.EventBytes != 4<<20 || !strings.HasPrefix(m.Head, "AAAA") ||
+		!strings.Contains(m.Reason, "the event is longer than the 4194304 bytes the hook reads") {
+		t.Fatalf("5 MiB stdin stored without the mark of an event cut at the hook's cap: reason %q, %d bytes, unparsed %v", m.Reason, m.EventBytes, m.Unparsed)
 	}
 
 	base, err := os.MkdirTemp("", "obx-down")

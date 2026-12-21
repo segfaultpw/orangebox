@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -401,5 +402,64 @@ func TestSendEventSplitsAShortBudget(t *testing.T) {
 	<-got
 	if wait := (<-got).at.Sub(start); wait < budget*5/8 {
 		t.Fatalf("the copy came after %v, before five eighths of %v", wait, budget)
+	}
+}
+
+func swapReduce(t *testing.T, f func(string, []byte, int, string) []byte) {
+	t.Helper()
+	old := reduce
+	reduce = f
+	t.Cleanup(func() { reduce = old })
+}
+
+// TestSendEventSendsTheHeadWhenReducingFails: an event built to make
+// reducing slow, or one that makes it panic, must still leave a record.
+func TestSendEventSendsTheHeadWhenReducingFails(t *testing.T) {
+	for name, f := range map[string]func(string, []byte, int, string) []byte{
+		"slow": func(h string, raw []byte, limit int, reason string) []byte {
+			time.Sleep(2 * time.Second)
+			return Reduce(h, raw, limit, reason)
+		},
+		"panics": func(string, []byte, int, string) []byte { panic("reduce") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			swapReduce(t, f)
+			path := socketPath(t)
+			got := largeNeverAcked(t, listen(t, path))
+			raw := largeWrite(1 << 20)
+			const budget = 400 * time.Millisecond
+			start := time.Now()
+			reduced, err := SendEvent(path, "claude-code", raw, budget)
+			if err != nil || !reduced {
+				t.Fatalf("SendEvent: reduced %v, %v", reduced, err)
+			}
+			if took, bound := time.Since(start), timingtest.Scale(t, budget); took > bound {
+				t.Fatalf("SendEvent took %v, bound %v", took, bound)
+			}
+			<-got
+			small := (<-got).msg
+			if len(small) > ReducedMax || !bytes.Contains(small, []byte(`reducing it took too long or failed, so this is the head of its text`)) ||
+				!bytes.Contains(small, []byte(`"unparsed":true`)) || !bytes.Contains(small, []byte(`/w/big.txt`)) {
+				t.Fatalf("the second message is not the head of the event: %.300s", small)
+			}
+		})
+	}
+}
+
+func TestSendHeadIsAnEnvelopeOfTheHead(t *testing.T) {
+	path := socketPath(t)
+	got := serve(t, listen(t, path), 0, []byte{Ack})
+	cut := []byte(`{"hook_event_name":"PreToolUse","tool_input":{"content":"` + strings.Repeat("A", 1<<20))
+	if err := SendHead(path, "claude-code", cut, "cut at the cap", 400*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	msg := (<-got).msg
+	var env struct {
+		Harness string                     `json:"harness"`
+		Event   map[string]json.RawMessage `json:"event"`
+	}
+	if err := json.Unmarshal(msg, &env); err != nil || env.Harness != "claude-code" || len(msg) > ReducedMax ||
+		!bytes.Contains(msg, []byte(`"reason":"cut at the cap"`)) {
+		t.Fatalf("message of %d bytes: %v\n%.200s", len(msg), err, msg)
 	}
 }

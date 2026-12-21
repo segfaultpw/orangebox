@@ -59,6 +59,13 @@ const FullTry = 250 * time.Millisecond
 // is sent in what is left. reduced says the copy was sent. When the whole
 // event was written after all and only its ack came late, the log holds
 // both, and the copy's marker gives the hash of the whole.
+//
+// Reducing reads the event's structure, and an event built for it (tens
+// of thousands of nested containers) can take longer than the budget. The
+// head of the event's text is therefore made first, which takes time by
+// size alone, and is what goes when the reduced copy is not there by half
+// of what is left; it also stands in when reducing panics. An event of
+// which nothing is recorded is the one outcome to avoid.
 func SendEvent(sock, harness string, raw []byte, budget time.Duration) (reduced bool, err error) {
 	msg := Envelope(harness, raw)
 	if len(msg) < SmallMessage {
@@ -66,10 +73,13 @@ func SendEvent(sock, harness string, raw []byte, budget time.Duration) (reduced 
 	}
 	start := time.Now()
 	try := min(FullTry, budget*5/8)
-	copied := make(chan []byte, 1)
+	copied, head := make(chan []byte, 1), make(chan []byte, 1)
+	reducer := reduce
 	go func() {
+		defer func() { _ = recover() }()
 		reason := fmt.Sprintf("the daemon did not acknowledge the whole event within %s", try.Round(time.Millisecond))
-		copied <- Envelope(harness, Reduce(harness, raw, ReducedMax, reason))
+		head <- Envelope(harness, ReduceHead(harness, raw, ReducedMax, reason+"; reducing it took too long or failed, so this is the head of its text"))
+		copied <- Envelope(harness, reducer(harness, raw, ReducedMax, reason))
 	}()
 	if err = sendMessage(sock, msg, try); err == nil {
 		return false, nil
@@ -78,12 +88,29 @@ func SendEvent(sock, harness string, raw []byte, budget time.Duration) (reduced 
 	if left <= 0 {
 		return false, err
 	}
+	var small []byte
 	select {
-	case small := <-copied:
-		return true, sendMessage(sock, small, budget-time.Since(start))
-	case <-time.After(left):
-		return false, err
+	case small = <-copied:
+	case <-time.After(left / 2):
+		select {
+		case small = <-copied:
+		case small = <-head:
+		default:
+			return false, err
+		}
 	}
+	return true, sendMessage(sock, small, budget-time.Since(start))
+}
+
+// reduce is Reduce, replaced in tests.
+var reduce = Reduce
+
+// SendHead delivers, in place of an event the hook could not read whole,
+// the head of what it read with a marker that gives reason. The bytes read
+// are not the event, so they are not sent as one: cut JSON is no envelope,
+// and the daemon would store it without its harness.
+func SendHead(sock, harness string, raw []byte, reason string, budget time.Duration) error {
+	return sendMessage(sock, Envelope(harness, ReduceHead(harness, raw, ReducedMax, reason)), budget)
 }
 
 func sendMessage(sock string, msg []byte, budget time.Duration) error {
