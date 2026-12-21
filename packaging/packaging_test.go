@@ -637,6 +637,7 @@ func TestPKGBUILD(t *testing.T) {
 source arch/PKGBUILD
 printf 'depends=%s\n' "${depends[*]}"
 printf 'optdepends=%s\n' "${optdepends[@]}"
+printf 'options=%s\n' "${options[*]}"
 _goenv
 printf 'GOPATH=%s\nGOMODCACHE=%s\nGOCACHE=%s\n' "$GOPATH" "$GOMODCACHE" "$GOCACHE"
 `
@@ -649,6 +650,8 @@ printf 'GOPATH=%s\nGOMODCACHE=%s\nGOCACHE=%s\n' "$GOPATH" "$GOMODCACHE" "$GOCACH
 	lines := strings.Split(string(out), "\n")
 	for _, want := range []string{
 		"depends=systemd",
+		// Stripped binaries leave a debug package of dangling links.
+		"options=!debug",
 		"optdepends=notification-daemon: desktop notifications of findings; any other notification server serves as well, such as the desktop environment's, dunst or mako",
 		"GOPATH=" + src + "/go",
 		"GOMODCACHE=" + src + "/go/pkg/mod",
