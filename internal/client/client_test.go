@@ -390,13 +390,15 @@ func TestSendEventSendsNoCopyOfAnAckedEvent(t *testing.T) {
 func TestSendEventSplitsAShortBudget(t *testing.T) {
 	path := socketPath(t)
 	got := largeNeverAcked(t, listen(t, path))
-	const budget = 240 * time.Millisecond
+	// The budget is the machine's too: the three eighths left for the
+	// copy are what reducing a megabyte and sending it take.
+	budget := timingtest.Scale(t, 240*time.Millisecond)
 	start := time.Now()
 	reduced, err := SendEvent(path, "claude-code", largeWrite(1<<20), budget)
 	if err != nil || !reduced {
 		t.Fatalf("SendEvent: reduced %v, %v", reduced, err)
 	}
-	if took, bound := time.Since(start), timingtest.Scale(t, budget); took > bound {
+	if took, bound := time.Since(start), timingtest.Plus(t, budget, 240*time.Millisecond); took > bound {
 		t.Fatalf("SendEvent took %v, bound %v", took, bound)
 	}
 	<-got

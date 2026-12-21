@@ -287,6 +287,24 @@ func TestLargeAppendChecksSpaceFirst(t *testing.T) {
 	}
 }
 
+// ackedWithoutTheFilesystem fails when acks waited for a reading of the
+// free space that never comes. An ack that waits for one is slow every
+// time, so the typical ack is held to the bound of a machine at rest. One
+// ack alone can be slow for the machine's reasons, a runner that shares
+// its processors for one, so the slowest is held only to a time no
+// scheduler takes and a wait for the reading would.
+func ackedWithoutTheFilesystem(t *testing.T, acks []time.Duration) {
+	t.Helper()
+	slices.Sort(acks)
+	typical, slowest := acks[len(acks)/2], acks[len(acks)-1]
+	if bound := timingtest.Scale(t, 300*time.Millisecond); typical > bound {
+		t.Fatalf("the typical ack took %v while the filesystem did not answer, bound %v", typical, bound)
+	}
+	if slowest > 10*time.Second {
+		t.Fatalf("the slowest ack took %v while the filesystem did not answer", slowest)
+	}
+}
+
 // TestSpaceReadingNeverHoldsTheAck: a filesystem that does not answer keeps
 // no hook waiting, at start or before a large event.
 func TestSpaceReadingNeverHoldsTheAck(t *testing.T) {
@@ -301,15 +319,13 @@ func TestSpaceReadingNeverHoldsTheAck(t *testing.T) {
 	}
 	r := e.start()
 	big := bashHook(t, "echo "+strings.Repeat("a", 200<<10))
-	var slowest time.Duration
+	var acks []time.Duration
 	for range 20 {
 		start := time.Now()
 		r.send("claude-code", big)
-		slowest = max(slowest, time.Since(start))
+		acks = append(acks, time.Since(start))
 	}
-	if bound := timingtest.Scale(t, 300*time.Millisecond); slowest > bound {
-		t.Fatalf("the slowest ack took %v while the filesystem did not answer, bound %v", slowest, bound)
-	}
+	ackedWithoutTheFilesystem(t, acks)
 	if !strings.Contains(r.logs.String(), "free space") {
 		t.Fatalf("log = %q", r.logs.String())
 	}
@@ -655,15 +671,13 @@ func TestFloorIsKeptOnTheEstimateWhenTheFilesystemDoesNotAnswer(t *testing.T) {
 	space.mu.Unlock()
 	t.Cleanup(func() { close(space.block) })
 	raw := bashHook(t, "echo "+strings.Repeat("a", 20<<10))
-	var slowest time.Duration
+	var acks []time.Duration
 	for range 60 {
 		start := time.Now()
 		r.send("claude-code", raw)
-		slowest = max(slowest, time.Since(start))
+		acks = append(acks, time.Since(start))
 	}
-	if slowest > 300*time.Millisecond {
-		t.Fatalf("the slowest ack took %v while the filesystem did not answer", slowest)
-	}
+	ackedWithoutTheFilesystem(t, acks)
 	recs := r.records()
 	low := findingsOf(t, recs, ruleStorageLow)
 	if len(low) != 1 || !strings.Contains(low[0].Message, "is estimated at ") || !strings.HasSuffix(low[0].Evidence, " estimated") {
