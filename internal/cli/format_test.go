@@ -72,6 +72,20 @@ func testFormatter(w *bytes.Buffer, width int) *formatter {
 	}
 }
 
+// TestRowStartsWithTheEntryNumber: the number orangebox show takes is
+// ahead of everything an agent chose, so no width cuts it off.
+func TestRowStartsWithTheEntryNumber(t *testing.T) {
+	var buf bytes.Buffer
+	f := testFormatter(&buf, 20)
+	ev := event.Event{SessionID: "7c9e6679", Event: event.ToolPre, ToolName: "Bash", ToolKind: "shell", CWD: "/srv", Command: strings.Repeat("x", 500)}
+	if err := f.row(Row{Event: record(t, 1234567, time.Date(2026, 12, 19, 14, 3, 2, 0, time.UTC), ev, "")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); got != "14:03:02  1234567...\n" {
+		t.Fatalf("row = %q", got)
+	}
+}
+
 func TestFormatRowMatchesSketch(t *testing.T) {
 	var buf bytes.Buffer
 	f := testFormatter(&buf, 0)
@@ -110,7 +124,7 @@ func TestFormatDayLines(t *testing.T) {
 	if err := f.row(next); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(buf.String(), "\n-- 2026-12-20 --\n09:00:00  a3f9") {
+	if !strings.Contains(buf.String(), "\n-- 2026-12-20 --\n09:00:00  11      a3f9") {
 		t.Fatalf("a change of day must print a day line:\n%s", buf.String())
 	}
 

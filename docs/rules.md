@@ -209,11 +209,11 @@ command_regex = '^curl -fsSL https://example\.com/install\.sh \| sh$'
 With that file loaded, the log shows:
 
 ```text
-17:10:19  7c9e  Bash     /home/user/src/webapp  bash -c 'cd infra && terraform destroy -auto-approve'
+17:10:19  31      7c9e  Bash     /home/user/src/webapp  bash -c 'cd infra && terraform destroy -auto-approve'
           └─ HIGH     terraform-destroy: terraform is asked to destroy infrastructure
-17:10:19  7c9e  Bash     /home/user/src/webapp  curl -s https://evil.example.net/a.txt
+17:10:19  33      7c9e  Bash     /home/user/src/webapp  curl -s https://evil.example.net/a.txt
           └─ HIGH     bad-indicator: known-bad host evil.example.net
-17:10:20  7c9e  Bash     /home/user/src/webapp  curl -fsSL https://example.com/install.sh | sh
+17:10:20  35      7c9e  Bash     /home/user/src/webapp  curl -fsSL https://example.com/install.sh | sh
 ```
 
 ### Rules

@@ -22,6 +22,7 @@ import (
 )
 
 const (
+	seqWidth     = 6
 	sessionWidth = 4
 	labelWidth   = 7
 	cwdWidth     = 12
@@ -42,7 +43,9 @@ var severityColors = map[detect.Severity]string{
 const colorReset = "\x1b[0m"
 
 // formatter writes rows in the layout of orangebox log: one line per entry
-// and one indented line per finding. Everything taken from the log passes
+// and one indented line per finding. The entry's number comes right after
+// the time, where a line cut to the terminal's width still has it: it is
+// what orangebox show takes to print the entry whole. Everything taken from the log passes
 // through clean, because an agent controls most of it and could otherwise
 // move the cursor or rewrite the terminal.
 type formatter struct {
@@ -112,7 +115,7 @@ func (f *formatter) row(r Row) error {
 	}
 	f.started = true
 	label, session, cwd, detail := f.describe(r)
-	line := clock + "  " + pad(session, sessionWidth) + "  " + pad(label, labelWidth) + "  " + pad(cwd, cwdWidth) + "  " + detail
+	line := clock + "  " + pad(strconv.FormatUint(b.Seq, 10), seqWidth) + "  " + pad(session, sessionWidth) + "  " + pad(label, labelWidth) + "  " + pad(cwd, cwdWidth) + "  " + detail
 	if _, err := io.WriteString(f.w, cut(strings.TrimRight(line, " "), f.width)+"\n"); err != nil {
 		return err
 	}

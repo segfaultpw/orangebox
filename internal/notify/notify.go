@@ -40,8 +40,11 @@ const (
 	titleMax = 120
 	bodyMax  = 600
 	// bodyPartMax is the share of each of the three parts of the body,
-	// with the two line breaks between them.
-	bodyPartMax = (bodyMax - 2) / 3
+	// with the line breaks between them and the line that names the entry.
+	bodyPartMax = (bodyMax - 3 - showMax) / 3
+	showLead    = "orangebox show "
+	// showMax is room for that line: the lead and the digits of a uint64.
+	showMax = len(showLead) + 20
 	// acceptGrace is how long a connection must stay open, with no data,
 	// to count as accepted by the daemon.
 	acceptGrace = time.Second
@@ -267,6 +270,11 @@ func format(a Alert) (title, body string) {
 		if s != "" {
 			parts = append(parts, cutEscaped(markup.Replace(plain(s)), bodyPartMax))
 		}
+	}
+	// A notification has room for the head of a command only. The entry's
+	// number is how the reader gets the rest.
+	if a.Finding.Ref != 0 {
+		parts = append(parts, showLead+strconv.FormatUint(a.Finding.Ref, 10))
 	}
 	return title, strings.Join(parts, "\n")
 }
