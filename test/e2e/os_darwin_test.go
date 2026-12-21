@@ -15,3 +15,13 @@ func needsLockHolder(t *testing.T) {
 	t.Helper()
 	t.Skip("rekey without launchd is not supported on macOS: the process that holds the state lock cannot be found there")
 }
+
+// On macOS the notifier would show the test's alert on the desktop of
+// whoever runs the tests, through osascript, and succeed without a word.
+// It is started so that the alert, which is high, is below what it shows:
+// the test then covers that it connects, stays, and leaves on SIGTERM, and
+// the stream's own subscriber covers that the alert is delivered.
+var (
+	notifierArgs  = []string{"--min-severity", "critical"}
+	notifierFails = false
+)

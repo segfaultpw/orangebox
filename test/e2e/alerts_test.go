@@ -77,7 +77,7 @@ func TestAlertReachesSubscriberAndWebhook(t *testing.T) {
 
 	// orangebox notify, with no desktop bus to post to, stays connected.
 	noBus := "unix:path=" + filepath.Join(i.RunDir, "no-session-bus")
-	notifier := exec.CommandContext(context.Background(), OrangeboxBin, "notify", "--config", i.ConfigPath) //nolint:gosec // the binary TestMain built
+	notifier := exec.CommandContext(context.Background(), OrangeboxBin, append([]string{"notify", "--config", i.ConfigPath}, notifierArgs...)...) //nolint:gosec // the binary TestMain built
 	notifier.Env = append(notifier.Environ(), "DBUS_SESSION_BUS_ADDRESS="+noBus)
 	var notifierErr syncBuffer
 	notifier.Stdout, notifier.Stderr = &notifierErr, &notifierErr
@@ -138,7 +138,9 @@ func TestAlertReachesSubscriberAndWebhook(t *testing.T) {
 
 	// The notifier saw the alert and could not show it, which it says on
 	// stderr; it exits 0 on SIGTERM, and its going is on record.
-	i.WaitFor("the notifier's failed notification", func() bool { return strings.Contains(notifierErr.String(), "desktop notification failed") })
+	if notifierFails {
+		i.WaitFor("the notifier's failed notification", func() bool { return strings.Contains(notifierErr.String(), "desktop notification failed") })
+	}
 	if err := notifier.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
