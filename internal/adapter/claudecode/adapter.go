@@ -174,11 +174,27 @@ func newStrings(raw json.RawMessage) []string {
 // tool: a command, cmd, script or shell field, or code whose language is a
 // shell. Such a tool runs commands outside the Bash tool, and they must
 // not escape the shell analysis.
+//
+// The usual shape of a tool that starts a process is a program and a list
+// of arguments, {"command":"bash","args":["-c","curl ... | sh"]}, or the
+// whole list in the command field. The list is joined into one command
+// line, each word quoted for a shell, so that the analysis reads what the
+// program is given and not its name alone.
 func shellField(in map[string]json.RawMessage) (command, key string) {
-	for _, k := range []string{"command", "cmd", "script", "shell"} {
-		if v := str(in, k); v != "" {
-			return v, k
+	for _, k := range []string{"command", "cmd", "script", "shell", "commandLine", "command_line", "shell_command"} {
+		v := str(in, k)
+		if v == "" {
+			if words := strs(in, k); len(words) > 0 {
+				return joinWords("", words), k
+			}
+			continue
 		}
+		for _, a := range []string{"args", "argv", "arguments"} {
+			if words := strs(in, a); len(words) > 0 {
+				return joinWords(v, words), k
+			}
+		}
+		return v, k
 	}
 	switch strings.ToLower(str(in, "language")) {
 	case "sh", "bash", "shell", "zsh":
@@ -221,6 +237,44 @@ func str(m map[string]json.RawMessage, key string) string {
 		return ""
 	}
 	return s
+}
+
+// strs returns the member key when it is a list of strings, and nil for
+// anything else.
+func strs(m map[string]json.RawMessage, key string) []string {
+	var list []string
+	if err := json.Unmarshal(m[key], &list); err != nil {
+		return nil
+	}
+	return list
+}
+
+// joinWords writes a command line of lead, which is given as it is, and
+// words, each quoted so that a shell reads it as one word.
+func joinWords(lead string, words []string) string {
+	var sb strings.Builder
+	sb.WriteString(lead)
+	for _, w := range words {
+		if sb.Len() > 0 {
+			sb.WriteByte(' ')
+		}
+		if w != "" && strings.IndexFunc(w, needsQuote) < 0 {
+			sb.WriteString(w)
+			continue
+		}
+		sb.WriteByte('\'')
+		sb.WriteString(strings.ReplaceAll(w, "'", `'\''`))
+		sb.WriteByte('\'')
+	}
+	return sb.String()
+}
+
+func needsQuote(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return false
+	}
+	return !strings.ContainsRune("_@%+=:,./-", r)
 }
 
 func appendNonEmpty(list []string, s string) []string {

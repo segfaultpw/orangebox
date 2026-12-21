@@ -261,7 +261,7 @@ entry's `norm`. Fields that do not apply are left out.
 | `tool_name` | The tool as the harness names it, such as `Bash`, `Edit` or `mcp__github__create_issue`. |
 | `tool_kind` | The kind of tool, one of the values below. |
 | `tool_use_id` | The harness's identifier of the tool call, which links its `tool_pre` and `tool_post` events. |
-| `command` | The shell command of a shell tool, or a shell command an MCP or other tool was given in a field such as `command` or `script`. A command longer than `input_max_bytes` (1 MiB by default) is cut to that length at a character boundary. |
+| `command` | The shell command of a shell tool, or a shell command an MCP or other tool was given in a field such as `command` or `script`. When such a tool gives a program and a list of arguments (`args`, `argv` or `arguments` beside the command, or the command itself as a list), the list is joined into one command line, each word quoted for a shell. A command longer than `input_max_bytes` (1 MiB by default) is cut to that length at a character boundary. |
 | `command_truncated` | `true` when `command` holds only the head of the command: cut by the daemon at `input_max_bytes`, or cut by the hook in a reduced copy. |
 | `command_bytes` | With `command_truncated`, the length in bytes of the whole command. |
 | `reduced` | `true` when the event is a reduced copy sent by `orangebox hook` (see [Reduced copies](#reduced-copies)). |
