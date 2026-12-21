@@ -69,8 +69,9 @@ else is considered.
 
 ## Install
 
-orangebox needs Linux with systemd, Claude Code 2.1.332 or later, and Go
-1.27 or later to build. An older Claude Code does not know the
+orangebox needs Linux with systemd, or macOS (see [macOS](#macos), which
+installs differently), Claude Code 2.1.332 or later, and Go 1.27 or later
+to build. An older Claude Code does not know the
 `PreSkillShellCommand` event: it runs the shell commands that skills inject
 without calling any hook, and opens each session with the notice `Unknown
 hook event "PreSkillShellCommand" was ignored`.
@@ -235,6 +236,98 @@ were written from the hook schemas of Codex 0.178, the hook reference of
 Gemini CLI 0.73 and the plugin interface of OpenCode 2.5.1; another
 version may name a field differently, and an event the adapter cannot
 place is still stored, as `other`.
+
+## macOS
+
+orangebox also runs on macOS, with the same log and the same commands: a
+log written on a Mac verifies on Linux and the other way round. There is
+no package yet; it is built and installed from a checkout, with Go 1.27
+or later and the Command Line Tools:
+
+```sh
+git clone https://github.com/segfaultpw/orangebox.git
+cd orangebox
+make build
+sudo make install
+sudo orangebox init
+```
+
+`make build` also signs the two programs, ad hoc and with the hardened
+runtime, so that the loader ignores `DYLD_INSERT_LIBRARIES` and its like
+from the environment the hook and `verify` run in. Nothing is downloaded,
+so Gatekeeper has nothing to ask. `sudo make install` copies the files,
+creates the hidden account and group `_orangebox` the daemon runs as, and
+starts nothing; `sudo orangebox init` prints the key, adds you to the
+group and starts the daemon and your notifier, as on Linux. Open a new
+terminal afterwards so that `orangebox` is on your `PATH`.
+
+What is where:
+
+| | |
+|---|---|
+| Programs | `/opt/orangebox/bin/orangebox` and `orangeboxd`, on the `PATH` through `/etc/paths.d/orangebox` |
+| Configuration and rules | `/etc/orangebox/config.toml`, `/etc/orangebox/rules.d/` |
+| Log and key state | `/var/db/orangebox/` |
+| Sockets | `/opt/orangebox/run/` |
+| Daemon | the launchd job `pw.segfault.orangeboxd`, from `/Library/LaunchDaemons/`; what it prints goes to `/var/log/orangeboxd.log` |
+| Notifier | the launchd job `pw.segfault.orangebox.notify`, from `/Library/LaunchAgents/`, for every user who logs in |
+| Claude Code hooks | `/Library/Application Support/ClaudeCode/managed-settings.d/50-orangebox.json` |
+| Other harnesses | Codex in `/etc/codex/`, Gemini CLI in `/Library/Application Support/GeminiCli/`, OpenCode in `/Library/Application Support/opencode/`; `sudo orangebox harness install` as on Linux |
+
+Everything is where only root writes, and that is why it is not in
+Homebrew's directories: your account is an administrator, Homebrew makes
+`/opt/homebrew`, and on an Intel Mac `/usr/local/bin`, your own, and a
+hook client or a daemon there could be replaced by the agent it records.
+`orangebox status` has two lines for this on macOS. `install` fails when
+anyone but root could change one of the installed files or a directory
+above it, and names the path. `policy` fails when a device-management
+profile delivers settings to Claude Code (a `com.anthropic.claudecode`
+file in `/Library/Managed Preferences`): Claude Code then ignores the
+managed settings files, the hooks with them, unless the profile sets
+`managedSourcesBehavior` to `merge`.
+
+What differs from Linux:
+
+- **Sleep is recorded when the Mac wakes, not before it sleeps.** macOS
+  does not tell the daemon that the machine is going to sleep. The daemon
+  sees on waking that the clock went on without it and writes a `resume`
+  entry saying for how long, and `orangebox verify` lists that gap as
+  `slept ... reported on wake` and does not warn about it.
+- **Notifications come from Script Editor.** A program without an
+  application bundle cannot post them itself, so `orangebox notify` has
+  `osascript` do it. macOS may ask once whether to allow them, and a Focus
+  hides them. The notifier is on for every user; turn yours off with
+  `launchctl disable gui/$(id -u)/pw.segfault.orangebox.notify`. The
+  webhook is unchanged.
+- **An event sent while the daemon restarts is lost.** launchd restarts
+  the daemon when it stops, but does not hold its sockets meanwhile as
+  systemd does, so for that second the hook finds nobody and gives up
+  silently. The restart shows in the log.
+- **The first run of a new program is slow.** macOS examines a program
+  it has not seen before when it first runs: on the Intel Mac this was
+  measured on, 0.7 seconds, against 35 milliseconds for every run after.
+  `make install` runs the hook client once for that reason. Should the
+  first hook after an install or an upgrade still take that long, the
+  hook itself waits for the daemon no longer than its 400 ms, and Claude
+  Code allows the hook two seconds.
+- **The service commands.** Reload the configuration with
+  `sudo launchctl kill HUP system/pw.segfault.orangeboxd` and restart the
+  daemon with `sudo launchctl kickstart -k system/pw.segfault.orangeboxd`.
+  `init` and `rekey` take `--no-systemd` to leave launchd alone, but
+  `rekey` cannot find the daemon without launchd on macOS and refuses.
+- **The detection rules know little of macOS yet.** They know the
+  recorder's own files, launchd jobs and account; the Keychain, launchd
+  as persistence, the privacy database and the rest are listed under the
+  known gaps in [docs/rules.md](docs/rules.md).
+
+To uninstall, run `sudo make uninstall` from the checkout. It takes the
+jobs out of launchd, removes the hooks of the other harnesses and the
+installed files, and leaves the log and its key state in
+`/var/db/orangebox`, rules you wrote, a configuration you changed and the
+`_orangebox` account, and prints the commands that remove those.
+
+What has been run on a Mac and what has not is in
+[docs/macos-checklist.md](docs/macos-checklist.md).
 
 ## Daily use
 
@@ -601,7 +694,9 @@ were lost and when.
   of the log, or every readable segment header, is deleted, the daemon
   raises `log-chains-lost` at every start, `verify` fails, and the way out
   is a new log and a new `init`.
-- **Linux with systemd only.**
+- **Linux with systemd, and macOS from a checkout.** No other system, and
+  on macOS no package, no suspend entry before a sleep and few detection
+  rules of its own yet (see [macOS](#macos)).
 
 ## Adding a harness
 
@@ -627,33 +722,33 @@ mkdir -p "$HOME/.cache/orangebox-test"
 TMPDIR="$HOME/.cache/orangebox-test" make test-load
 ```
 
-### macOS
-
-orangebox runs on Linux. The tree also compiles for macOS, and `make
-check` vets it for both of its architectures so that it keeps compiling,
-but nothing was run there and no package exists: it is where a port
-starts, not a port.
+### The macOS files
 
 What differs between the two systems is in files named `_linux.go` and
-`_darwin.go`, and the rest is shared:
+`_darwin.go`, and the rest is shared. Logic that does not need a Mac to
+run is in files without a system in their name, so that `make check` on
+Linux tests it: the `launchctl` command lines, the `osascript` arguments,
+the clock comparison, the ownership check, and the macOS recipes of
+`make install`, which the packaging tests run into a staging directory on
+either system. `make check` also vets the tree for macOS on both of its
+architectures. No cgo is used, so the tree cross-compiles.
 
-| Part | Linux | macOS file, and its state |
+| Part | Linux | macOS |
 |---|---|---|
-| Exclusive rename and sync of a segment | `renameat2`, `fdatasync` | `internal/store/segment_darwin.go`: `renameatx_np` and `F_FULLFSYNC`, compiled and not run |
-| The process behind a connection | `SO_PEERCRED` | `internal/daemon/peer_darwin.go`: `LOCAL_PEERCRED` and `LOCAL_PEERPID`, compiled and not run |
-| Suspend and resume entries | logind | `internal/daemon/sleep_darwin.go`: nothing is watched |
-| Desktop notifications | the freedesktop service | `internal/notify/sender_darwin.go`: returns an error |
-| The pid of the running daemon, for `rekey` | `/proc/locks` | `internal/cli/sys_darwin.go`: returns an error |
-| A descriptor as a path | `/proc/self/fd` | `internal/fdpath/fdpath_darwin.go`: `/dev/fd`, which does not look names up below a directory |
-| Default paths of the daemon | `internal/config/paths_linux.go` | `internal/config/paths_darwin.go`: provisional |
-| System-wide files of the harnesses | `internal/harness/paths_linux.go` | `internal/harness/paths_darwin.go`: provisional, not checked against the harnesses |
+| Exclusive rename and sync of a segment | `renameat2`, `fdatasync` | `internal/store/segment_darwin.go`: `renameatx_np` and `F_FULLFSYNC` |
+| The process behind a connection | `SO_PEERCRED` | `internal/daemon/peer_darwin.go`: `LOCAL_PEERCRED` and `LOCAL_PEERPID` |
+| Suspend and resume entries | logind, with a delay lock | `internal/daemon/clocksleep.go`: a `resume` entry read off the clocks after the wake; IOKit, which announces sleep, needs C |
+| Desktop notifications | the freedesktop service | `internal/notify/osascript.go`: `osascript`, with the text as arguments |
+| The service manager, for `init` and `rekey` | `systemctl`, `usermod` | `internal/cli/launchd.go` and `sys_darwin.go`: `launchctl`, `dseditgroup` |
+| The pid of the running daemon, for `rekey --no-systemd` | `/proc/locks` | none: macOS does not tell who holds a lock, and `rekey` goes through launchd |
+| The state directory as root reads it | `/proc/self/fd`, the open directory itself | `internal/cli/sys_darwin.go`: its name, once nobody but root can replace it and it still is the directory opened |
+| Default paths | `internal/config/paths_linux.go`, `internal/harness/paths_linux.go` | the `_darwin.go` files beside them |
+| Install | units, sysusers, tmpfiles, the Arch package | `packaging/macos/`: two launchd jobs, an account script, `install.mk` |
+| Sockets handed over by the service manager | systemd socket units | none: `launch_activate_socket` needs C, so the daemon creates its sockets |
 
-Not split, and still written for Linux: `orangebox init` and `status`,
-which call `systemctl`, `usermod` and read the units (the `system`
-interface in `internal/cli/sys.go` is where another service manager goes);
-the sockets systemd passes to the daemon, which creates its own when it
-gets none; the paths the detection rules know as the recorder's and the
-harnesses' own; and everything under `packaging/`.
+`scripts/macos-smoke.sh` installs, records, verifies, changes the key and
+uninstalls on a Mac, and the `macos` job of the CI workflow runs it on a
+runner. It refuses a Mac that already has a log.
 
 ## License
 

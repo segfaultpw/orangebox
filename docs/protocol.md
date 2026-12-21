@@ -14,13 +14,16 @@ orangeboxd listens on a Unix stream socket:
 | Path | `/run/orangebox/ingest.sock` (`ingest.sock` in the `run_dir` setting; under systemd the `orangeboxd.socket` unit creates it) |
 | Mode | `0666`: every local user may connect and submit events |
 | Credentials | the daemon reads the sender's uid, gid and pid with `SO_PEERCRED` and stores them in the entry's `peer` field |
+| On macOS | `/opt/orangebox/run/ingest.sock`; the uid and the first group come from `LOCAL_PEERCRED` and the pid from `LOCAL_PEERPID` |
 
 Any process can add events. None can change or remove an event once it is
 written, so a forged event adds noise to the record but takes nothing out
 of it, and its `peer` field shows which process sent it.
 
 The socket is activated by systemd, so a connection made while the daemon
-restarts waits in the socket's queue instead of failing.
+restarts waits in the socket's queue instead of failing. On macOS the
+daemon creates the socket itself, and a connection made while it restarts
+fails.
 
 ## One connection, one event
 

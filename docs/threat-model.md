@@ -572,6 +572,68 @@ new key those after it. Always give `verify` every key you hold for the
 log. A log cut back to before a rekey passes if you do not give the later
 key, because verify cannot know about a key it was never given.
 
+## macOS
+
+Everything above holds on macOS with other names: the daemon's account is
+`_orangebox`, the log is in `/var/db/orangebox/`, the sockets are in
+`/opt/orangebox/run/`, the Claude Code hooks are in
+`/Library/Application Support/ClaudeCode/managed-settings.d/`, and
+launchd keeps the daemon running. What is different for the actors:
+
+- **Your user is an administrator.** On most Macs the account the agent
+  runs as may use `sudo` with its password, and owns more of the disk than
+  a Linux user does: all of Homebrew, which on an Intel Mac includes
+  `/usr/local/bin`. An agent that has the password, or finds a `sudo`
+  session still open in its terminal, is root, with what the section on
+  root says. Without it, it cannot change anything orangebox installed:
+  every program, launchd job, settings file and the directories above them
+  belong to root and are not writable by the `admin` group. That is why
+  the programs are in `/opt/orangebox/bin` and not where Homebrew would
+  put them. `orangebox status` checks it (`install`) and names the first
+  path someone else could change.
+- **A profile outranks the hooks file.** Claude Code reads managed
+  settings from a device-management profile (the preference domain
+  `com.anthropic.claudecode`) before the files, and uses only the
+  highest-ranked source that delivers a policy, unless that source sets
+  `managedSourcesBehavior` to `merge`. Installing a profile needs root or
+  the user's approval in System Settings. `orangebox status` fails
+  (`policy`) when such a file is in `/Library/Managed Preferences`; like
+  the server-managed settings above, what the profile holds is not
+  orangebox's to read. Codex (`com.openai.codex`) and OpenCode
+  (`ai.opencode.managed`) have such domains too, which status does not
+  look at.
+- **The loader's environment.** Every program on macOS is started by
+  dyld, which loads the libraries named in `DYLD_INSERT_LIBRARIES`. The
+  agent sets the environment its hook runs in. The programs are signed
+  with the hardened runtime, under which dyld ignores those variables:
+  on an Intel Mac a library named there was loaded into an unsigned build
+  of the client and not into the signed one. The signature is ad hoc and
+  proves nothing about who built the programs.
+- **Sleep leaves no entry before it.** The daemon cannot record that the
+  machine is about to sleep, so the last entry before a sleep is whatever
+  came last, and the `resume` entry after it says what the daemon's clocks
+  showed: how long the wall clock ran ahead of the process. `verify` lists
+  the gap as slept. Root setting the clock forward gives the same entry,
+  and whoever holds the daemon's account can write one, as it can write a
+  `suspend` on Linux. An agent without root can neither stop the daemon
+  nor set the clock, so it cannot have a gap of its own making listed as
+  sleep.
+- **An event during a restart is lost.** launchd restarts a daemon that
+  stopped but does not listen on its sockets meanwhile, so the paragraph
+  on the failing recorder below is harsher on macOS: for the moment of a
+  restart the hook finds no socket, exits 0, and that event is not
+  recorded. An agent without root cannot cause a restart; with root it
+  can, and `launchctl kickstart -k` of the job raises `oversight-tamper`.
+- **The file system copies on write.** APFS never overwrites a block in
+  place, so what the limits say of key states on btrfs and ZFS applies to
+  every Mac: an overwritten `seal.key` leaves its old bytes in freed
+  blocks until they are reused. FileVault is what protects them, and the
+  log, from someone with the disk and not the machine.
+- **Notifications** are shown through `osascript`, under the name of
+  Script Editor, and are as easy for the agent to stop as on Linux.
+- **Detection knows the recorder's own files and jobs on macOS and little
+  else of the system**; see the known gaps in [rules.md](rules.md).
+
 ## Accepted limits
 
 - **The hook waits at most 400 ms.** Past that it exits 0 and the tool
@@ -696,4 +758,6 @@ key, because verify cannot know about a key it was never given.
 - **A retention prune by someone holding the current key state is
   indistinguishable from a legitimate one** (see the daemon account's
   section).
-- **Linux with systemd only.**
+- **Linux with systemd, and macOS.** On macOS without a package, without
+  a suspend entry before a sleep, without socket handover across a
+  restart, and with few detection rules of its own; see [macOS](#macos).
