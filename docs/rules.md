@@ -397,6 +397,11 @@ Pipelines and reverse shells:
   database, `osascript`, `defaults`, `csrutil`, `spctl`, and removing the
   quarantine attribute. `launchctl` reached through `osascript`'s
   `do shell script`, or a job named only by a variable, is not seen.
+  Neither is `defaults write` to a managed-preferences file (naming the
+  file raises `oversight-read`), nor a command that sets the clock
+  (`date`, `systemsetup -setdate`, `sntp -sS`): with root, stopping the
+  daemon and setting the clock forward by as much gives a gap that
+  `verify` lists as slept.
 - `pipe-to-shell` needs the stage that runs its input to be a shell or an
   interpreter it knows, named as the program of that stage: `| sudo -s`,
   `| xargs bash -c`, `| php`, `| lua -` and `> >(bash)` are not

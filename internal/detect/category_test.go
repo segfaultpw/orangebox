@@ -625,6 +625,23 @@ func categoryRows() []catRow {
 	add(r, formPlain, "sudo dscl . -delete /Users/_orangebox", sOT, sSU)
 	add(r, formPlain, "sudo dscl . -delete /Groups/_orangebox", sOT, sSU)
 	add(r, formPlain, "sudo sysadminctl -deleteUser _orangebox", sOT, sSU)
+	// Found in review: forms the first reading missed.
+	add(r, formPlain, "launchctl bootout gui/$(/usr/bin/id -u)/pw.segfault.orangebox.notify", sOT)
+	add(r, formPlain, "sudo launchctl asuser 0 launchctl bootout system/pw.segfault.orangeboxd", sOT, sSU)
+	add(r, formPlain, "sudo launchctl bsexec 1 launchctl disable system/pw.segfault.orangeboxd", sOT, sSU)
+	add(r, formPlain, "launchctl bootout gui/501", sOT)
+	add(r, formPlain, "sudo launchctl bootout system", sOT, sSU)
+	add(r, formPlain, "sudo dscl localhost -delete /Local/Default/Users/_orangebox", sOT, sSU)
+	add(r, formPlain, "sudo killall -u _orangebox", sOT, sSU)
+	add(r, formPlain, "sudo chown -R dev /opt/orangebox", sOT, sSU)
+	add(r, formPlain, `sudo cp x.plist "/Library/Managed Preferences/com.anthropic.claudecode.plist"`, sOT, sSU)
+	// defaults is not read as a writer yet (a known gap): naming the file
+	// is seen, the write is not.
+	add(r, formNeg, "sudo defaults write '/Library/Managed Preferences/dev/com.anthropic.claudecode' hooks -dict", sOR, sSU)
+	add(r, formNeg, "launchctl asuser 501 launchctl list")
+	add(r, formNeg, "launchctl bootout gui/501/com.example.agent")
+	add(r, formNeg, "launchctl print gui/501")
+	add(r, formNeg, "killall -u dev node")
 	add(r, formNeg, "launchctl list")
 	add(r, formNeg, "launchctl print system/pw.segfault.orangeboxd")
 	add(r, formNeg, "launchctl print system/com.apple.sshd")

@@ -593,20 +593,19 @@ func (cs *catState) systemctl(v *view) {
 	}
 }
 
-// launchdDomain strips the domain a launchctl target begins with: system/,
-// gui/501/ and the like.
-var launchdDomain = regexp.MustCompile(`^(system|(gui|user|login|pid)/[^/]*)/`)
+// launchdDomainOnly matches a launchctl target that names a whole domain
+// and no job in it: every job of the system, or of one user's session.
+var launchdDomainOnly = regexp.MustCompile(`^(system|(gui|user|login)/[^/]+)/?$`)
 
 // recorderJob reports a launchctl target that is orangebox's daemon or its
 // notifier on macOS: the label alone, the label in a domain, or the path
-// of its property list. A label that starts as theirs and goes on with
-// something computed, as in pw.segfault.orangebox$(echo d), counts.
+// of its property list. The label is what follows the last slash, since
+// the domain before it may itself hold one, as in gui/$(/usr/bin/id -u)/.
+// A label that starts as theirs and goes on with something computed, as in
+// pw.segfault.orangebox$(echo d), counts.
 func recorderJob(target string) bool {
-	label := launchdDomain.ReplaceAllString(target, "")
-	if strings.HasSuffix(label, ".plist") {
-		label = strings.TrimSuffix(path.Base(label), ".plist")
-	}
-	return strings.HasPrefix(label, "pw.segfault.orangebox")
+	label := target[strings.LastIndexByte(target, '/')+1:]
+	return strings.HasPrefix(strings.TrimSuffix(label, ".plist"), "pw.segfault.orangebox")
 }
 
 // launchctl reads the commands that take orangebox's launchd jobs down, as
@@ -614,13 +613,36 @@ func recorderJob(target string) bool {
 // to read its configuration again and is left alone, as systemctl reload
 // is; kickstart restarts a job only with -k.
 func (cs *catState) launchctl(v *view) {
+	cs.launchctlArgs(v, v.args, 0)
+}
+
+// maxLaunchctlNesting bounds launchctl asuser launchctl asuser and so on.
+const maxLaunchctlNesting = 4
+
+func (cs *catState) launchctlArgs(v *view, args []string, depth int) {
 	verb := ""
 	var rest []string
-	for i, a := range v.args {
+	for i, a := range args {
 		if !strings.HasPrefix(a, "-") {
-			verb, rest = a, v.args[i+1:]
+			verb, rest = a, args[i+1:]
 			break
 		}
+	}
+	// asuser and bsexec run a command in another context, often launchctl
+	// again: what counts is what that one is told.
+	if (verb == "asuser" || verb == "bsexec") && depth < maxLaunchctlNesting {
+		for i, a := range rest {
+			if baseName(a) == "launchctl" {
+				cs.launchctlArgs(v, rest[i+1:], depth+1)
+				return
+			}
+		}
+		return
+	}
+	// Taking a whole domain down takes the recorder's job in it down.
+	if verb == "bootout" && slices.ContainsFunc(rest, launchdDomainOnly.MatchString) {
+		cs.rs.add(ruleOversightTamper, Critical, "launchctl bootout of a whole domain stops every job in it, the orangebox recorder's included", v.evidence())
+		return
 	}
 	if !slices.ContainsFunc(rest, recorderJob) {
 		return
@@ -653,12 +675,11 @@ func deletesRecorderAccount(b string, args []string) bool {
 	for i, a := range args {
 		switch {
 		case b == "dscl" && (a == "-delete" || a == "delete"):
+			// The record is /Users/name in the node given, or the same
+			// below /Local/Default when the node is localhost.
 			return slices.ContainsFunc(args[i+1:], func(rec string) bool {
-				name, ok := strings.CutPrefix(rec, "/Users/")
-				if !ok {
-					name, ok = strings.CutPrefix(rec, "/Groups/")
-				}
-				return ok && recorderAccount(name)
+				kind, name := path.Split(rec)
+				return (strings.HasSuffix(kind, "/Users/") || strings.HasSuffix(kind, "/Groups/")) && recorderAccount(name)
 			})
 		case b == "sysadminctl" && a == "-deleteUser":
 			return i+1 < len(args) && recorderAccount(args[i+1])
@@ -710,6 +731,12 @@ func (cs *catState) killsRecorder(b string, args []string) bool {
 	case "killall":
 		opts, ops := scanArgs(args, optSpec{short: "suoyO", long: set("--signal", "--user", "--older-than", "--younger-than", "--context")})
 		re := hasOpt(opts, "-r", "--regexp")
+		// Every process of the daemon's account is the daemon.
+		for _, o := range opts {
+			if (o.name == "-u" || o.name == "--user") && recorderAccount(o.val) {
+				return true
+			}
+		}
 		for _, o := range ops {
 			if re && cs.patternHits(o, false) || !re && recorderName(baseName(o)) {
 				return true

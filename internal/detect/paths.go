@@ -582,7 +582,10 @@ var oversightTrees = []string{
 	"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/opencode", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox",
 	// macOS. /etc and /var are links into /private there, and both names
 	// reach the files.
-	"/private/etc/codex", "/private/etc/orangebox", "/var/db/orangebox", "/private/var/db/orangebox", "/opt/orangebox/run",
+	"/private/etc/codex", "/private/etc/orangebox", "/var/db/orangebox", "/private/var/db/orangebox", "/opt/orangebox",
+	// A device-management profile outranks the harness's settings files,
+	// its hooks included.
+	"/Library/Managed Preferences",
 	"/Library/Application Support/ClaudeCode", "/Library/Application Support/GeminiCli", "/Library/Application Support/opencode",
 	"/Library/LaunchDaemons/pw.segfault.orangeboxd.plist", "/Library/LaunchAgents/pw.segfault.orangebox.notify.plist",
 	"/etc/paths.d/orangebox", "/private/etc/paths.d/orangebox",
@@ -601,6 +604,10 @@ var systemdRoots = []string{"/etc/systemd", "/usr/lib/systemd", "/lib/systemd", 
 
 // classifySystem reads c, an absolute path outside the home directories.
 func classifySystem(c string) (sensitive, bool) {
+	// The programs first: on macOS they are below a watched directory.
+	if recorderPrograms[c] {
+		return oversight(kindProgram, "the orangebox programs"), true
+	}
 	for _, dir := range oversightTrees {
 		if below, ok := under(c, dir); ok {
 			if below == "seal.key" {
@@ -608,9 +615,6 @@ func classifySystem(c string) (sensitive, bool) {
 			}
 			return oversight("", "orangebox or harness policy files"), true
 		}
-	}
-	if recorderPrograms[c] {
-		return oversight(kindProgram, "the orangebox programs"), true
 	}
 	if what, ok := systemCredentials[c]; ok {
 		return credential("", what), true
