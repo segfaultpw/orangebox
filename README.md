@@ -279,8 +279,10 @@ Homebrew's directories: your account is an administrator, Homebrew makes
 `/opt/homebrew`, and on an Intel Mac `/usr/local/bin`, your own, and a
 hook client or a daemon there could be replaced by the agent it records.
 `orangebox status` has two lines for this on macOS. `install` fails when
-anyone but root could change one of the installed files or a directory
-above it, and names the path. `policy` fails when a device-management
+anyone but root could change the two programs, the two launchd jobs, the
+Claude Code hooks file, or a directory above them, above the
+configuration or above the sockets, and names the path. It does not look
+at the files inside `/etc/orangebox` or at the other harnesses' files. `policy` fails when a device-management
 profile delivers settings to Claude Code (a `com.anthropic.claudecode`
 file in `/Library/Managed Preferences`): Claude Code then ignores the
 managed settings files, the hooks with them, unless the profile sets
@@ -319,6 +321,11 @@ What differs from Linux:
   recorder's own files, launchd jobs and account; the Keychain, launchd
   as persistence, the privacy database and the rest are listed under the
   known gaps in [docs/rules.md](docs/rules.md).
+
+To upgrade, pull, `make build` and `sudo make install` again. With a log
+in place install restarts the daemon on the new program by itself; do not
+run `init` again, which refuses anyway. The same goes for an install
+after an uninstall that left the log.
 
 To uninstall, run `sudo make uninstall` from the checkout. It takes the
 jobs out of launchd, removes the hooks of the other harnesses and the

@@ -14,7 +14,8 @@ through fakes, and nobody has seen it work.
 | Root reading the state directory by its checked name | the ownership check | yes, but not as root | yes, `init` and `rekey` |
 | `launchctl` and `dseditgroup` command lines | yes | yes, the same tests | yes, for real |
 | `make install`, `make uninstall`, the account script | yes, into a staging directory, with a fake `dscl` | yes, into a staging directory | yes, for real |
-| The launchd jobs: the daemon as `_orangebox`, kept running only with a key, restarted | their settings are pinned | parsed by `plutil` | yes |
+| The launchd jobs: the daemon as `_orangebox`, started by `init`, brought back after `kill -9`, restarted by a reinstall, started by an install on a log that was left | their settings are pinned | parsed by `plutil` | yes |
+| The daemon not started before `init`, and started at boot | no | no | no |
 | `init`, a hook event, `status`, `verify`, `rekey` | yes | yes, without launchd, except `rekey` | yes |
 | The signed build and what it does to `DYLD_INSERT_LIBRARIES` | no | yes | the signature is checked |
 | The `resume` entry read off the clocks | yes, with clocks the test moves | yes, the same tests; the real clocks only while awake | no |
