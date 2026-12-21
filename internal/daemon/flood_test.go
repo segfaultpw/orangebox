@@ -374,6 +374,10 @@ func TestConnectionCapPerUID(t *testing.T) {
 		// recorded all the same, at the cost of the oldest of them; the
 		// second event finds the slot the first one gave back.
 		r.send("claude-code", fixture(t, "stop"))
+		// The ack reaches the sender before the daemon has given the
+		// connection's slot back, so a second event sent at once can still
+		// find the cap full and cost another idle connection.
+		r.waitFor("the first event's slot to be given back", func() bool { return r.d.ingest.openOf(uint64(os.Getuid())) == 2 })
 		r.send("claude-code", fixture(t, "stop"))
 		if !closedUnacked(t, held[0]) {
 			t.Fatal("the oldest idle connection was not closed without an ack")
