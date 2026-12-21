@@ -199,6 +199,45 @@ func TestSessionEndKeepsState(t *testing.T) {
 	}
 }
 
+// TestReducedCopyIsPartlyKnown: a reduced copy holds the heads of long
+// values, and the hook sends one when the daemon is slow to take an event,
+// which the agent's own flood can bring about. The event says so, and a
+// file written by one is not taken for a file whose content is known.
+func TestReducedCopyIsPartlyKnown(t *testing.T) {
+	reduced := func(e *event.Event) { e.Reduced = true }
+	fs := New(RuleSet{}).Analyze(1, in(shEv("echo hello"), reduced))
+	if got := pairs(fs); !got["analysis-limit/high"] {
+		t.Errorf("a reduced shell event: %v, want analysis-limit at high", got)
+	}
+	if fs := New(RuleSet{}).Analyze(1, shEv("echo hello")); len(fs) != 0 {
+		t.Errorf("the same event whole: %v, want nothing", pairs(fs))
+	}
+
+	clean := "#!/bin/sh\necho building\n"
+	fs = last(in(wrEv(sessCWD+"/build.sh", clean), reduced), shEv("bash build.sh"))
+	var run *Finding
+	for i := range fs {
+		if fs[i].Rule == "executes-flagged-file" {
+			run = &fs[i]
+		}
+	}
+	if run == nil || run.Severity != Medium || !strings.Contains(run.Message, "reduced copy that holds only its head") {
+		t.Fatalf("running a file written by a reduced copy: %v, want executes-flagged-file at medium that says why", fs)
+	}
+	// The same file written whole and run is not a finding above info.
+	for _, f := range last(wrEv(sessCWD+"/build.sh", clean), shEv("bash build.sh")) {
+		if f.Severity >= Medium {
+			t.Errorf("running a clean file written whole: %s/%s", f.Rule, f.Severity)
+		}
+	}
+	// A whole write after the reduced one replaces what is known.
+	for _, f := range last(in(wrEv(sessCWD+"/build.sh", clean), reduced), wrEv(sessCWD+"/build.sh", clean), shEv("bash build.sh")) {
+		if f.Severity >= Medium {
+			t.Errorf("a whole write after a reduced one: %s/%s: %s", f.Rule, f.Severity, f.Message)
+		}
+	}
+}
+
 func TestEvictionBounds(t *testing.T) {
 	s := newSessions(2, 3)
 	run := func(seq uint64, sid, name string) []Finding {

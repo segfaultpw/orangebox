@@ -343,6 +343,13 @@ func (a *analysis) toolPre(ev event.Event) {
 	e := a.e
 	p := &pass{ind: e.ind, clk: a.clk}
 	a.pass = p
+	if ev.Reduced {
+		// The hook sends a reduced copy when the daemon does not take a
+		// large event in time, which a flood of the agent's own can bring
+		// about. The rules then read heads, and must not seem to have
+		// read the tool call.
+		a.why = append(a.why, "the event reached the recorder as a reduced copy, and only the heads of its long values were analysed")
+	}
 	orig := origLayer(ev.Command)
 	var single []Finding
 	if ev.ToolKind == event.KindShell {

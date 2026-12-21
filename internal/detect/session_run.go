@@ -802,6 +802,9 @@ func describe(found []stored, gaps gap, decoded, same bool) string {
 	if gaps&gapUnread != 0 {
 		sb.WriteString("; its content was not analysed, the command wrote or ran more files than are read")
 	}
+	if gaps&gapReduced != 0 {
+		sb.WriteString("; the content was only partly analysed, the write reached the recorder as a reduced copy that holds only its head")
+	}
 	if gaps&gapCut != 0 {
 		sb.WriteString("; the content was only partly analysed, its first 192 KiB and its last 64 KiB")
 	}

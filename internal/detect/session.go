@@ -142,11 +142,14 @@ const (
 	gapPattern
 	gapPatterns
 	gapClosure
+	// gapReduced: the write reached the recorder as a reduced copy, so
+	// the text known is the head of what was written.
+	gapReduced
 )
 
 // gapsOfReading are the gaps a reading of a text leaves, which a new text
 // takes away.
-const gapsOfReading = gapCut | gapUnread | gapCommands | gapIncludes
+const gapsOfReading = gapCut | gapUnread | gapCommands | gapIncludes | gapReduced
 
 // reading is the findings of a file's text read as one language, or by
 // one consumer whose commands run in the directory base, the files the

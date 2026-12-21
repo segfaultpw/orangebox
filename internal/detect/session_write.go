@@ -167,6 +167,18 @@ func (w *walk) fileTool(ev event.Event, edit bool) {
 	if key == "" || devicePath(key) {
 		return
 	}
+	if ev.Reduced && !w.inspect {
+		// Of a reduced copy the content is the head. What was cut may be
+		// anything, so the file is one whose content is not known in full
+		// until a whole write replaces it.
+		defer func() {
+			if ss := w.session(); ss != nil {
+				if t := ss.get(key); t != nil && t.alias == "" && !t.dir {
+					t.gaps |= gapReduced
+				}
+			}
+		}()
+	}
 	for i, s := range strs {
 		if s == p {
 			strs = append(append([]string(nil), strs[:i]...), strs[i+1:]...)

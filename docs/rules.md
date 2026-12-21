@@ -349,7 +349,9 @@ Size:
   256 KiB bound.
 - A reduced copy, which `orangebox hook` sends when the daemon does not
   take a large event in time, holds only the heads of long values.
-  Detection reads the copy; what was cut is not analysed. See
+  Detection reads the copy; what was cut is not analysed. A tool call
+  that arrives as one raises `analysis-limit`, and a file it wrote is
+  treated as partly known: running it later is at least medium. See
   [protocol.md](protocol.md#reduced-copies).
 
 Stopping the recorder:
