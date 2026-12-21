@@ -208,8 +208,8 @@ func startsChain(root *os.Root, name string) (bool, error) {
 		return false, fmt.Errorf("open segment %s: %w", name, err)
 	}
 	defer func() { _ = f.Close() }()
-	line, err := bufio.NewReaderSize(f, scanChunk).ReadBytes('\n')
-	if errors.Is(err, io.EOF) {
+	line, _, long, err := readLine(bufio.NewReaderSize(f, scanChunk), maxLineBytes)
+	if errors.Is(err, io.EOF) || err == nil && long {
 		return false, nil
 	}
 	if err != nil {

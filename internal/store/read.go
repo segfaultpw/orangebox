@@ -196,6 +196,39 @@ func ReadSegment(dir, name string, pos SegmentPos, yield func(Record, error) boo
 	return scanSegment(f, name, pos, yield)
 }
 
+// MaxLineBytes is the longest line a reader takes into memory. The store
+// writes one entry to a line, and the configuration bounds a message at
+// config.MaxMessageBytes, which keeps an entry well below this. A longer
+// line was not written by the store, and reading it whole would let one
+// line of a segment exhaust the memory of every reader, root's verify and
+// rekey included.
+const MaxLineBytes = 256 << 20
+
+// maxLineBytes is MaxLineBytes, lowered in tests.
+var maxLineBytes = MaxLineBytes
+
+// readLine reads the next line of r, its newline included. A line longer
+// than limit is read to its end and not kept: long says so, and n is the
+// line's length either way. With io.EOF, n counts the bytes that follow
+// the last newline.
+func readLine(r *bufio.Reader, limit int) (line []byte, n int64, long bool, err error) {
+	for {
+		part, err := r.ReadSlice('\n')
+		n += int64(len(part))
+		switch {
+		case long:
+		case len(line)+len(part) > limit:
+			long, line = true, nil
+		default:
+			line = append(line, part...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return line, n, long, err
+	}
+}
+
 // scanSegment reads f, positioned at pos, line by line.
 func scanSegment(f *os.File, name string, pos SegmentPos, yield func(Record, error) bool) (SegmentEnd, error) {
 	if pos.Line == 0 {
@@ -203,10 +236,15 @@ func scanSegment(f *os.File, name string, pos SegmentPos, yield func(Record, err
 	}
 	r := bufio.NewReaderSize(f, scanChunk)
 	for {
-		b, err := r.ReadBytes('\n')
+		b, n, long, err := readLine(r, maxLineBytes)
 		if err == nil {
-			rec, perr := parseRecord(b[:len(b)-1], name, pos.Line)
-			pos.Offset += int64(len(b))
+			rec, perr := Record{Segment: name}, error(nil)
+			if long {
+				perr = &LineError{Segment: name, Line: pos.Line, Err: fmt.Errorf("the line is %d bytes long, more than the %d a reader takes", n, maxLineBytes)}
+			} else {
+				rec, perr = parseRecord(b[:len(b)-1], name, pos.Line)
+			}
+			pos.Offset += n
 			pos.Line++
 			if !yield(rec, perr) {
 				return SegmentEnd{Pos: pos, Stopped: true}, nil
@@ -214,7 +252,7 @@ func scanSegment(f *os.File, name string, pos SegmentPos, yield func(Record, err
 			continue
 		}
 		if errors.Is(err, io.EOF) {
-			return SegmentEnd{Pos: pos, Partial: len(b) > 0}, nil
+			return SegmentEnd{Pos: pos, Partial: n > 0}, nil
 		}
 		return SegmentEnd{Pos: pos}, fmt.Errorf("read %s: %w", name, err)
 	}

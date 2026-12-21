@@ -150,6 +150,8 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 	for _, text := range []string{
 		"heartbeat_seconds = 0\n",
 		"message_max_bytes = -1\n",
+		"message_max_bytes = 33554433\n",
+		"input_max_bytes = 33554433\n",
 		"input_max_bytes = 0\n",
 		"response_max_bytes = 0\n",
 		"segment_max_bytes = 0\n",
@@ -168,6 +170,13 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		if _, _, err := Load(writeConfig(t, text)); err == nil {
 			t.Errorf("%q: Load succeeded", text)
 		}
+	}
+}
+
+func TestLoadTakesTheLargestMessageAllowed(t *testing.T) {
+	cfg, _, err := Load(writeConfig(t, "message_max_bytes = 33554432\ninput_max_bytes = 33554432\n"))
+	if err != nil || cfg.MessageMaxBytes != MaxMessageBytes || cfg.InputMaxBytes != MaxMessageBytes {
+		t.Fatalf("Load: %v, %+v", err, cfg)
 	}
 }
 

@@ -125,6 +125,9 @@ func Load(path string) (Config, [32]byte, error) {
 	return cfg, sha256.Sum256(data), nil
 }
 
+// MaxMessageBytes is the largest message_max_bytes and input_max_bytes.
+const MaxMessageBytes = 32 << 20
+
 func (c Config) validate() error {
 	for _, p := range []struct{ key, val string }{
 		{"state_dir", c.StateDir}, {"run_dir", c.RunDir}, {"rules_dir", c.RulesDir},
@@ -149,6 +152,20 @@ func (c Config) validate() error {
 	} {
 		if p.val <= 0 {
 			return fmt.Errorf("%s must be positive, got %d", p.key, p.val)
+		}
+	}
+	// An entry holds the message and what was read from it, each character
+	// of which can take six bytes in JSON, and a reader takes no line over
+	// store.MaxLineBytes: a larger message could make an entry the log's
+	// own readers refuse.
+	for _, p := range []struct {
+		key string
+		val int
+	}{
+		{"message_max_bytes", c.MessageMaxBytes}, {"input_max_bytes", c.InputMaxBytes},
+	} {
+		if p.val > MaxMessageBytes {
+			return fmt.Errorf("%s must be at most %d, got %d", p.key, MaxMessageBytes, p.val)
 		}
 	}
 	for _, p := range []struct {

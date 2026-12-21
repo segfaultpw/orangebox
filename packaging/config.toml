@@ -29,7 +29,7 @@
 # With no other entries, a heartbeat is written this often, in seconds.
 # heartbeat_seconds = 60
 
-# tool_input is kept whole up to this size, in bytes.
+# tool_input is kept whole up to this size, in bytes; at most 33554432.
 # input_max_bytes = 1048576
 
 # tool_response is truncated to this size, in bytes; the entry records the
@@ -37,7 +37,8 @@
 # response_max_bytes = 8192
 
 # Events larger than this, in bytes, are stored cut to this size and marked
-# as truncated.
+# as truncated; at most 33554432. orangebox hook reads 4194304 bytes of an
+# event whatever this says.
 # message_max_bytes = 4194304
 
 # Segments older than this many days are pruned, at start and every six

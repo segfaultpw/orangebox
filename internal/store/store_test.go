@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -832,5 +834,80 @@ func TestRekeyRightAfterDateRotation(t *testing.T) {
 	}
 	if !recs[1].Line.MACOK(seal.At(root, 3)) || !recs[2].Line.MACOK(seal.At(root, 4)) || !recs[3].Line.MACOK(seal.Start(next)) || !recs[4].Line.MACOK(seal.At(next, 2)) {
 		t.Fatal("MACs do not follow the old chain and then the new one")
+	}
+}
+
+// TestReadSkipsALineLongerThanAReaderTakes: the store never writes such a
+// line, so it is someone else's, and reading it whole would let one line
+// exhaust the memory of every reader. It is yielded as a *LineError that
+// gives its length, and the entries around it are read.
+func TestReadSkipsALineLongerThanAReaderTakes(t *testing.T) {
+	old := maxLineBytes
+	maxLineBytes = 1 << 20
+	t.Cleanup(func() { maxLineBytes = old })
+
+	dir, _ := initDir(t)
+	s := mustOpen(t, Options{Dir: dir, Now: newClock().Now})
+	for i := 1; i <= 3; i++ {
+		mustAppend(t, s, event(i))
+	}
+	mustClose(t, s)
+	name := segmentNames(t, dir)[0]
+	path := filepath.Join(dir, name)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.SplitAfter(raw, []byte("\n"))
+	huge := append(bytes.Repeat([]byte("x"), 3<<20), '\n')
+	corrupt := append(append(append([]byte(nil), bytes.Join(lines[:2], nil)...), huge...), bytes.Join(lines[2:], nil)...)
+	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var seqs []uint64
+	var errs []error
+	for rec, err := range Read(dir) {
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		seqs = append(seqs, rec.Body.Seq)
+	}
+	var le *LineError
+	if len(errs) != 1 || !errors.As(errs[0], &le) || le.Line != 3 ||
+		!strings.Contains(errs[0].Error(), "the line is 3145729 bytes long, more than the 1048576 a reader takes") {
+		t.Fatalf("errors = %v, want one *LineError for line 3 that gives its length", errs)
+	}
+	if !slices.Equal(seqs, []uint64{1, 2, 3, 4}) {
+		t.Fatalf("seqs = %v, want the entries around the long line", seqs)
+	}
+	// A position after the long line is where the next read goes on from.
+	end, err := ReadSegment(dir, name, SegmentPos{}, func(Record, error) bool { return true })
+	if err != nil || end.Pos.Offset != int64(len(corrupt)) || end.Partial {
+		t.Fatalf("ReadSegment ended at %+v: %v, want the end of %d bytes", end, err, len(corrupt))
+	}
+
+	// A long line without its newline is a line still being written.
+	if err := os.WriteFile(path, append(bytes.Join(lines[:2], nil), bytes.Repeat([]byte("y"), 3<<20)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	end, err = ReadSegment(dir, name, SegmentPos{}, func(Record, error) bool { return true })
+	if err != nil || !end.Partial || end.Pos.Offset != int64(len(lines[0])+len(lines[1])) {
+		t.Fatalf("ReadSegment ended at %+v: %v, want a partial line after the two whole ones", end, err)
+	}
+}
+
+func TestReadLine(t *testing.T) {
+	text := "short\n" + strings.Repeat("a", 200<<10) + "\n" + strings.Repeat("b", 64<<10) + "\ntail"
+	r := bufio.NewReaderSize(strings.NewReader(text), 4096)
+	for i, want := range []struct {
+		n    int64
+		long bool
+		err  error
+	}{{6, false, nil}, {200<<10 + 1, true, nil}, {64<<10 + 1, false, nil}, {4, false, io.EOF}} {
+		line, n, long, err := readLine(r, 100<<10)
+		if n != want.n || long != want.long || (want.err == nil) != (err == nil) || !errors.Is(err, want.err) || long == (line != nil) || !long && int64(len(line)) != n {
+			t.Fatalf("line %d: %d bytes kept of %d, long %v, %v; want %d, long %v, %v", i, len(line), n, long, err, want.n, want.long, want.err)
+		}
 	}
 }

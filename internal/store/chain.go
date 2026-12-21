@@ -417,7 +417,7 @@ func segmentChain(root *os.Root, name string) (h SegmentHeader, found bool, reke
 	defer func() { _ = f.Close() }()
 	r := bufio.NewReaderSize(f, scanChunk)
 	for {
-		line, rerr := r.ReadBytes('\n')
+		line, _, long, rerr := readLine(r, maxLineBytes)
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
 			return h, false, nil, fmt.Errorf("read %s: %w", name, rerr)
 		}
@@ -426,7 +426,7 @@ func segmentChain(root *os.Root, name string) (h SegmentHeader, found bool, reke
 			return h, found, rekeys, nil
 		}
 		isHeader, isRekey := bytes.Contains(line, headerMark), bytes.Contains(line, rekeyMark)
-		if !isHeader && !isRekey {
+		if long || !isHeader && !isRekey {
 			continue
 		}
 		rec, perr := parseRecord(line[:len(line)-1], name, 0)
