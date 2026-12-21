@@ -5,9 +5,14 @@
 #
 # Run it from a checkout, as an administrator and not as root: it calls
 # sudo for the steps that need it. It refuses a Mac that already has an
-# orangebox log, unless given --on-existing-install, and leaves the state
-# directory and the daemon's account in place at the end, unless given
-# --remove-state (CI gives it).
+# orangebox log. When every step passed it has removed all it installed,
+# the log of its run and the daemon's account included, so that a real
+# install can follow. When a step fails it stops there, leaves everything
+# as it is to be looked at, and prints how to remove it.
+#
+# While it runs, the hooks are installed for the whole Mac: a Claude Code
+# session started meanwhile is recorded into the log of this run, which is
+# then removed.
 set -eu
 
 BIN=/opt/orangebox/bin
@@ -17,15 +22,10 @@ JOB=pw.segfault.orangeboxd
 ACCOUNT=_orangebox
 HOOKS="/Library/Application Support/ClaudeCode/managed-settings.d/50-orangebox.json"
 
-existing=no
-remove_state=no
-for arg in "$@"; do
-	case "$arg" in
-	--on-existing-install) existing=yes ;;
-	--remove-state) remove_state=yes ;;
-	*) echo "usage: $0 [--on-existing-install] [--remove-state]" >&2; exit 2 ;;
-	esac
-done
+if [ "$#" -ne 0 ]; then
+	echo "usage: $0" >&2
+	exit 2
+fi
 
 step() { printf '== %s\n' "$*"; }
 fail() { printf 'FAILED: %s\n' "$*" >&2; exit 1; }
@@ -47,17 +47,37 @@ fail_daemon() {
 [ "$(uname -s)" = Darwin ] || fail "this script is for macOS"
 [ "$(id -u)" != 0 ] || fail "run it as your own user; it calls sudo where it needs root"
 [ -f go.mod ] && [ -d packaging/macos ] || fail "run it from the top of an orangebox checkout"
-if [ "$existing" = no ] && sudo test -e "$STATE/seal.key"; then
-	fail "$STATE/seal.key exists: this Mac has an orangebox log. Uninstall first, or pass --on-existing-install to run over it"
+if sudo test -e "$STATE/seal.key"; then
+	fail "$STATE/seal.key exists: this Mac has an orangebox log, and this script would end by removing it. It is for a Mac without one"
 fi
 
 work=$(mktemp -d)
 keys="$work/keys"
 umask 077
 : > "$keys"
-# The keys of this run go with it, passed or failed: the log they belong
-# to is this script's own.
-trap 'rm -rf "$work"' EXIT
+
+# At the end of a run that passed, the keys go with the log they belong
+# to. After a step that failed, nothing is undone: what is installed is
+# what there is to look at, and the hooks stay in place for every Claude
+# Code session on this Mac until it is removed.
+passed=no
+installed=no
+finish() {
+	if [ "$passed" = yes ]; then
+		rm -rf "$work"
+		return
+	fi
+	if [ "$installed" = yes ]; then
+		{
+			echo "orangebox is still installed, with its hooks in place for every Claude Code session on this Mac."
+			echo "To remove it and the log of this run:"
+			echo "  sudo make uninstall"
+			echo "  sudo rm -rf $STATE; sudo dscl . -delete /Users/$ACCOUNT; sudo dscl . -delete /Groups/$ACCOUNT"
+			echo "The keys of this run, should you want to verify that log first, are in $keys"
+		} >&2
+	fi
+}
+trap finish EXIT
 
 # daemon_pid prints the pid launchd shows for the daemon, or nothing.
 daemon_pid() {
@@ -101,6 +121,7 @@ for b in orangebox orangeboxd; do
 done
 
 step "install, twice"
+installed=yes
 sudo make install
 sudo make install
 /usr/bin/dscl . -read "/Users/$ACCOUNT" UniqueID >/dev/null || fail "the account $ACCOUNT was not created"
@@ -117,15 +138,11 @@ done
 grep -q "$BIN/orangebox hook --harness claude-code" "$HOOKS" || fail "the Claude Code hooks do not run $BIN/orangebox"
 
 step "init"
-if [ "$existing" = no ]; then
-	as_root init > "$work/init.out" 2> "$work/init.err" || { cat "$work/init.out" "$work/init.err"; fail "orangebox init"; }
-	cat "$work/init.err"
-	grep -o 'obx1[-A-Z2-7]*' "$work/init.out" >> "$keys" || fail "init printed no key"
-	# The key is this script's alone: it is in a directory only you can
-	# read, and the log it belongs to is removed or abandoned at the end.
-else
-	echo "skipped: the install exists; verify below checks the hash chain only"
-fi
+as_root init > "$work/init.out" 2> "$work/init.err" || { cat "$work/init.out" "$work/init.err"; fail "orangebox init"; }
+cat "$work/init.err"
+# The key is this script's alone: it is in a directory only you can read,
+# and the log it belongs to is removed at the end.
+grep -o 'obx1[-A-Z2-7]*' "$work/init.out" >> "$keys" || fail "init printed no key"
 
 step "the daemon runs as $ACCOUNT"
 wait_for test -S "$RUN/ingest.sock" || fail_daemon "$RUN/ingest.sock did not appear within 10 s"
@@ -150,23 +167,15 @@ else
 	echo "note: $USER cannot read the log in this session yet (the group takes effect at the next login)"
 fi
 
-verify() {
-	if [ -s "$keys" ]; then
-		as_root verify --key-file "$keys"
-	else
-		as_root verify --no-key
-	fi
-}
+verify() { as_root verify --key-file "$keys"; }
 
 step "verify"
 verify || fail "verify exited $?"
 
-if [ -s "$keys" ]; then
-	step "rekey"
-	as_root rekey > "$work/rekey.out" 2> "$work/rekey.err" || { cat "$work/rekey.out" "$work/rekey.err"; fail "orangebox rekey"; }
-	grep -o 'obx1[-A-Z2-7]*' "$work/rekey.out" >> "$keys" || fail "rekey printed no key"
-	verify || fail "verify with both keys exited $?"
-fi
+step "rekey"
+as_root rekey > "$work/rekey.out" 2> "$work/rekey.err" || { cat "$work/rekey.out" "$work/rekey.err"; fail "orangebox rekey"; }
+grep -o 'obx1[-A-Z2-7]*' "$work/rekey.out" >> "$keys" || fail "rekey printed no key"
+verify || fail "verify with both keys exited $?"
 
 step "restart"
 sudo /bin/launchctl kickstart -k "system/$JOB"
@@ -199,11 +208,6 @@ wait_for daemon_answers || fail_daemon "the daemon did not come back after the r
 verify > "$work/verify.out" 2>&1 || code=$?
 ! grep -q FAILED "$work/verify.out" || { cat "$work/verify.out"; fail "verify after the reinstall reports a failure"; }
 
-if [ "$existing" = yes ]; then
-	echo "== done; the existing install was left in place"
-	exit 0
-fi
-
 step "uninstall"
 sudo make uninstall
 for p in "$BIN/orangebox" "$BIN/orangeboxd" "/Library/LaunchDaemons/$JOB.plist" \
@@ -225,12 +229,9 @@ cat "$work/verify.out"
 sudo make uninstall > /dev/null
 ! sudo /bin/launchctl print "system/$JOB" >/dev/null 2>&1 || fail "launchd still holds $JOB after the second uninstall"
 
-if [ "$remove_state" = yes ]; then
-	step "remove the state directory and the account"
-	sudo rm -rf "$STATE"
-	sudo /usr/bin/dscl . -delete "/Users/$ACCOUNT"
-	sudo /usr/bin/dscl . -delete "/Groups/$ACCOUNT"
-else
-	echo "left in place: $STATE (the log of this run and its key state) and the account $ACCOUNT"
-fi
-echo "== all steps passed"
+step "remove the log of this run and the account"
+sudo rm -rf "$STATE"
+sudo /usr/bin/dscl . -delete "/Users/$ACCOUNT"
+sudo /usr/bin/dscl . -delete "/Groups/$ACCOUNT"
+passed=yes
+echo "== all steps passed; nothing of orangebox is left on this Mac"

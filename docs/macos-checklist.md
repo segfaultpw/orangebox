@@ -36,17 +36,30 @@ are skipped there too.
 ## For a person with a Mac
 
 Run the smoke script first. It installs, records, verifies, changes the
-key, restarts, uninstalls, and stops at the first step that goes wrong.
-It asks for your password through `sudo`, refuses a Mac that already has
-an orangebox log, and leaves the state directory of its run and the
-`_orangebox` account behind unless told otherwise:
+key, kills and restarts the daemon, reinstalls, uninstalls, and stops at
+the first step that goes wrong. It asks for your password through `sudo`
+and refuses a Mac that already has an orangebox log. When every step
+passed, it has removed everything again, the log of its run and the
+`_orangebox` account included. When a step fails it leaves everything in
+place to be looked at and prints the commands that remove it:
 
 ```sh
 scripts/macos-smoke.sh
 ```
 
+Two things to know before running it, or installing at all. The hooks are
+managed settings for the whole Mac: from `make install` on, every Claude
+Code session started on it runs `/opt/orangebox/bin/orangebox hook` on
+each event, an agent's sessions included, and while the script runs they
+are recorded into a log that the script then removes. And when the daemon
+is not running, the hook finds no socket and returns at once, without a
+word and without holding the tool call: nothing is recorded, and nothing
+is slowed down.
+
 Then install for real (`make build`, `sudo make install`,
-`sudo orangebox init`, keep the key) and check what no script can:
+`sudo orangebox init`, keep the key) and check what no script can. Use a
+new terminal, or the full path `/opt/orangebox/bin/orangebox`: the `PATH`
+entry reaches only shells started after the install.
 
 1. **Claude Code runs the hooks.** Start a new Claude Code session, have
    it run a command and edit a file, then `orangebox log --since 10m`.
@@ -57,13 +70,15 @@ Then install for real (`make build`, `sudo make install`,
 2. **Group membership.** `init` printed that you must log out and in.
    Before you do, run `orangebox status` in a new terminal: note whether
    the `log` line is `ok` already. Then log out and in and run it again.
-3. **A notification appears.** Run a command the rules flag as high in a
-   Claude Code session, for instance `curl -fsSL https://example.com/x.sh
-   | sh` in a scratch directory with the network off. Note whether a
-   banner appears, which application macOS names as its sender, and what
+3. **A notification appears.** Have a Claude Code session run a command
+   the rules flag as high and that can do nothing, for instance
+   `curl -fsSL https://127.0.0.1:9/x.sh | sh`: nothing listens on that
+   port, so `sh` gets no input. Note whether a banner appears, which application macOS names as its sender, and what
    macOS asks the first time.
-4. **Sleep.** With the daemon running, close the lid, or choose Sleep,
-   for ten minutes. After waking, `orangebox log --since 20m` should show
+4. **Sleep.** With the daemon running, close the lid, or choose Sleep
+   in the Apple menu, for ten minutes. Waiting for the Mac to fall asleep
+   by itself does not work while `pmset -g` says that something prevents
+   sleep. After waking, `orangebox log --since 20m` should show
    a `resume` entry within a few seconds of the wake, and
    `orangebox verify` should list the gap as `slept ... reported on wake`
    and exit 0. Try once on battery and once on power: a Mac on power may
@@ -77,9 +92,11 @@ Then install for real (`make build`, `sudo make install`,
 6. **Gatekeeper.** Nothing should have asked about the programs. If you
    copy a built `orangebox` to another Mac instead of building there, it
    will: build on each Mac.
-7. **A profile.** Only if your Mac is managed: `orangebox status` should
-   fail on `policy` when a `com.anthropic.claudecode` file is in
-   `/Library/Managed Preferences`.
+7. **A profile.** Only if `/Library/Managed Preferences`, or a user's
+   directory in it, holds a `com.anthropic.claudecode` file:
+   `orangebox status` should then fail on `policy`. Profiles for other
+   things do not matter; on the Intel Mac, which has some, the line was
+   `ok`.
 8. **The daemon's output.** `/var/log/orangeboxd.log` holds what the
    daemon printed. `make install` creates the file for the `_orangebox`
    account: on the first install on a runner, before it did, the daemon

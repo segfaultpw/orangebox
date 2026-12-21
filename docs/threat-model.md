@@ -620,10 +620,15 @@ launchd keeps the daemon running. What is different for the actors:
   sleep.
 - **An event during a restart is lost.** launchd restarts a daemon that
   stopped but does not listen on its sockets meanwhile, so the paragraph
-  on the failing recorder below is harsher on macOS: for the moment of a
-  restart the hook finds no socket, exits 0, and that event is not
-  recorded. An agent without root cannot cause a restart; with root it
-  can, and `launchctl kickstart -k` of the job raises `oversight-tamper`.
+  on the failing recorder below is harsher on macOS: until the daemon is
+  back the hook finds no socket, exits 0, and those events are not
+  recorded. A requested restart takes a moment; after a crash launchd
+  holds the job back first, and a daemon killed with `kill -9` on a macOS
+  runner answered again after about ten seconds. An agent without root can
+  cause neither; with root it can, and `launchctl kickstart -k` or `kill`
+  of the job raises `oversight-tamper`. The gap shows in `verify` only
+  when it lasts longer than three heartbeats, so a ten second one does
+  not: the `daemon_start` entry is what says it happened.
 - **The file system copies on write.** APFS never overwrites a block in
   place, so what the limits say of key states on btrfs and ZFS applies to
   every Mac: an overwritten `seal.key` leaves its old bytes in freed

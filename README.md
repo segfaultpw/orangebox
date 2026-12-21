@@ -303,8 +303,11 @@ What differs from Linux:
   webhook is unchanged.
 - **An event sent while the daemon restarts is lost.** launchd restarts
   the daemon when it stops, but does not hold its sockets meanwhile as
-  systemd does, so for that second the hook finds nobody and gives up
-  silently. The restart shows in the log.
+  systemd does, so until it is back the hook finds nobody and gives up
+  silently. A restart you ask for takes a moment. After a crash launchd
+  waits before it starts the daemon again: on a macOS runner a daemon
+  killed with `kill -9` answered again after about ten seconds. The
+  restart shows in the log.
 - **The first run of a new program is slow.** macOS examines a program
   it has not seen before when it first runs: on the Intel Mac this was
   measured on, 0.7 seconds, against 35 milliseconds for every run after.
