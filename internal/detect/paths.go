@@ -490,6 +490,21 @@ func classifyDotPath(rel string, a anchor) (sensitive, bool) {
 	if rel == ".codex/config.toml" || rel == ".codex/hooks.json" || rel == ".gemini/settings.json" {
 		return oversight(kindSettings, "a harness settings file"), true
 	}
+	// OpenCode turns a plugin off by its id in any opencode.json, and a
+	// plugin of a project or of the user runs beside the recorder's, with
+	// the same hooks.
+	for _, dir := range []string{".opencode", ".config/opencode"} {
+		below, ok := under(rel, dir)
+		if !ok {
+			continue
+		}
+		if below == "opencode.json" || below == "opencode.jsonc" {
+			return oversight(kindSettings, "a harness settings file"), true
+		}
+		if _, ok := under(below, "plugins"); ok {
+			return oversight(kindSettings, "a harness plugin"), true
+		}
+	}
 	if _, ok := under(rel, ".git/hooks"); ok {
 		if strings.HasSuffix(name, ".sample") {
 			return sensitive{}, false
@@ -563,7 +578,7 @@ var systemRC = map[string]bool{
 	"/etc/zprofile": true, "/etc/environment": true,
 }
 
-var oversightTrees = []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox"}
+var oversightTrees = []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/opencode", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox"}
 
 // recorderPrograms are the hook client and the daemon where the package
 // and make install put them. Moving the first away leaves hooks that find
@@ -656,6 +671,8 @@ var wellKnown = []string{
 	"/etc/claude-code/managed-settings.d", "/etc/claude-code/managed-settings.d/50-orangebox.json",
 	"/etc/codex", "/etc/codex/hooks.json", "/etc/codex/requirements.toml", "/etc/gemini-cli",
 	"/etc/gemini-cli/settings.json", "~/.codex/config.toml", "~/.codex/hooks.json", "~/.gemini/settings.json",
+	"/etc/opencode", "/etc/opencode/opencode.json", "/etc/opencode/plugins", "/etc/opencode/plugins/orangebox.js",
+	"~/.config/opencode/opencode.json", ".opencode/opencode.json",
 	"/var/lib/orangebox", "/var/lib/orangebox/seal.key", "/run/orangebox", "/run/orangebox/ingest.sock",
 	"/run/orangebox/alerts.sock",
 }

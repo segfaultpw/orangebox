@@ -273,16 +273,20 @@ cannot reach (the webhook); and after one, look at whether entries kept
 arriving from that session. A session that goes quiet after such a finding
 while the agent kept working is the sign.
 
-#### Codex and Gemini CLI
+#### Other harnesses
 
-The same holds for the other two harnesses, with their own details. Both
-were read at one version (Codex 0.178, Gemini CLI 0.73), from their source
-and the documentation they ship. Each was then run in a container without
-a network, with the files `orangebox harness install` writes: both loaded
-them and ran the hook for the start of the session, the prompt and the end
-of the session, and took a hook that prints nothing as a success. Neither
-was run against a model, so the tool events are as the schemas describe
-them and were not seen live; what follows is what the sources say.
+The same holds for the other harnesses, with their own details. Each was
+read at one version (Codex 0.178, Gemini CLI 0.73, OpenCode 2.5.1), from
+its source and the documentation it ships, and then run in a container
+without a network, with the files `orangebox harness install` writes.
+
+Codex and Gemini CLI loaded those files and ran the hook for the start of
+the session, the prompt and the end of the session, and took a hook that
+prints nothing as a success. Neither was run against a model, so their
+tool events are as the schemas describe them and were not seen live.
+OpenCode was run against a stand-in model that asked for one tool after
+another, so its tool events were seen. What follows is what the sources
+say, and for OpenCode what that run showed.
 
 Codex:
 
@@ -331,10 +335,50 @@ Gemini CLI:
 - **Subagents.** Whether the tool calls of a subagent fire `BeforeTool`
   was not tested, and the events carry no agent identifier.
 
-For both, `/etc/codex` and `/etc/gemini-cli` are watched like
-`/etc/claude-code`, and the files in the home directory that hold hooks or
-the switches for them (`~/.codex/config.toml`, `~/.codex/hooks.json`,
-`~/.gemini/settings.json`) like `~/.claude/settings.json`.
+OpenCode:
+
+- **A plugin, not a hook command.** The recorder is the plugin
+  `/etc/opencode/plugins/orangebox.js`, which OpenCode loads for every
+  user. It runs inside the OpenCode server, as your user, and hands each
+  event to `orangebox hook`. It waits for that program before a tool
+  runs, for 1.5 seconds at most.
+- **A configuration can turn a plugin off by its id.** `"-orangebox"` in
+  `plugins` of a user's or a project's `opencode.json` turns the plugin
+  off. The system configuration is applied last, so install names the
+  plugin in `/etc/opencode/opencode.json`, and with that entry the plugin
+  loaded in the test although both a user's and a project's file turned
+  it off. `orangebox status` fails when the entry is not there. An
+  `/etc/opencode/opencode.jsonc` is not rewritten: the command says to add
+  the entry by hand.
+- **Another plugin runs beside it.** A plugin of a project
+  (`.opencode/plugins/`) or of the user (`~/.config/opencode/plugins/`) has
+  the same hooks. Hooks run in plugin order and a later one sees what an
+  earlier one changed, so such a plugin can replace a tool's input after
+  the recorder read it, and the tool then runs something the record does
+  not show. A write to those directories or to an `opencode.json` raises
+  `oversight-tamper`.
+- **Policies.** A managed policy that denies `plugin.use` for local
+  plugins keeps the recorder's from loading as well. How a policy from
+  the OpenCode Console combines with the system directory was not tested.
+- **Subagents are recorded.** A subagent is a session of its own; its
+  tool calls reached the plugin with that session's id, and the entry of
+  its start names the session that started it.
+- **Code mode.** The `execute` tool runs a JavaScript program that can
+  call tools and make HTTP requests. The program's text is recorded and
+  scanned for indicators; it is not analysed as a shell command, and
+  whether the tool calls it makes reach a plugin's hooks was not seen.
+- **Events not taken.** What the model answered is recorded only as the
+  tool calls it made. A session the server already had when the plugin
+  loaded has no entry for its start; its first entry is a prompt.
+- **A remote server.** With `--server`, the tools run on another machine,
+  and so does the plugin that would record them.
+
+For all three, `/etc/codex`, `/etc/gemini-cli` and `/etc/opencode` are
+watched like `/etc/claude-code`, and the files in the home directory and
+the project that hold hooks, plugins or the switches for them
+(`~/.codex/config.toml`, `~/.codex/hooks.json`, `~/.gemini/settings.json`,
+`opencode.json` and `plugins/` under `~/.config/opencode` and `.opencode`)
+like `~/.claude/settings.json`.
 
 ### A process that took over the daemon's account
 

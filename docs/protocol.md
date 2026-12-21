@@ -288,39 +288,45 @@ entry's `norm`. Fields that do not apply are left out.
 | `permission_mode` | The harness's permission mode at the time, such as `default` or `auto`. |
 
 Values of `event`, and the hook of each harness with an adapter (`claude-code`,
-`codex`, `gemini-cli`) that gives it:
+`codex`, `gemini-cli`, `opencode`) that gives it:
 
-| Value | Claude Code | Codex | Gemini CLI |
-|---|---|---|---|
-| `session_start` | `SessionStart` | `SessionStart` | `SessionStart` |
-| `session_end` | `SessionEnd` | `SessionEnd` | `SessionEnd` |
-| `prompt` | `UserPromptSubmit` | `UserPromptSubmit` | `BeforeAgent` |
-| `tool_pre` | `PreToolUse`, and `PreSkillShellCommand`, the command a skill injects while it loads; the entry's `raw` keeps the event's own name | `PreToolUse` | `BeforeTool` |
-| `tool_post` | `PostToolUse` | `PostToolUse` | `AfterTool` |
-| `tool_error` | `PostToolUseFailure` | | |
-| `permission_request` | `PermissionRequest` | `PermissionRequest` | `Notification` |
-| `permission_denied` | `PermissionDenied` | | |
-| `subagent_start` | `SubagentStart` | `SubagentStart` | |
-| `subagent_stop` | `SubagentStop` | `SubagentStop` | |
-| `config_change` | `ConfigChange` | | |
-| `stop` | `Stop` | `Stop` | `AfterAgent` |
-| `compact` | `PreCompact` | `PreCompact` | `PreCompress` |
-| `other` | anything else, and every event of a harness without an adapter | | |
+| Value | Claude Code | Codex | Gemini CLI | OpenCode |
+|---|---|---|---|---|
+| `session_start` | `SessionStart` | `SessionStart` | `SessionStart` | `session.created` |
+| `session_end` | `SessionEnd` | `SessionEnd` | `SessionEnd` | |
+| `prompt` | `UserPromptSubmit` | `UserPromptSubmit` | `BeforeAgent` | `session.prompt` |
+| `tool_pre` | `PreToolUse`, and `PreSkillShellCommand`, the command a skill injects while it loads; the entry's `raw` keeps the event's own name | `PreToolUse` | `BeforeTool` | `tool.execute.before` |
+| `tool_post` | `PostToolUse` | `PostToolUse` | `AfterTool` | `tool.execute.after` of a call that completed |
+| `tool_error` | `PostToolUseFailure` | | | `tool.execute.after` of a call that failed |
+| `permission_request` | `PermissionRequest` | `PermissionRequest` | `Notification` | `permission.evaluate` that asks |
+| `permission_denied` | `PermissionDenied` | | | `permission.evaluate` that denies |
+| `subagent_start` | `SubagentStart` | `SubagentStart` | | `session.created` of a session with a parent |
+| `subagent_stop` | `SubagentStop` | `SubagentStop` | | |
+| `config_change` | `ConfigChange` | | | |
+| `stop` | `Stop` | `Stop` | `AfterAgent` | `session.execution.succeeded`, `.failed`, `.interrupted` |
+| `compact` | `PreCompact` | `PreCompact` | `PreCompress` | `session.compaction.started` |
+| `other` | anything else, and every event of a harness without an adapter | | | |
+
+OpenCode's names are those of its plugin hooks and server events. Its
+payloads are built by the recorder's plugin, which gives them the member
+names the other harnesses use: `hook_event_name`, `session_id`, `cwd`,
+`tool_name`, `tool_use_id`, `tool_input`, `tool_response` and `prompt`,
+with `parent_session_id` and `agent_id` for the session of a subagent.
 
 How each harness's tools map to `tool_kind`:
 
-| Kind | Claude Code | Codex | Gemini CLI |
-|---|---|---|---|
-| `shell` | `Bash`, `PowerShell` | `Bash` | `run_shell_command`; `cwd` is the `dir_path` the command is given |
-| `file_write` | `Write`, `NotebookEdit` | `apply_patch` that only adds files | `write_file` |
-| `file_edit` | `Edit`, `MultiEdit` | any other `apply_patch` | `replace` |
-| `file_read` | `Read`, `Glob`, `Grep` | | `read_file`, `read_many_files`, `list_directory`, `glob`, `grep_search` |
-| `web` | `WebFetch`, `WebSearch` | | `web_fetch` (the URLs in its prompt), `google_web_search` |
-| `mcp` | `mcp__<server>__<tool>` | `mcp__<server>__<tool>` | `mcp_<server>_<tool>` |
-| `other` | every other tool | every other tool | every other tool |
+| Kind | Claude Code | Codex | Gemini CLI | OpenCode |
+|---|---|---|---|---|
+| `shell` | `Bash`, `PowerShell` | `Bash` | `run_shell_command`; `cwd` is the `dir_path` the command is given | `shell`; `cwd` is its `workdir` |
+| `file_write` | `Write`, `NotebookEdit` | `apply_patch` that only adds files | `write_file` | `write`, and `patch` that only adds files |
+| `file_edit` | `Edit`, `MultiEdit` | any other `apply_patch` | `replace` | `edit`, and any other `patch` |
+| `file_read` | `Read`, `Glob`, `Grep` | | `read_file`, `read_many_files`, `list_directory`, `glob`, `grep_search` | `read`, `glob`, `grep` |
+| `web` | `WebFetch`, `WebSearch` | | `web_fetch` (the URLs in its prompt), `google_web_search` | `webfetch`, `websearch` |
+| `mcp` | `mcp__<server>__<tool>` | `mcp__<server>__<tool>` | `mcp_<server>_<tool>` | |
+| `other` | every other tool | every other tool | every other tool | every other tool, those of MCP servers and plugins included |
 
-A Codex `apply_patch` carries the patch as its `command`. It is no shell
-command: `paths` names every file the patch adds, updates, deletes or
+A Codex `apply_patch` carries the patch as its `command`, and an OpenCode
+`patch` as its `patchText`. It is no shell command: `paths` names every file the patch adds, updates, deletes or
 moves to, and detection reads each file with the lines the patch adds to
 it.
 

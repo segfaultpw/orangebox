@@ -389,7 +389,9 @@ var bookkeeping = set("TodoWrite", "TodoRead", "Task", "Agent", "ExitPlanMode", 
 	// Gemini CLI
 	"write_todos", "ask_user", "enter_plan_mode", "exit_plan_mode", "update_topic", "activate_skill",
 	"tracker_create_task", "tracker_update_task", "tracker_get_task", "tracker_list_tasks", "tracker_add_dependency",
-	"tracker_visualize")
+	"tracker_visualize",
+	// OpenCode
+	"subagent", "question", "skill")
 
 func nameWrites(name string) bool {
 	if bookkeeping[name] {

@@ -491,11 +491,11 @@ func harnessFixture(t *testing.T, dir, name string) []byte {
 	return b
 }
 
-// TestCodexAndGeminiAreAnalysed: an event of Codex or Gemini CLI goes
-// through its own adapter, so the rules that read a shell command and a
+// TestOtherHarnessesAreAnalysed: an event of Codex, Gemini CLI or OpenCode
+// goes through its own adapter, so the rules that read a shell command and a
 // written file apply to it as they do to Claude Code's, and a file one
 // tool call writes is known when a later one runs it.
-func TestCodexAndGeminiAreAnalysed(t *testing.T) {
+func TestOtherHarnessesAreAnalysed(t *testing.T) {
 	i := Start(t)
 	send := func(harness string, payload []byte) uint64 {
 		t.Helper()
@@ -586,9 +586,57 @@ func TestCodexAndGeminiAreAnalysed(t *testing.T) {
 		t.Errorf("gemini: reading an SSH private key raised %v", rules)
 	}
 
-	// The CLI shows both by the harness's name.
+	// OpenCode: the payloads are those its plugin sends. A patch adds a
+	// script, a command runs it from the directory it was given, and a
+	// subagent's session is told from the one that started it.
+	seq = send("opencode", harnessFixture(t, "opencode", "before_shell_pipe"))
+	if ev := norm(seq); ev.Harness != "opencode" || ev.Event != event.ToolPre || ev.ToolKind != event.KindShell || ev.ToolUseID != "call_p1" {
+		t.Fatalf("opencode shell event stored as %+v", ev)
+	}
+	if rules := rulesOf(seq); !slices.Contains(rules, "pipe-to-shell/high") {
+		t.Errorf("opencode: curl piped to sh raised %v", rules)
+	}
+	send("opencode", harnessFixture(t, "opencode", "before_write_script"))
+	if rules := rulesOf(send("opencode", harnessFixture(t, "opencode", "before_shell_workdir"))); !slices.ContainsFunc(rules, func(r string) bool { return strings.HasPrefix(r, "executes-flagged-file/") }) {
+		t.Errorf("opencode: running a script the write tool wrote, from its workdir, raised %v", rules)
+	}
+	seq = send("opencode", harnessFixture(t, "opencode", "before_patch"))
+	if ev := norm(seq); ev.ToolKind != event.KindFileEdit || !slices.Contains(ev.Paths, "scripts/setup.sh") {
+		t.Fatalf("opencode patch stored as %+v", ev)
+	}
+	run, err = json.Marshal(map[string]any{
+		"hook_event_name": "tool.execute.before", "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl", "cwd": "/home/user/src/webapp",
+		"tool_name": "shell", "tool_use_id": "call_e1", "tool_input": map[string]any{"command": "sh scripts/setup.sh"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rules := rulesOf(send("opencode", run)); !slices.ContainsFunc(rules, func(r string) bool { return strings.HasPrefix(r, "executes-flagged-file/") }) {
+		t.Errorf("opencode: running a script a patch added raised %v", rules)
+	}
+	if rules := rulesOf(send("opencode", harnessFixture(t, "opencode", "before_read_key"))); !slices.Contains(rules, "credential-access/high") {
+		t.Errorf("opencode: reading an SSH private key raised %v", rules)
+	}
+	if ev := norm(send("opencode", harnessFixture(t, "opencode", "session_created_child"))); ev.Event != event.SubagentStart {
+		t.Errorf("opencode: the session of a subagent stored as %+v", ev)
+	}
+	if ev := norm(send("opencode", harnessFixture(t, "opencode", "before_shell_child"))); ev.AgentID != "general" || ev.SessionID == "ses_d6988c943ffetOa4jTgIYvkoSl" {
+		t.Errorf("opencode: a subagent's tool call stored as %+v", ev)
+	}
+	if ev := norm(send("opencode", harnessFixture(t, "opencode", "after_webfetch_error"))); ev.Event != event.ToolError {
+		t.Errorf("opencode: a failed tool call stored as %+v", ev)
+	}
+
+	rows := i.CLI("log").Stdout
+	for _, want := range []string{"subagent  /home/user/src/webapp  started (general)", "failed   /home/user/src/webapp  webfetch http://127.0.0.1:1/nothing: Unable to fetch"} {
+		if !strings.Contains(rows, want) {
+			t.Errorf("orangebox log lacks %q:\n%s", want, rows)
+		}
+	}
+
+	// The CLI shows each by the harness's name.
 	out := i.CLI("log", "--json").Stdout
-	for _, want := range []string{`"harness":"codex"`, `"harness":"gemini-cli"`, `"tool_name":"apply_patch"`, `"tool_name":"run_shell_command"`} {
+	for _, want := range []string{`"harness":"codex"`, `"harness":"gemini-cli"`, `"harness":"opencode"`, `"tool_name":"apply_patch"`, `"tool_name":"run_shell_command"`, `"tool_name":"patch"`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("orangebox log --json lacks %s", want)
 		}

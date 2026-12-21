@@ -1,0 +1,14 @@
+{
+  "hook_event_name": "tool.execute.after",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp",
+  "tool_name": "webfetch",
+  "tool_use_id": "call_5m",
+  "tool_input": {
+    "url": "http://127.0.0.1:1/nothing",
+    "format": "text"
+  },
+  "agent": "build",
+  "status": "error",
+  "error": "Unable to fetch http://127.0.0.1:1/nothing"
+}

@@ -1,0 +1,11 @@
+{
+  "hook_event_name": "tool.execute.before",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp",
+  "tool_name": "websearch",
+  "tool_use_id": "call_p8",
+  "tool_input": {
+    "query": "go json streaming decoder"
+  },
+  "agent": "build"
+}

@@ -1,0 +1,5 @@
+{
+  "hook_event_name": "session.something.new",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp"
+}

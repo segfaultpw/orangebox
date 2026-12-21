@@ -1,0 +1,13 @@
+{
+  "hook_event_name": "tool.execute.before",
+  "session_id": "ses_d6988c71fffeztUmu8R0g4jRx4",
+  "cwd": "/home/user/src/webapp",
+  "parent_session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "tool_name": "shell",
+  "tool_use_id": "call_0s",
+  "tool_input": {
+    "command": "echo from-subagent"
+  },
+  "agent": "general",
+  "agent_id": "general"
+}

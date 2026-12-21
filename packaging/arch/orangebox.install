@@ -1,10 +1,10 @@
 post_install() {
   echo 'Run "sudo orangebox init" to finish setup.'
-  echo 'To record Codex and Gemini CLI as well: sudo orangebox harness install'
+  echo 'To record Codex, Gemini CLI and OpenCode as well: sudo orangebox harness install'
 }
 
-# The hooks orangebox added to the system-wide files of Codex and Gemini
-# CLI are no files of this package. Left behind, they would run a program
+# The hooks orangebox added to the system-wide files of Codex, Gemini CLI
+# and OpenCode are no files of this package. Left behind, they would run a program
 # that is gone on every event.
 pre_remove() {
   /usr/bin/orangebox harness remove || true
@@ -19,6 +19,9 @@ until you restart it:
 and, in each desktop session that runs the notifier:
   systemctl --user daemon-reload
   systemctl --user restart orangebox-notify.service
+If Codex, Gemini CLI or OpenCode are recorded, bring what orangebox wrote
+for them up to date:
+  sudo orangebox harness install
 MSG
 }
 

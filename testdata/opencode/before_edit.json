@@ -1,0 +1,13 @@
+{
+  "hook_event_name": "tool.execute.before",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp",
+  "tool_name": "edit",
+  "tool_use_id": "call_2m",
+  "tool_input": {
+    "path": "scripts/x.sh",
+    "oldString": "echo x",
+    "newString": "echo y"
+  },
+  "agent": "build"
+}

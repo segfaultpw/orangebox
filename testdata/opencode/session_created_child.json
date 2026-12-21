@@ -1,0 +1,8 @@
+{
+  "hook_event_name": "session.created",
+  "session_id": "ses_d6988c71fffeztUmu8R0g4jRx4",
+  "cwd": "/home/user/src/webapp",
+  "parent_session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "agent_type": "general",
+  "title": "sub task"
+}

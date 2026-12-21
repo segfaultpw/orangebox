@@ -56,11 +56,11 @@ func noHome(t *testing.T) {
 }
 
 func TestTheHarnesses(t *testing.T) {
-	if got := Names(); !reflect.DeepEqual(got, []string{"claude-code", "codex", "gemini-cli"}) {
+	if got := Names(); !reflect.DeepEqual(got, []string{"claude-code", "codex", "gemini-cli", "opencode"}) {
 		t.Fatalf("names %q", got)
 	}
 	for _, h := range All() {
-		if len(h.Events) == 0 || !filepath.IsAbs(h.File) || h.Program == "" || h.Title == "" || h.timeout == 0 {
+		if len(h.Events) == 0 || !filepath.IsAbs(h.File) || h.Program == "" || h.Title == "" || (h.timeout == 0 && h.own == nil) {
 			t.Errorf("%s is incomplete: %+v", h.Name, h)
 		}
 		if got := h.Command("/usr/bin/orangebox"); got != "/usr/bin/orangebox hook --harness "+h.Name || !IsRecorder(got) {

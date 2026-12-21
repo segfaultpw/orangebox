@@ -364,6 +364,13 @@ Other harnesses:
   running.
 - Gemini CLI's `web_fetch` takes a prompt; the URLs are read out of its
   text, at most 64 of them.
+- OpenCode's `execute` tool runs a JavaScript program that calls tools
+  and makes HTTP requests. Its text is scanned for indicators like any
+  other string; it is not read as a shell command, and a URL it builds at
+  run time is not seen.
+- OpenCode names the tools of MCP servers and plugins as it likes, so
+  they are read like any tool of unknown shape: for a shell command and a
+  file among their inputs.
 
 Stopping the recorder:
 

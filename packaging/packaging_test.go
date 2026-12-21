@@ -769,6 +769,7 @@ func TestArchInstallScriptSaysWhatIsLeft(t *testing.T) {
 		"sudo systemctl daemon-reload",
 		"sudo systemctl restart orangeboxd.service",
 		"systemctl --user restart orangebox-notify.service",
+		"sudo orangebox harness install",
 	} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("post_upgrade does not say %q:\n%s", want, out)

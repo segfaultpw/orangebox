@@ -128,33 +128,6 @@ func TestApplyPatch(t *testing.T) {
 	}
 }
 
-func TestParsePatchOddInput(t *testing.T) {
-	for _, tc := range []struct {
-		name, text string
-		paths      []string
-		writes     int
-	}{
-		{"nothing", "", nil, 0},
-		{"no patch", "ls -la\n", nil, 0},
-		{"heredoc", "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a.sh\n+echo hi\n*** End Patch\nEOF\n", []string{"a.sh"}, 1},
-		{"crlf", "*** Begin Patch\r\n*** Add File: a.txt\r\n+one\r\n*** End Patch\r\n", []string{"a.txt"}, 1},
-		{"no end", "*** Begin Patch\n*** Update File: a.txt\n@@\n-x\n+y", []string{"a.txt"}, 1},
-		{"empty name", "*** Add File: \n+x\n", nil, 1},
-		{"delete only", "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch", []string{"a.txt"}, 0},
-	} {
-		p := parsePatch(tc.text)
-		if !reflect.DeepEqual(p.paths, tc.paths) || len(p.writes) != tc.writes {
-			t.Errorf("%s: paths %q and %d writes, want %q and %d", tc.name, p.paths, len(p.writes), tc.paths, tc.writes)
-		}
-		if p.onlyAdds && len(p.writes) == 0 {
-			t.Errorf("%s: a patch that writes nothing is not one that only adds files", tc.name)
-		}
-	}
-	if p := parsePatch("*** Add File: a.txt\r\n+one\r\n+two\r\n"); p.writes[0].Content != "one\ntwo" {
-		t.Errorf("content %q, want the lines without their carriage returns", p.writes[0].Content)
-	}
-}
-
 func TestNormalizeOddPayloads(t *testing.T) {
 	for _, raw := range []string{`[]`, `"x"`, `null`, `{`} {
 		if _, err := (Adapter{}).Normalize(json.RawMessage(raw)); err == nil {

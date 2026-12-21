@@ -28,6 +28,7 @@ import (
 	_ "github.com/segfaultpw/orangebox/internal/adapter/claudecode"
 	_ "github.com/segfaultpw/orangebox/internal/adapter/codex"
 	_ "github.com/segfaultpw/orangebox/internal/adapter/gemini"
+	_ "github.com/segfaultpw/orangebox/internal/adapter/opencode"
 	"github.com/segfaultpw/orangebox/internal/config"
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"

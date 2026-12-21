@@ -1,0 +1,14 @@
+{
+  "hook_event_name": "tool.execute.after",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp",
+  "tool_name": "write",
+  "tool_use_id": "call_1m",
+  "tool_input": {
+    "path": "scripts/x.sh",
+    "content": "#!/bin/sh\necho x\n"
+  },
+  "agent": "build",
+  "status": "completed",
+  "tool_response": "Created file successfully: scripts/x.sh"
+}

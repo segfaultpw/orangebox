@@ -1,0 +1,11 @@
+{
+  "hook_event_name": "tool.execute.before",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp",
+  "tool_name": "patch",
+  "tool_use_id": "call_p5",
+  "tool_input": {
+    "patchText": "*** Begin Patch\n*** Add File: notes/todo.md\n+# To do\n+- write tests\n*** End Patch"
+  },
+  "agent": "build"
+}

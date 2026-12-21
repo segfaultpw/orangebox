@@ -104,12 +104,12 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 	case e.ToolName == "apply_patch":
 		// The patch arrives as the tool's command. It is no shell command,
 		// so it is read as the files it writes and never as Command.
-		p := parsePatch(adapter.Str(in, "command"))
+		p := adapter.ParsePatch(adapter.Str(in, "command"))
 		e.ToolKind = event.KindFileEdit
-		if p.onlyAdds {
+		if p.OnlyAdds {
 			e.ToolKind = event.KindFileWrite
 		}
-		e.Paths, e.Writes, e.Content = p.paths, p.writes, p.content()
+		e.Paths, e.Writes, e.Content = p.Paths, p.Writes, p.Content()
 	case strings.HasPrefix(e.ToolName, "mcp__"):
 		e.ToolKind = event.KindMCP
 		cmdKey = adapter.GenericTool(&e, in)
@@ -119,91 +119,4 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 	}
 	adapter.MarkCut(&e, top, cmdKey)
 	return e, nil
-}
-
-// patch is what an apply_patch envelope says it does.
-type patch struct {
-	// paths are every file the patch names: added, updated, deleted, and
-	// the new name of a moved one.
-	paths  []string
-	writes []event.FileWrite
-	// onlyAdds says every file the patch gives text for is a new file.
-	onlyAdds bool
-}
-
-func (p patch) content() string {
-	texts := make([]string, 0, len(p.writes))
-	for _, w := range p.writes {
-		texts = append(texts, w.Content)
-	}
-	return strings.Join(texts, "\n")
-}
-
-// The lines that open a section of a patch, see
-// codex-rs/apply-patch/apply_patch_tool_instructions.md.
-const (
-	addFile    = "*** Add File: "
-	updateFile = "*** Update File: "
-	deleteFile = "*** Delete File: "
-	moveTo     = "*** Move to: "
-)
-
-// parsePatch reads a patch for the files it writes and the text it puts
-// in each: the whole of an added file, and the added lines of an updated
-// one. The text of a file that is moved belongs to its new name. Text that
-// is no patch gives nothing, and what precedes the first file section is
-// skipped, so a patch wrapped in a shell heredoc is read as well.
-func parsePatch(text string) patch {
-	p := patch{onlyAdds: true}
-	var cur *event.FileWrite
-	var body strings.Builder
-	flush := func() {
-		if cur != nil {
-			cur.Content = body.String()
-			p.writes = append(p.writes, *cur)
-		}
-		cur = nil
-		body.Reset()
-	}
-	for line := range strings.SplitSeq(text, "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		switch {
-		case strings.HasPrefix(line, addFile):
-			flush()
-			name := strings.TrimSpace(line[len(addFile):])
-			p.paths = adapter.AppendNonEmpty(p.paths, name)
-			cur = &event.FileWrite{Path: name}
-		case strings.HasPrefix(line, updateFile):
-			flush()
-			name := strings.TrimSpace(line[len(updateFile):])
-			p.paths = adapter.AppendNonEmpty(p.paths, name)
-			cur = &event.FileWrite{Path: name, Edit: true}
-			p.onlyAdds = false
-		case strings.HasPrefix(line, deleteFile):
-			flush()
-			p.paths = adapter.AppendNonEmpty(p.paths, strings.TrimSpace(line[len(deleteFile):]))
-			p.onlyAdds = false
-		case strings.HasPrefix(line, moveTo):
-			name := strings.TrimSpace(line[len(moveTo):])
-			p.paths = adapter.AppendNonEmpty(p.paths, name)
-			if cur != nil && name != "" {
-				cur.Path = name
-			}
-		case strings.HasPrefix(line, "*** "):
-			// Begin Patch, End Patch and End of File open no file.
-			if strings.HasPrefix(line, "*** End Patch") {
-				flush()
-			}
-		case cur != nil && strings.HasPrefix(line, "+"):
-			if body.Len() > 0 {
-				body.WriteByte('\n')
-			}
-			body.WriteString(line[1:])
-		}
-	}
-	flush()
-	if len(p.writes) == 0 {
-		p.onlyAdds = false
-	}
-	return p
 }

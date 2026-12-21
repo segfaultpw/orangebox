@@ -1,0 +1,13 @@
+{
+  "hook_event_name": "tool.execute.before",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp",
+  "tool_name": "github_create_issue",
+  "tool_use_id": "call_p9",
+  "tool_input": {
+    "repo": "acme/webapp",
+    "title": "Flaky test",
+    "body": "The handler test fails one run in ten."
+  },
+  "agent": "build"
+}

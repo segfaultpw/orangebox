@@ -1,0 +1,11 @@
+{
+  "hook_event_name": "tool.execute.before",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp",
+  "tool_name": "execute",
+  "tool_use_id": "call_6m",
+  "tool_input": {
+    "code": "return Object.keys(tools)"
+  },
+  "agent": "build"
+}

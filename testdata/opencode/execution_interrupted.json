@@ -1,0 +1,6 @@
+{
+  "hook_event_name": "session.execution.interrupted",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp",
+  "reason": "user"
+}

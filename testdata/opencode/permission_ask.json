@@ -1,0 +1,11 @@
+{
+  "hook_event_name": "permission.evaluate",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp",
+  "tool_name": "shell",
+  "tool_use_id": "call_p11",
+  "effect": "ask",
+  "resources": [
+    "rm -rf build"
+  ]
+}

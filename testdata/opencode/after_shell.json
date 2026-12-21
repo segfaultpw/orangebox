@@ -1,0 +1,18 @@
+{
+  "hook_event_name": "tool.execute.after",
+  "session_id": "ses_d6988c943ffetOa4jTgIYvkoSl",
+  "cwd": "/home/user/src/webapp",
+  "tool_name": "shell",
+  "tool_use_id": "call_0m",
+  "tool_input": {
+    "command": "echo hello > a.txt && cat a.txt",
+    "workdir": "/home/user/src/webapp"
+  },
+  "agent": "build",
+  "status": "completed",
+  "tool_response": {
+    "exitCode": 0,
+    "wallTimeSeconds": 0.001,
+    "output": "hello\n"
+  }
+}

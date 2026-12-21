@@ -341,8 +341,9 @@ func oversightReadSeverity(s sensitive) Severity {
 }
 
 // settingsLike reports a harness settings file: .claude/settings*.json,
-// ~/.claude.json, the Codex and Gemini CLI files that hold hooks, or
-// anything under /etc/claude-code, /etc/codex or /etc/gemini-cli.
+// ~/.claude.json, the Codex, Gemini CLI and OpenCode files that hold hooks
+// or plugins, or anything under /etc/claude-code, /etc/codex,
+// /etc/gemini-cli or /etc/opencode.
 func settingsLike(p string) bool {
 	p = strings.TrimPrefix(strings.TrimSpace(p), "file://")
 	if p == "" || len(p) > maxPathLen {
@@ -352,7 +353,7 @@ func settingsLike(p string) bool {
 	if c == "~/.claude.json" {
 		return true
 	}
-	for _, dir := range []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli"} {
+	for _, dir := range []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/opencode"} {
 		if _, ok := under(c, dir); ok {
 			return true
 		}

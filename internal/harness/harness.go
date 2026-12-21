@@ -4,7 +4,8 @@
 // Claude Code reads a directory of drop-ins, so the package ships its file.
 // Codex and Gemini CLI read one file each, which may hold an
 // administrator's own settings: orangebox adds its hooks to that file and
-// takes only its own out again.
+// takes only its own out again. OpenCode loads plugins and runs no hook
+// commands: orangebox writes its plugin, see opencode.go.
 package harness
 
 import (
@@ -21,6 +22,7 @@ import (
 	"github.com/segfaultpw/orangebox/internal/adapter/claudecode"
 	"github.com/segfaultpw/orangebox/internal/adapter/codex"
 	"github.com/segfaultpw/orangebox/internal/adapter/gemini"
+	"github.com/segfaultpw/orangebox/internal/adapter/opencode"
 )
 
 // DefaultBin is where the package installs the hook client.
@@ -61,6 +63,17 @@ type Harness struct {
 	// require sets what the harness needs outside File, and returns a note
 	// on what it did.
 	require func(root string) (string, error)
+	// own, when set, replaces all of the above: the harness is not
+	// registered by hook commands in a settings file.
+	own *ownWay
+}
+
+// ownWay is how a harness that takes no hook commands is read, installed
+// and removed.
+type ownWay struct {
+	state   func(h Harness, root string) (State, error)
+	install func(h Harness, root, bin string) ([]string, error)
+	remove  func(h Harness, root string) (bool, error)
 }
 
 // All returns the supported harnesses.
@@ -82,6 +95,12 @@ func All() []Harness {
 			File:   "/etc/gemini-cli/settings.json",
 			Events: gemini.HookEvents(), timeout: 2000, matcher: "*", named: true,
 			settings: geminiSettings, problems: geminiProblems,
+		},
+		{
+			Name: opencode.Name, Title: "OpenCode", Program: "opencode",
+			File:   opencodePluginFile,
+			Events: opencode.HookEvents(),
+			own:    &ownWay{state: opencodeState, install: opencodeInstall, remove: opencodeRemove},
 		},
 	}
 }
@@ -129,6 +148,9 @@ func (s State) OK() bool { return s.Exists && len(s.Missing) == 0 && len(s.Probl
 
 // State reads the file of h below root.
 func (h Harness) State(root string) (State, error) {
+	if h.own != nil {
+		return h.own.state(h, root)
+	}
 	doc, exists, err := load(h.Path(root))
 	if err != nil || !exists {
 		return State{}, err
@@ -158,6 +180,9 @@ func (h Harness) State(root string) (State, error) {
 func (h Harness) Install(root, bin string) ([]string, error) {
 	if h.Packaged {
 		return nil, fmt.Errorf("the hooks of %s come with the orangebox package, in %s", h.Title, h.File)
+	}
+	if h.own != nil {
+		return h.own.install(h, root, bin)
 	}
 	path := h.Path(root)
 	doc, exists, err := load(path)
@@ -217,6 +242,9 @@ func (h Harness) Install(root, bin string) ([]string, error) {
 func (h Harness) Remove(root string) (bool, error) {
 	if h.Packaged {
 		return false, fmt.Errorf("the hooks of %s come with the orangebox package, in %s; removing the package removes them", h.Title, h.File)
+	}
+	if h.own != nil {
+		return h.own.remove(h, root)
 	}
 	path := h.Path(root)
 	doc, exists, err := load(path)
