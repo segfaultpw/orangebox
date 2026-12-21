@@ -1,0 +1,175 @@
+#!/bin/sh
+# Installs orangebox on this Mac, records one event, verifies the log,
+# changes the key, restarts the daemon and uninstalls again, and stops at
+# the first step that does not go as it should.
+#
+# Run it from a checkout, as an administrator and not as root: it calls
+# sudo for the steps that need it. It refuses a Mac that already has an
+# orangebox log, unless given --on-existing-install, and leaves the state
+# directory and the daemon's account in place at the end, unless given
+# --remove-state (CI gives it).
+set -eu
+
+BIN=/opt/orangebox/bin
+STATE=/var/db/orangebox
+RUN=/opt/orangebox/run
+JOB=pw.segfault.orangeboxd
+ACCOUNT=_orangebox
+HOOKS="/Library/Application Support/ClaudeCode/managed-settings.d/50-orangebox.json"
+
+existing=no
+remove_state=no
+for arg in "$@"; do
+	case "$arg" in
+	--on-existing-install) existing=yes ;;
+	--remove-state) remove_state=yes ;;
+	*) echo "usage: $0 [--on-existing-install] [--remove-state]" >&2; exit 2 ;;
+	esac
+done
+
+step() { printf '== %s\n' "$*"; }
+fail() { printf 'FAILED: %s\n' "$*" >&2; exit 1; }
+
+[ "$(uname -s)" = Darwin ] || fail "this script is for macOS"
+[ "$(id -u)" != 0 ] || fail "run it as your own user; it calls sudo where it needs root"
+[ -f go.mod ] && [ -d packaging/macos ] || fail "run it from the top of an orangebox checkout"
+if [ "$existing" = no ] && sudo test -e "$STATE/seal.key"; then
+	fail "$STATE/seal.key exists: this Mac has an orangebox log. Uninstall first, or pass --on-existing-install to run over it"
+fi
+
+work=$(mktemp -d)
+keys="$work/keys"
+umask 077
+: > "$keys"
+
+# as_root runs orangebox as root, which may read the log whether or not this
+# session already holds the daemon's group.
+as_root() { sudo "$BIN/orangebox" "$@"; }
+
+# wait_for runs a command once a second until it succeeds, ten times.
+wait_for() {
+	n=0
+	until "$@" >/dev/null 2>&1; do
+		n=$((n + 1))
+		[ "$n" -lt 10 ] || return 1
+		sleep 1
+	done
+}
+
+# root_only fails unless the path belongs to root and neither its group nor
+# others may write to it.
+root_only() {
+	owner=$(stat -f %Su "$1") || fail "$1 is missing"
+	perm=$(stat -f %Lp "$1")
+	[ "$owner" = root ] || fail "$1 is owned by $owner, not by root"
+	case "$perm" in
+	*[2367]? | *[2367]) fail "$1 has mode $perm, which lets others than root write to it" ;;
+	esac
+}
+
+step "build"
+make build
+for b in orangebox orangeboxd; do
+	/usr/bin/codesign -dv "bin/$b" 2>&1 | grep -q 'flags=.*runtime' || fail "bin/$b is not signed with the hardened runtime"
+done
+
+step "install, twice"
+sudo make install
+sudo make install
+/usr/bin/dscl . -read "/Users/$ACCOUNT" UniqueID >/dev/null || fail "the account $ACCOUNT was not created"
+/usr/bin/dscl . -read "/Groups/$ACCOUNT" PrimaryGroupID >/dev/null || fail "the group $ACCOUNT was not created"
+
+step "owners and modes"
+for p in /opt/orangebox "$BIN" "$BIN/orangebox" "$BIN/orangeboxd" /etc/orangebox /etc/orangebox/config.toml \
+	"/Library/LaunchDaemons/$JOB.plist" /Library/LaunchAgents/pw.segfault.orangebox.notify.plist \
+	"/Library/Application Support/ClaudeCode" "$HOOKS" /etc/paths.d/orangebox; do
+	root_only "$p"
+done
+[ "$(stat -f '%Su:%Sg %Lp' "$STATE")" = "$ACCOUNT:$ACCOUNT 750" ] || fail "$STATE is $(stat -f '%Su:%Sg %Lp' "$STATE"), want $ACCOUNT:$ACCOUNT 750"
+[ "$(stat -f '%Su:%Sg %Lp' "$RUN")" = "$ACCOUNT:$ACCOUNT 755" ] || fail "$RUN is $(stat -f '%Su:%Sg %Lp' "$RUN"), want $ACCOUNT:$ACCOUNT 755"
+grep -q "$BIN/orangebox hook --harness claude-code" "$HOOKS" || fail "the Claude Code hooks do not run $BIN/orangebox"
+
+step "init"
+if [ "$existing" = no ]; then
+	as_root init > "$work/init.out" 2> "$work/init.err" || { cat "$work/init.out" "$work/init.err"; fail "orangebox init"; }
+	cat "$work/init.err"
+	grep -o 'obx1[-A-Z2-7]*' "$work/init.out" >> "$keys" || fail "init printed no key"
+	# The key is this script's alone: it is in a directory only you can
+	# read, and the log it belongs to is removed or abandoned at the end.
+else
+	echo "skipped: the install exists; verify below checks the hash chain only"
+fi
+
+step "the daemon runs as $ACCOUNT"
+wait_for test -S "$RUN/ingest.sock" || fail "$RUN/ingest.sock did not appear within 10 s; see /var/log/orangeboxd.log"
+pid=$(sudo /bin/launchctl print "system/$JOB" | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
+[ -n "$pid" ] || fail "launchd shows no pid for $JOB"
+[ "$(ps -o user= -p "$pid" | tr -d ' ')" = "$ACCOUNT" ] || fail "the daemon runs as $(ps -o user= -p "$pid"), not as $ACCOUNT"
+
+step "a hook event is recorded"
+out=$("$BIN/orangebox" hook --harness claude-code < testdata/claudecode/pretooluse_bash.json 2>&1) || fail "the hook exited $?"
+[ -z "$out" ] || fail "the hook printed: $out"
+wait_for sh -c "sudo '$BIN/orangebox' log --json | grep -q '\"tool_pre\"'" || fail "the event is not in the log"
+
+step "status"
+as_root status > "$work/status.out" 2>&1 || true
+cat "$work/status.out"
+if grep '^FAIL' "$work/status.out" | grep -v '^FAIL  notifier' | grep -q .; then
+	fail "status has a failing line other than the notifier's"
+fi
+if "$BIN/orangebox" log >/dev/null 2>&1; then
+	echo "note: $USER can read the log in this session already"
+else
+	echo "note: $USER cannot read the log in this session yet (the group takes effect at the next login)"
+fi
+
+verify() {
+	if [ -s "$keys" ]; then
+		as_root verify --key-file "$keys"
+	else
+		as_root verify --no-key
+	fi
+}
+
+step "verify"
+verify || fail "verify exited $?"
+
+if [ -s "$keys" ]; then
+	step "rekey"
+	as_root rekey > "$work/rekey.out" 2> "$work/rekey.err" || { cat "$work/rekey.out" "$work/rekey.err"; fail "orangebox rekey"; }
+	grep -o 'obx1[-A-Z2-7]*' "$work/rekey.out" >> "$keys" || fail "rekey printed no key"
+	verify || fail "verify with both keys exited $?"
+fi
+
+step "restart"
+sudo /bin/launchctl kickstart -k "system/$JOB"
+wait_for sh -c "sudo '$BIN/orangebox' status | grep -q '^ok    daemon'" || fail "the daemon did not come back within 10 s"
+code=0
+verify > "$work/verify.out" 2>&1 || code=$?
+cat "$work/verify.out"
+{ [ "$code" = 0 ] || [ "$code" = 2 ]; } || fail "verify after the restart exited $code"
+! grep -q FAILED "$work/verify.out" || fail "verify after the restart reports a failure"
+
+if [ "$existing" = yes ]; then
+	echo "== done; the existing install was left in place"
+	exit 0
+fi
+
+step "uninstall"
+sudo make uninstall
+for p in "$BIN/orangebox" "$BIN/orangeboxd" "/Library/LaunchDaemons/$JOB.plist" \
+	/Library/LaunchAgents/pw.segfault.orangebox.notify.plist "$HOOKS" /etc/paths.d/orangebox /etc/orangebox/config.toml; do
+	[ ! -e "$p" ] || fail "$p is left after uninstall"
+done
+! sudo /bin/launchctl print "system/$JOB" >/dev/null 2>&1 || fail "launchd still holds $JOB"
+sudo test -e "$STATE/seal.key" || fail "uninstall removed the log"
+
+if [ "$remove_state" = yes ]; then
+	step "remove the state directory and the account"
+	sudo rm -rf "$STATE"
+	sudo /usr/bin/dscl . -delete "/Users/$ACCOUNT"
+	sudo /usr/bin/dscl . -delete "/Groups/$ACCOUNT"
+else
+	echo "left in place: $STATE (the log of this run and its key state) and the account $ACCOUNT"
+fi
+echo "== all steps passed"
