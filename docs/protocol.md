@@ -287,24 +287,42 @@ entry's `norm`. Fields that do not apply are left out.
 | `cwd` | The working directory the harness reports. |
 | `permission_mode` | The harness's permission mode at the time, such as `default` or `auto`. |
 
-Values of `event`:
+Values of `event`, and the hook of each harness with an adapter (`claude-code`,
+`codex`, `gemini-cli`) that gives it:
 
-| Value | Claude Code hook |
-|---|---|
-| `session_start` | `SessionStart` |
-| `session_end` | `SessionEnd` |
-| `prompt` | `UserPromptSubmit` |
-| `tool_pre` | `PreToolUse`, and `PreSkillShellCommand`, the command a skill injects while it loads; the entry's `raw` keeps the event's own name |
-| `tool_post` | `PostToolUse` |
-| `tool_error` | `PostToolUseFailure` |
-| `permission_request` | `PermissionRequest` |
-| `permission_denied` | `PermissionDenied` |
-| `subagent_start` | `SubagentStart` |
-| `subagent_stop` | `SubagentStop` |
-| `config_change` | `ConfigChange` |
-| `stop` | `Stop` |
-| `compact` | `PreCompact` |
-| `other` | anything else, and every event of a harness without an adapter |
+| Value | Claude Code | Codex | Gemini CLI |
+|---|---|---|---|
+| `session_start` | `SessionStart` | `SessionStart` | `SessionStart` |
+| `session_end` | `SessionEnd` | `SessionEnd` | `SessionEnd` |
+| `prompt` | `UserPromptSubmit` | `UserPromptSubmit` | `BeforeAgent` |
+| `tool_pre` | `PreToolUse`, and `PreSkillShellCommand`, the command a skill injects while it loads; the entry's `raw` keeps the event's own name | `PreToolUse` | `BeforeTool` |
+| `tool_post` | `PostToolUse` | `PostToolUse` | `AfterTool` |
+| `tool_error` | `PostToolUseFailure` | | |
+| `permission_request` | `PermissionRequest` | `PermissionRequest` | `Notification` |
+| `permission_denied` | `PermissionDenied` | | |
+| `subagent_start` | `SubagentStart` | `SubagentStart` | |
+| `subagent_stop` | `SubagentStop` | `SubagentStop` | |
+| `config_change` | `ConfigChange` | | |
+| `stop` | `Stop` | `Stop` | `AfterAgent` |
+| `compact` | `PreCompact` | `PreCompact` | `PreCompress` |
+| `other` | anything else, and every event of a harness without an adapter | | |
+
+How each harness's tools map to `tool_kind`:
+
+| Kind | Claude Code | Codex | Gemini CLI |
+|---|---|---|---|
+| `shell` | `Bash`, `PowerShell` | `Bash` | `run_shell_command`; `cwd` is the `dir_path` the command is given |
+| `file_write` | `Write`, `NotebookEdit` | `apply_patch` that only adds files | `write_file` |
+| `file_edit` | `Edit`, `MultiEdit` | any other `apply_patch` | `replace` |
+| `file_read` | `Read`, `Glob`, `Grep` | | `read_file`, `read_many_files`, `list_directory`, `glob`, `grep_search` |
+| `web` | `WebFetch`, `WebSearch` | | `web_fetch` (the URLs in its prompt), `google_web_search` |
+| `mcp` | `mcp__<server>__<tool>` | `mcp__<server>__<tool>` | `mcp_<server>_<tool>` |
+| `other` | every other tool | every other tool | every other tool |
+
+A Codex `apply_patch` carries the patch as its `command`. It is no shell
+command: `paths` names every file the patch adds, updates, deletes or
+moves to, and detection reads each file with the lines the patch adds to
+it.
 
 Values of `tool_kind`: `shell`, `file_write`, `file_edit`, `file_read`,
 `web`, `mcp` and `other`.
@@ -340,7 +358,10 @@ it as `other`; a missing or unknown field yields an event with what could
 be read. `Trim` cuts oversized values before the payload is stored and
 returns the payload itself when nothing is over a cap. The adapter
 registers itself with `event.Register` in an `init` function, and the
-daemon package imports it. `internal/adapter/claudecode` is the reference.
+daemon package imports it. `internal/adapter/claudecode` is the reference,
+`internal/adapter` holds what the adapters share, and `internal/harness`
+says where a harness reads its system-wide hooks from, for
+`orangebox harness install` and `orangebox status`.
 
 ## Log entries
 

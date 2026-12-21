@@ -41,6 +41,9 @@ with root cannot be detected. If you lose it, run "sudo orangebox rekey".
 const initNextSteps = `
 Log out and back in so your user picks up the "orangebox" group, then run:
   orangebox status
+Claude Code is recorded from its next session on. To record Codex and
+Gemini CLI as well, run:
+  sudo orangebox harness install
 `
 
 // keyBlock shows the root key k of the chain with ordinal chain.

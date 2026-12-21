@@ -1736,7 +1736,7 @@ func holdsCredential(p string) (string, bool) {
 
 // oversightAnchors are the directories whose contents the oversight rules
 // watch, in canonical form.
-var oversightAnchors = []string{"/etc/claude-code", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox", "~/.claude"}
+var oversightAnchors = []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox", "~/.claude"}
 
 // holdsOversight reports a path whose deletion, move or recursive change
 // reaches a watched oversight directory: the directory itself or one of

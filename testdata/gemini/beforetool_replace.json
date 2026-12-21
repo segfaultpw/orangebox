@@ -1,0 +1,14 @@
+{
+  "session_id": "b7e1c2d4-5a6f-4b8c-9d0e-1f2a3b4c5d6e",
+  "transcript_path": "/home/user/.gemini/tmp/webapp/chats/session-2026-12-20T10-00-b7e1c2d4.json",
+  "cwd": "/home/user/src/webapp",
+  "timestamp": "2026-12-20T10:00:00.000Z",
+  "hook_event_name": "BeforeTool",
+  "tool_name": "replace",
+  "tool_input": {
+    "file_path": "/home/user/src/webapp/src/handler.go",
+    "instruction": "Log the new message",
+    "old_string": "log.Println(\"old\")",
+    "new_string": "log.Println(\"new\")"
+  }
+}

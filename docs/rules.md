@@ -354,6 +354,17 @@ Size:
   treated as partly known: running it later is at least medium. See
   [protocol.md](protocol.md#reduced-copies).
 
+Other harnesses:
+
+- A Codex `apply_patch` that updates a file is read as the lines it adds.
+  The lines it removes are not applied to what is known of the file, so a
+  script made harmless by a later patch still counts as it was written.
+- Codex's hosted tools, such as web search, fire no hook and are not
+  recorded, and neither is text written to a command that is already
+  running.
+- Gemini CLI's `web_fetch` takes a prompt; the URLs are read out of its
+  text, at most 64 of them.
+
 Stopping the recorder:
 
 - `oversight-tamper` knows `systemctl stop`, `restart`, `disable` and

@@ -1,0 +1,18 @@
+{
+  "session_id": "019b2f6e-8a41-7c52-9d3e-5f0a1b2c3d4e",
+  "transcript_path": "/home/user/.codex/sessions/2026/12/20/rollout-2026-12-20T10-00-00-019b2f6e-8a41-7c52-9d3e-5f0a1b2c3d4e.jsonl",
+  "cwd": "/home/user/src/webapp",
+  "model": "gpt-5.2-codex",
+  "hook_event_name": "PostToolUse",
+  "permission_mode": "default",
+  "turn_id": "019b2f6e-9c10-7d33-8e21-0a1b2c3d4e5f",
+  "tool_name": "Bash",
+  "tool_use_id": "call_Vq3nT8sKx2LmPz7RbYc4WdEh",
+  "tool_input": {
+    "command": "npm test"
+  },
+  "tool_response": {
+    "output": "PASS\n",
+    "exit_code": 0
+  }
+}

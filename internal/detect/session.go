@@ -843,7 +843,14 @@ func (w *walk) event(ev event.Event) {
 	}
 	switch ev.ToolKind {
 	case event.KindFileWrite, event.KindFileEdit:
-		w.fileTool(ev, ev.ToolKind == event.KindFileEdit || ev.ToolName == "NotebookEdit")
+		for _, fw := range ev.Writes {
+			one := ev
+			one.Paths, one.Content, one.Strings = []string{fw.Path}, fw.Content, nil
+			w.fileTool(one, fw.Edit)
+		}
+		if len(ev.Writes) == 0 {
+			w.fileTool(ev, ev.ToolKind == event.KindFileEdit || ev.ToolName == "NotebookEdit")
+		}
 	case event.KindShell:
 		w.command = ev.Command
 		w.shell(ev.Command)

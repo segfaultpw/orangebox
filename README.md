@@ -3,7 +3,7 @@
 A flight recorder for AI coding agents. An aircraft's flight recorder is not
 there to fly the plane; it keeps an account of what happened that nobody on
 board can edit afterwards. orangebox does the same for an agent such as
-Claude Code: every tool call the harness reports (the commands it runs,
+Claude Code, Codex or Gemini CLI: every tool call the harness reports (the commands it runs,
 the files it writes), every prompt and permission decision is written to a
 local, hash-chained log by a daemon running under its own system user. What
 the harness does not report is not there: what a program does once it has
@@ -36,7 +36,11 @@ orangebox registers a hook for these Claude Code events: `SessionStart`,
 and `PreCompact`. `PreSkillShellCommand` is the shell command a skill or a
 slash command runs while it loads (`` !`command` `` in its file): Claude
 Code fires no `PreToolUse` for those, so this event is their only record,
-and it is analysed like any other command. Each becomes an entry with:
+and it is analysed like any other command.
+
+Codex and Gemini CLI are recorded through their own hooks, see
+[Codex and Gemini CLI](#codex-and-gemini-cli). Each event becomes an entry
+with:
 
 - the time, from the daemon's clock, and the uid, gid and pid of the
   process that sent it;
@@ -172,6 +176,7 @@ Each line starts with `ok` or `FAIL`:
 | `daemon` | The intake socket accepts events. |
 | `log` | You can read the log directory. A failure here usually means you have not logged in again since `init`. |
 | `hooks` | The managed settings file runs `orangebox` on every hook event the recorder knows; a failure names the events that are not recorded. It reads the file only: it cannot tell whether Claude Code applies it (see [what can keep the hooks from running](docs/threat-model.md#what-can-keep-the-hooks-from-running)). |
+| `codex`, `gemini-cli` | Shown when the harness is recorded, or is installed and is not. The harness's system-wide file runs `orangebox` on every hook event the recorder registers, and no setting orangebox can read turns those hooks off. |
 | `notifier` | A desktop notifier is attached to the alert stream. |
 | `last entry` | The newest entry is at most three heartbeats old, so the daemon is writing. An entry time less than a second ahead of the clock reads as "just now". |
 | `chain` | The newest entries link up: "the newest 1,000 entries link up; run orangebox verify for the whole log", or for a shorter log "the last N entries link up". This is a quick check; `orangebox verify` checks everything. |
@@ -180,6 +185,47 @@ Each line starts with `ok` or `FAIL`:
 | `retention` | The `retention_days` setting, and the date of the oldest segment. |
 
 Start a new Claude Code session and its events appear in the log.
+
+### Codex and Gemini CLI
+
+Claude Code reads a directory of settings files, so its hooks come with
+the package. Codex and Gemini CLI each read one system-wide file, which
+may already hold an administrator's settings, so their hooks are added by
+a command, as root:
+
+```sh
+sudo orangebox harness install          # every harness found in PATH
+sudo orangebox harness install codex    # or by name: codex, gemini-cli
+orangebox harness list
+```
+
+`install` keeps what else the file holds, changes nothing when the hooks
+are already there, and refuses a file it cannot rewrite safely (one with
+comments in it, for instance). `sudo` resets `PATH`, so a harness that is
+installed in your home directory has to be named. `harness remove` takes
+the hooks out again, and removing the Arch package does that first.
+
+| Harness | Name | What install writes | Events |
+|---|---|---|---|
+| Codex | `codex` | `/etc/codex/hooks.json`, and `[features] hooks = true` in `/etc/codex/requirements.toml` | `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `SubagentStart`, `SubagentStop`, `Stop`, `PreCompact` |
+| Gemini CLI | `gemini-cli` | `/etc/gemini-cli/settings.json`, with `hooksConfig.enabled` set to `true` | `SessionStart`, `SessionEnd`, `BeforeAgent`, `AfterAgent`, `BeforeTool`, `AfterTool`, `Notification`, `PreCompress` |
+
+Their events are analysed like Claude Code's: a shell command by the same
+rules, a written file by its path and content, and a file one call writes
+is known when a later call runs it. A Codex `apply_patch` is read as the
+files it adds, changes, moves and deletes, each with its own text.
+
+`orangebox status` has a line for each of the two that is recorded, and
+fails for one whose program is in `PATH` while its hooks are not
+registered: an agent that runs unrecorded on a machine with a recorder is
+what the check is there to say.
+
+What these two do not give a recorder, and what can switch their hooks
+off, is in
+[the threat model](docs/threat-model.md#codex-and-gemini-cli). The adapters
+were written from the hook schemas of Codex 0.178 and the hook reference of
+Gemini CLI 0.73; another version may name a field differently, and an
+event the adapter cannot place is still stored, as `other`.
 
 ## Daily use
 
@@ -547,8 +593,9 @@ were lost and when.
 
 ## Adding a harness
 
-Claude Code is the first harness. Any program that can run a command for
-each event can send its events with `orangebox hook --harness <name>`, and
+Claude Code, Codex and Gemini CLI have adapters. Any other program that can
+run a command for each event can send its events with
+`orangebox hook --harness <name>`, and
 anything that can write to a Unix socket can speak the intake protocol
 directly. Events from a harness without an adapter are recorded and scanned
 for indicators; an adapter normalizes them for the full analysis. The

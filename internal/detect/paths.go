@@ -433,6 +433,8 @@ var treeCredentials = []struct{ dir, kind, what string }{
 	{".local/share/keyrings", "", "a keyring"},
 	{".local/share/kwalletd", "", "a keyring"},
 	{".claude/.credentials.json", "", "a token cache"},
+	{".codex/auth.json", "", "a token cache"},
+	{".gemini/oauth_creds.json", "", "a token cache"},
 	{".mozilla/firefox", "", "a browser profile"},
 	{".config/google-chrome", "", "a browser profile"},
 	{".config/chromium", "", "a browser profile"},
@@ -480,6 +482,12 @@ func classifyDotPath(rel string, a anchor) (sensitive, bool) {
 	// managed files that register the recorder.
 	if below, ok := under(rel, ".claude"); ok && strings.HasSuffix(below, ".json") && strings.IndexByte(below, '/') < 0 &&
 		(strings.HasPrefix(below, "settings") || below == "remote-settings.json") {
+		return oversight(kindSettings, "a harness settings file"), true
+	}
+	// Codex reads hooks, and the switch that turns them all off, from its
+	// config.toml and hooks.json; Gemini CLI reads from settings.json the
+	// list of hooks a user disables by name.
+	if rel == ".codex/config.toml" || rel == ".codex/hooks.json" || rel == ".gemini/settings.json" {
 		return oversight(kindSettings, "a harness settings file"), true
 	}
 	if _, ok := under(rel, ".git/hooks"); ok {
@@ -555,7 +563,7 @@ var systemRC = map[string]bool{
 	"/etc/zprofile": true, "/etc/environment": true,
 }
 
-var oversightTrees = []string{"/etc/claude-code", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox"}
+var oversightTrees = []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox"}
 
 // recorderPrograms are the hook client and the daemon where the package
 // and make install put them. Moving the first away leaves hooks that find
@@ -646,6 +654,8 @@ var wellKnown = []string{
 	"/usr/lib/systemd/system/orangeboxd.service", "/etc/orangebox", "/etc/orangebox/config.toml",
 	"/etc/orangebox/rules.d", "/etc/claude-code", "/etc/claude-code/managed-settings.json",
 	"/etc/claude-code/managed-settings.d", "/etc/claude-code/managed-settings.d/50-orangebox.json",
+	"/etc/codex", "/etc/codex/hooks.json", "/etc/codex/requirements.toml", "/etc/gemini-cli",
+	"/etc/gemini-cli/settings.json", "~/.codex/config.toml", "~/.codex/hooks.json", "~/.gemini/settings.json",
 	"/var/lib/orangebox", "/var/lib/orangebox/seal.key", "/run/orangebox", "/run/orangebox/ingest.sock",
 	"/run/orangebox/alerts.sock",
 }

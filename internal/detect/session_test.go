@@ -238,6 +238,30 @@ func TestReducedCopyIsPartlyKnown(t *testing.T) {
 	}
 }
 
+// TestWritesOfOnePatch: a tool that writes several files in one call names
+// each with its own text. Every one of them is a file the agent wrote, and
+// the text of one is not taken for the text of another.
+func TestWritesOfOnePatch(t *testing.T) {
+	patch := in(sessEv(event.KindFileEdit, "apply_patch"), func(e *event.Event) {
+		e.Paths = []string{"README.md", "scripts/deploy.sh", "notes.txt"}
+		e.Writes = []event.FileWrite{
+			{Path: "README.md", Content: "# webapp"},
+			{Path: "scripts/deploy.sh", Content: flagged},
+			{Path: "notes.txt", Content: "remember the tests", Edit: true},
+		}
+		e.Content = "# webapp\n" + flagged + "\nremember the tests"
+	})
+	wantPairs(t, last(patch, shEv("bash scripts/deploy.sh")), sEF)
+	for _, f := range last(patch, shEv("bash README.md")) {
+		if f.Rule == "executes-flagged-file" {
+			t.Errorf("the first file of the patch was given the text of the second: %s", f.Message)
+		}
+	}
+	// Without Writes the event is read as one file, as before.
+	one := in(patch, func(e *event.Event) { e.Writes = nil; e.Paths = []string{"scripts/deploy.sh"}; e.Content = flagged })
+	wantPairs(t, last(one, shEv("bash scripts/deploy.sh")), sEF)
+}
+
 func TestEvictionBounds(t *testing.T) {
 	s := newSessions(2, 3)
 	run := func(seq uint64, sid, name string) []Finding {

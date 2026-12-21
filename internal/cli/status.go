@@ -64,7 +64,8 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	}
 	heartbeat := time.Duration(cfg.HeartbeatSeconds) * time.Second
 	logChecks := checkLog(dir, heartbeat, cfg.RetentionDays, time.Now())
-	checks := append([]check{checkDaemon(cfg.IngestSocket()), logChecks[0], checkHooks(cfg.ManagedSettingsPath)}, logChecks[1:]...)
+	checks := append([]check{checkDaemon(cfg.IngestSocket()), logChecks[0], checkHooks(cfg.ManagedSettingsPath)}, checkHarnesses()...)
+	checks = append(checks, logChecks[1:]...)
 	out := bufio.NewWriter(stdout)
 	code := 0
 	for _, ch := range checks {

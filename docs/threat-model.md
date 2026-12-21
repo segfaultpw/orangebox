@@ -273,6 +273,69 @@ cannot reach (the webhook); and after one, look at whether entries kept
 arriving from that session. A session that goes quiet after such a finding
 while the agent kept working is the sign.
 
+#### Codex and Gemini CLI
+
+The same holds for the other two harnesses, with their own details. Both
+were read at one version (Codex 0.178, Gemini CLI 0.73), from their source
+and the documentation they ship. Each was then run in a container without
+a network, with the files `orangebox harness install` writes: both loaded
+them and ran the hook for the start of the session, the prompt and the end
+of the session, and took a hook that prints nothing as a success. Neither
+was run against a model, so the tool events are as the schemas describe
+them and were not seen live; what follows is what the sources say.
+
+Codex:
+
+- **System hooks are managed.** Hooks in `/etc/codex/hooks.json` are
+  trusted without review and a user cannot disable them one by one.
+  Hooks as a whole are a feature that a `config.toml` or a `-c` flag turns
+  off, which is why install also requires `features.hooks = true` in
+  `/etc/codex/requirements.toml`. `orangebox status` fails when that
+  requirement is not there.
+- **Managed requirements from elsewhere.** Codex also takes requirements
+  from its cloud for a business account, and from MDM on macOS. How those
+  combine with the system file was not tested.
+- **Tools without hooks.** Codex's hooks cover the shell, `apply_patch`,
+  MCP tools and its other local tools. Its documentation lists what they
+  do not cover: hosted tools such as web search, and input written to a
+  command that is already running (`write_stdin`), which can be a whole
+  shell session typed into one recorded `bash`.
+- **A patch through the shell.** A patch that reaches `apply_patch` by way
+  of a shell command is recorded as that command, and as the patch when
+  Codex intercepts it.
+
+Gemini CLI:
+
+- **A user can disable a hook by name.** The system settings file wins
+  over a user's and a project's for single values, so `hooksConfig.enabled`
+  cannot be turned off below it. The list `hooksConfig.disabled` is the
+  union of all files, and a hook named there does not run: one line in
+  `~/.gemini/settings.json`, which the agent can write, or the `/hooks
+  disable` command, stops the recording. A write to that file raises
+  `oversight-tamper`, and `orangebox status` reads the file of the user
+  who runs it and fails when it names the recorder's hook. It does not
+  read a project's `.gemini/settings.json`.
+- **An untrusted folder runs no hooks.** Per its documentation, a session
+  in a folder the user did not trust runs none of the configured hooks,
+  the system's included. In the test above, a non-interactive run in an
+  untrusted folder refused to start at all.
+- **Another settings file.** `GEMINI_CLI_SYSTEM_SETTINGS_PATH` names the
+  system settings file. A session started with it set reads another file.
+- **Events not taken.** `BeforeModel`, `AfterModel` and
+  `BeforeToolSelection` fire for every request to the model and carry the
+  whole conversation; orangebox does not register on them, so what the
+  model answered is recorded only as the tool calls it made and the final
+  text of the turn is not recorded at all.
+- **`SessionEnd` is not waited for.** Gemini CLI does not wait for that
+  hook, so the last event of a session may be missing.
+- **Subagents.** Whether the tool calls of a subagent fire `BeforeTool`
+  was not tested, and the events carry no agent identifier.
+
+For both, `/etc/codex` and `/etc/gemini-cli` are watched like
+`/etc/claude-code`, and the files in the home directory that hold hooks or
+the switches for them (`~/.codex/config.toml`, `~/.codex/hooks.json`,
+`~/.gemini/settings.json`) like `~/.claude/settings.json`.
+
 ### A process that took over the daemon's account
 
 A bug in the daemon, or a mistake in the system's configuration, could give

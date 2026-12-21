@@ -405,6 +405,11 @@ func RunCLI(t *testing.T, stdin []byte, args ...string) CLIResult {
 	trackSources(t)
 	cmd := exec.CommandContext(context.Background(), OrangeboxBin, args...) //nolint:gosec // the binary TestMain built
 	cmd.Stdin = bytes.NewReader(stdin)
+	// status fails for a harness that is installed and not recorded, and
+	// finds one by its program in PATH. The tests must pass whatever the
+	// machine has installed, so the commands are given a PATH that holds
+	// nothing.
+	cmd.Env = append(os.Environ(), "PATH="+emptyPath(t))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
@@ -417,6 +422,24 @@ func RunCLI(t *testing.T, stdin []byte, args ...string) CLIResult {
 		t.Fatalf("run orangebox %v: %v", args, err)
 	}
 	return res
+}
+
+var (
+	emptyPathOnce sync.Once
+	emptyPathDir  string
+)
+
+// emptyPath is a directory with nothing in it, for the PATH of a command.
+func emptyPath(t *testing.T) string {
+	t.Helper()
+	emptyPathOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "orangebox-empty-path")
+		if err != nil {
+			t.Fatal(err)
+		}
+		emptyPathDir = dir
+	})
+	return emptyPathDir
 }
 
 // CLI runs an orangebox command on this instance's log and configuration.

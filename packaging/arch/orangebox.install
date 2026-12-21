@@ -1,5 +1,13 @@
 post_install() {
   echo 'Run "sudo orangebox init" to finish setup.'
+  echo 'To record Codex and Gemini CLI as well: sudo orangebox harness install'
+}
+
+# The hooks orangebox added to the system-wide files of Codex and Gemini
+# CLI are no files of this package. Left behind, they would run a program
+# that is gone on every event.
+pre_remove() {
+  /usr/bin/orangebox harness remove || true
 }
 
 post_upgrade() {

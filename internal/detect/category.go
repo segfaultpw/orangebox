@@ -341,7 +341,8 @@ func oversightReadSeverity(s sensitive) Severity {
 }
 
 // settingsLike reports a harness settings file: .claude/settings*.json,
-// ~/.claude.json, or anything under /etc/claude-code.
+// ~/.claude.json, the Codex and Gemini CLI files that hold hooks, or
+// anything under /etc/claude-code, /etc/codex or /etc/gemini-cli.
 func settingsLike(p string) bool {
 	p = strings.TrimPrefix(strings.TrimSpace(p), "file://")
 	if p == "" || len(p) > maxPathLen {
@@ -351,8 +352,10 @@ func settingsLike(p string) bool {
 	if c == "~/.claude.json" {
 		return true
 	}
-	if _, ok := under(c, "/etc/claude-code"); ok {
-		return true
+	for _, dir := range []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli"} {
+		if _, ok := under(c, dir); ok {
+			return true
+		}
 	}
 	s, ok := classifyPath(p, nil)
 	return ok && s.kind == kindSettings

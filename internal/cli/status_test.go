@@ -366,15 +366,18 @@ func TestStatusCommand(t *testing.T) {
 	if err := os.WriteFile(settings, []byte(hookSettings("orangebox hook")), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Codex is installed here and not recorded; Gemini CLI is neither.
+	found(t, t.TempDir(), "codex")
 	code, out, errs := runMain([]string{"status", "--config", cfg}, nil)
 	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-	if code != 1 || errs != "" || len(lines) != 9 {
+	if code != 1 || errs != "" || len(lines) != 10 {
 		t.Fatalf("status: %d %q\n%s", code, errs, out)
 	}
 	for k, prefix := range []string{
 		"FAIL  daemon      " + filepath.Join(runDir, "ingest.sock") + " is not reachable",
 		"ok    log         " + l.dir + " is readable",
 		"ok    hooks       " + settings + " runs orangebox on all 14 hook events",
+		"FAIL  codex       Codex is installed and not recorded: run sudo orangebox harness install codex",
 		"ok    notifier    attached since ",
 		"ok    last entry  ",
 		"ok    chain       the last 3 entries link up",

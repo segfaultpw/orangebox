@@ -81,6 +81,19 @@ type Event struct {
 	// Strings holds every string leaf of the tool input, in document order,
 	// for generic scanning.
 	Strings []string `json:"-"`
+	// Writes are the files of a tool that writes several in one call, such
+	// as a patch, each with its own text. Paths then names all of them and
+	// Content holds their texts together, for the rules that read one
+	// event; the correlation across events reads Writes.
+	Writes []FileWrite `json:"-"`
+}
+
+// FileWrite is one file a tool writes and the text it is given for it.
+// Edit says the text is added to or changed in the file, and is not the
+// whole of it.
+type FileWrite struct {
+	Path, Content string
+	Edit          bool
 }
 
 // Norm returns e as an entry's norm holds it: a command longer than max

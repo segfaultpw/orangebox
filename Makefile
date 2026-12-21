@@ -110,6 +110,7 @@ install:
 
 uninstall:
 	@echo "Stop and disable the units first: sudo systemctl disable --now $(SYSTEM_UNITS)"
+	@if [ -z "$(DESTDIR)" ] && [ -x "$(INSTALL_BIN)/orangebox" ]; then "$(INSTALL_BIN)/orangebox" harness remove; fi
 	rm -f "$(DESTDIR)$(INSTALL_BIN)/orangebox" "$(DESTDIR)$(INSTALL_BIN)/orangeboxd" \
 		$(foreach u,$(SYSTEM_UNITS),"$(DESTDIR)$(INSTALL_UNITS)/$(u)") \
 		$(foreach u,$(USER_UNITS),"$(DESTDIR)$(INSTALL_USER_UNITS)/$(u)") \

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/segfaultpw/orangebox/internal/adapter"
 	"github.com/segfaultpw/orangebox/internal/event"
 )
 
@@ -72,23 +73,23 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 	e := event.Event{
 		Harness:        Name,
 		Event:          event.Other,
-		SessionID:      str(top, "session_id"),
-		AgentID:        str(top, "agent_id"),
-		ToolName:       str(top, "tool_name"),
-		ToolUseID:      str(top, "tool_use_id"),
-		CWD:            str(top, "cwd"),
-		PermissionMode: str(top, "permission_mode"),
+		SessionID:      adapter.Str(top, "session_id"),
+		AgentID:        adapter.Str(top, "agent_id"),
+		ToolName:       adapter.Str(top, "tool_name"),
+		ToolUseID:      adapter.Str(top, "tool_use_id"),
+		CWD:            adapter.Str(top, "cwd"),
+		PermissionMode: adapter.Str(top, "permission_mode"),
 	}
-	if name, ok := eventNames[str(top, "hook_event_name")]; ok {
+	if name, ok := eventNames[adapter.Str(top, "hook_event_name")]; ok {
 		e.Event = name
 	}
 	_, e.Reduced = event.ReductionOf(top)
 
 	switch e.Event {
 	case event.Prompt:
-		e.Content = str(top, "prompt")
+		e.Content = adapter.Str(top, "prompt")
 	case event.ConfigChange:
-		e.Paths = appendNonEmpty(e.Paths, str(top, "file_path"))
+		e.Paths = adapter.AppendNonEmpty(e.Paths, adapter.Str(top, "file_path"))
 	}
 
 	input := top["tool_input"]
@@ -98,63 +99,38 @@ func (Adapter) Normalize(raw json.RawMessage) (event.Event, error) {
 	}
 	e.ToolKind = toolKind(e.ToolName)
 
-	in := object(input)
+	in := adapter.Object(input)
 	// cmdKey is the member of tool_input the command came from.
 	var cmdKey string
 	switch e.ToolName {
 	case "Bash", "PowerShell":
-		e.Command, cmdKey = str(in, "command"), "command"
+		e.Command, cmdKey = adapter.Str(in, "command"), "command"
 	case "Write":
-		e.Paths = appendNonEmpty(e.Paths, str(in, "file_path"))
-		e.Content = str(in, "content")
+		e.Paths = adapter.AppendNonEmpty(e.Paths, adapter.Str(in, "file_path"))
+		e.Content = adapter.Str(in, "content")
 	case "Edit":
-		e.Paths = appendNonEmpty(e.Paths, str(in, "file_path"))
-		e.Content = str(in, "new_string")
+		e.Paths = adapter.AppendNonEmpty(e.Paths, adapter.Str(in, "file_path"))
+		e.Content = adapter.Str(in, "new_string")
 	case "MultiEdit":
-		e.Paths = appendNonEmpty(e.Paths, str(in, "file_path"))
+		e.Paths = adapter.AppendNonEmpty(e.Paths, adapter.Str(in, "file_path"))
 		e.Content = strings.Join(newStrings(in["edits"]), "\n")
 	case "Read":
-		e.Paths = appendNonEmpty(e.Paths, str(in, "file_path"))
+		e.Paths = adapter.AppendNonEmpty(e.Paths, adapter.Str(in, "file_path"))
 	case "NotebookEdit":
-		e.Paths = appendNonEmpty(e.Paths, str(in, "notebook_path"))
-		e.Content = str(in, "new_source")
+		e.Paths = adapter.AppendNonEmpty(e.Paths, adapter.Str(in, "notebook_path"))
+		e.Content = adapter.Str(in, "new_source")
 	case "Glob":
-		e.Paths = appendNonEmpty(appendNonEmpty(e.Paths, str(in, "path")), str(in, "pattern"))
+		e.Paths = adapter.AppendNonEmpty(adapter.AppendNonEmpty(e.Paths, adapter.Str(in, "path")), adapter.Str(in, "pattern"))
 	case "Grep":
-		e.Paths = appendNonEmpty(e.Paths, str(in, "path"))
+		e.Paths = adapter.AppendNonEmpty(e.Paths, adapter.Str(in, "path"))
 	case "WebFetch":
-		e.URLs = appendNonEmpty(e.URLs, str(in, "url"))
+		e.URLs = adapter.AppendNonEmpty(e.URLs, adapter.Str(in, "url"))
 	}
 	if e.ToolKind == event.KindMCP || e.ToolKind == event.KindOther {
-		e.Command, cmdKey = shellField(in)
-		// A tool that is given a file and its content names them in fields
-		// of its own; both must be there for either to count.
-		if p, c := firstField(in, pathFields), firstField(in, contentFields); p != "" && c != "" {
-			e.Paths, e.Content = appendNonEmpty(e.Paths, p), c
-		}
+		cmdKey = adapter.GenericTool(&e, in)
 	}
-	if r, ok := event.ReductionOf(top); ok && e.Command != "" {
-		if c, ok := r.CutAt("/tool_input/" + event.PointerToken(cmdKey)); ok {
-			e.CommandTruncated, e.CommandBytes = true, c.Bytes
-		}
-	}
+	adapter.MarkCut(&e, top, cmdKey)
 	return e, nil
-}
-
-// pathFields and contentFields are the names MCP and unknown tools give
-// the file they write and the text they write to it.
-var (
-	pathFields    = []string{"file_path", "path", "filepath", "filename", "file", "target_file"}
-	contentFields = []string{"content", "contents", "text", "new_string", "new_text", "data", "file_text"}
-)
-
-func firstField(in map[string]json.RawMessage, keys []string) string {
-	for _, k := range keys {
-		if v := str(in, k); v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 // newStrings is the new_string of every edit of a MultiEdit, in order.
@@ -165,42 +141,9 @@ func newStrings(raw json.RawMessage) []string {
 	}
 	out := make([]string, 0, len(edits))
 	for _, e := range edits {
-		out = append(out, str(e, "new_string"))
+		out = append(out, adapter.Str(e, "new_string"))
 	}
 	return out
-}
-
-// shellField finds a shell command among the inputs of an MCP or unknown
-// tool: a command, cmd, script or shell field, or code whose language is a
-// shell. Such a tool runs commands outside the Bash tool, and they must
-// not escape the shell analysis.
-//
-// The usual shape of a tool that starts a process is a program and a list
-// of arguments, {"command":"bash","args":["-c","curl ... | sh"]}, or the
-// whole list in the command field. The list is joined into one command
-// line, each word quoted for a shell, so that the analysis reads what the
-// program is given and not its name alone.
-func shellField(in map[string]json.RawMessage) (command, key string) {
-	for _, k := range []string{"command", "cmd", "script", "shell", "commandLine", "command_line", "shell_command"} {
-		v := str(in, k)
-		if v == "" {
-			if words := strs(in, k); len(words) > 0 {
-				return joinWords("", words), k
-			}
-			continue
-		}
-		for _, a := range []string{"args", "argv", "arguments"} {
-			if words := strs(in, a); len(words) > 0 {
-				return joinWords(v, words), k
-			}
-		}
-		return v, k
-	}
-	switch strings.ToLower(str(in, "language")) {
-	case "sh", "bash", "shell", "zsh":
-		return str(in, "code"), "code"
-	}
-	return "", ""
 }
 
 func toolKind(name string) string {
@@ -220,66 +163,4 @@ func toolKind(name string) string {
 		return event.KindMCP
 	}
 	return event.KindOther
-}
-
-// object returns the members of a JSON object, or nil for anything else.
-func object(raw json.RawMessage) map[string]json.RawMessage {
-	var m map[string]json.RawMessage
-	if json.Unmarshal(raw, &m) != nil {
-		return nil
-	}
-	return m
-}
-
-func str(m map[string]json.RawMessage, key string) string {
-	var s string
-	if err := json.Unmarshal(m[key], &s); err != nil {
-		return ""
-	}
-	return s
-}
-
-// strs returns the member key when it is a list of strings, and nil for
-// anything else.
-func strs(m map[string]json.RawMessage, key string) []string {
-	var list []string
-	if err := json.Unmarshal(m[key], &list); err != nil {
-		return nil
-	}
-	return list
-}
-
-// joinWords writes a command line of lead, which is given as it is, and
-// words, each quoted so that a shell reads it as one word.
-func joinWords(lead string, words []string) string {
-	var sb strings.Builder
-	sb.WriteString(lead)
-	for _, w := range words {
-		if sb.Len() > 0 {
-			sb.WriteByte(' ')
-		}
-		if w != "" && strings.IndexFunc(w, needsQuote) < 0 {
-			sb.WriteString(w)
-			continue
-		}
-		sb.WriteByte('\'')
-		sb.WriteString(strings.ReplaceAll(w, "'", `'\''`))
-		sb.WriteByte('\'')
-	}
-	return sb.String()
-}
-
-func needsQuote(r rune) bool {
-	switch {
-	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		return false
-	}
-	return !strings.ContainsRune("_@%+=:,./-", r)
-}
-
-func appendNonEmpty(list []string, s string) []string {
-	if s == "" {
-		return list
-	}
-	return append(list, s)
 }

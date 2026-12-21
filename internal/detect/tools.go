@@ -383,7 +383,13 @@ var writeNames = []string{
 
 // bookkeeping are harness tools that keep the agent's own notes, plans and
 // questions; their text describes work and changes no file.
-var bookkeeping = set("TodoWrite", "TodoRead", "Task", "Agent", "ExitPlanMode", "EnterPlanMode", "AskUserQuestion")
+var bookkeeping = set("TodoWrite", "TodoRead", "Task", "Agent", "ExitPlanMode", "EnterPlanMode", "AskUserQuestion",
+	// Codex
+	"update_plan", "spawn_agent", "request_user_input",
+	// Gemini CLI
+	"write_todos", "ask_user", "enter_plan_mode", "exit_plan_mode", "update_topic", "activate_skill",
+	"tracker_create_task", "tracker_update_task", "tracker_get_task", "tracker_list_tasks", "tracker_add_dependency",
+	"tracker_visualize")
 
 func nameWrites(name string) bool {
 	if bookkeeping[name] {

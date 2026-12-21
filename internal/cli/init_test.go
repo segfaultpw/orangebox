@@ -135,7 +135,10 @@ func wantInitBlock(k seal.Key) string {
 		"with root cannot be detected. If you lose it, run \"sudo orangebox rekey\".\n" +
 		"\n" +
 		"Log out and back in so your user picks up the \"orangebox\" group, then run:\n" +
-		"  orangebox status\n"
+		"  orangebox status\n" +
+		"Claude Code is recorded from its next session on. To record Codex and\n" +
+		"Gemini CLI as well, run:\n" +
+		"  sudo orangebox harness install\n"
 }
 
 var recoveryCode = regexp.MustCompile(`obx1(-[A-Z2-7]{4})+`)

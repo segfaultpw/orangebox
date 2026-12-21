@@ -754,6 +754,13 @@ func TestArchInstallScriptSaysWhatIsLeft(t *testing.T) {
 			t.Errorf("post_remove does not say %q:\n%s", want, out)
 		}
 	}
+	// pre_remove takes the hooks out of the other harnesses' files while
+	// the program that can do it is still installed, and never fails the
+	// removal.
+	script := string(readFile(t, "arch/orangebox.install"))
+	if !strings.Contains(script, "pre_remove() {\n  /usr/bin/orangebox harness remove || true\n}") {
+		t.Errorf("the install script has no pre_remove that removes the harness hooks:\n%s", script)
+	}
 	out, err = exec.CommandContext(t.Context(), bash, "-c", "set -e; source arch/orangebox.install; post_upgrade").CombinedOutput()
 	if err != nil {
 		t.Fatalf("post_upgrade: %v\n%s", err, out)

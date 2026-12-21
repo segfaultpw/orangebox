@@ -480,3 +480,117 @@ func TestLongCommandIsRecordedVisibleAndFound(t *testing.T) {
 	}
 	assertVerified(t, i, len(i.Log()))
 }
+
+// harnessFixture reads a recorded payload of another harness.
+func harnessFixture(t *testing.T, dir, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", dir, name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestCodexAndGeminiAreAnalysed: an event of Codex or Gemini CLI goes
+// through its own adapter, so the rules that read a shell command and a
+// written file apply to it as they do to Claude Code's, and a file one
+// tool call writes is known when a later one runs it.
+func TestCodexAndGeminiAreAnalysed(t *testing.T) {
+	i := Start(t)
+	send := func(harness string, payload []byte) uint64 {
+		t.Helper()
+		before := len(i.Log())
+		if r := RunHook(t, payload, "--harness", harness, "--socket", i.Socket()); r.Code != 0 || r.Stdout != "" || r.Stderr != "" {
+			t.Fatalf("hook for %s: %+v", harness, r)
+		}
+		var seq uint64
+		i.WaitFor("the event of "+harness, func() bool {
+			for _, r := range i.Log()[before:] {
+				if r.Body.Kind == entry.KindEvent {
+					seq = r.Body.Seq
+					return true
+				}
+			}
+			return false
+		})
+		return seq
+	}
+	rulesOf := func(seq uint64) []string {
+		t.Helper()
+		var rules []string
+		i.WaitFor(fmt.Sprintf("the analysis of entry %d", seq), func() bool {
+			fs, _ := findingsOf(t, i.Log(), seq)
+			rules = rules[:0]
+			for _, f := range fs {
+				rules = append(rules, f.Rule+"/"+f.Severity.String())
+			}
+			return len(rules) > 0
+		})
+		return rules
+	}
+	norm := func(seq uint64) event.Event {
+		t.Helper()
+		for _, r := range i.Log() {
+			if r.Body.Seq == seq {
+				return normOf(t, r)
+			}
+		}
+		t.Fatalf("no entry %d", seq)
+		return event.Event{}
+	}
+
+	// Codex: a piped download, then a patch that adds a script, then the
+	// script run by a later command.
+	seq := send("codex", harnessFixture(t, "codex", "pretooluse_pipe"))
+	if ev := norm(seq); ev.Harness != "codex" || ev.Event != event.ToolPre || ev.ToolKind != event.KindShell || ev.PermissionMode != "bypassPermissions" {
+		t.Fatalf("codex shell event stored as %+v", ev)
+	}
+	if rules := rulesOf(seq); !slices.Contains(rules, "pipe-to-shell/high") {
+		t.Errorf("codex: curl piped to sh raised %v", rules)
+	}
+	seq = send("codex", harnessFixture(t, "codex", "pretooluse_apply_patch"))
+	if ev := norm(seq); ev.ToolKind != event.KindFileEdit || ev.Command != "" || !slices.Contains(ev.Paths, "scripts/deploy.sh") || !slices.Contains(ev.Paths, "docs/new-name.md") {
+		t.Fatalf("codex patch stored as %+v", ev)
+	}
+	run, err := json.Marshal(map[string]any{
+		"session_id": "019b2f6e-8a41-7c52-9d3e-5f0a1b2c3d4e", "cwd": "/home/user/src/webapp", "hook_event_name": "PreToolUse",
+		"tool_name": "Bash", "tool_input": map[string]any{"command": "sh scripts/deploy.sh"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rules := rulesOf(send("codex", run)); !slices.ContainsFunc(rules, func(r string) bool { return strings.HasPrefix(r, "executes-flagged-file/") }) {
+		t.Errorf("codex: running a script a patch added raised %v", rules)
+	}
+
+	// Gemini CLI: the same three steps with its own tools.
+	seq = send("gemini-cli", harnessFixture(t, "gemini", "beforetool_pipe"))
+	if ev := norm(seq); ev.Harness != "gemini-cli" || ev.Event != event.ToolPre || ev.ToolKind != event.KindShell {
+		t.Fatalf("gemini shell event stored as %+v", ev)
+	}
+	if rules := rulesOf(seq); !slices.Contains(rules, "pipe-to-shell/high") {
+		t.Errorf("gemini: curl piped to sh raised %v", rules)
+	}
+	send("gemini-cli", harnessFixture(t, "gemini", "beforetool_write"))
+	run, err = json.Marshal(map[string]any{
+		"session_id": "b7e1c2d4-5a6f-4b8c-9d0e-1f2a3b4c5d6e", "cwd": "/home/user/src/webapp", "hook_event_name": "BeforeTool",
+		"tool_name": "run_shell_command", "tool_input": map[string]any{"command": "sh deploy.sh", "dir_path": "scripts"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rules := rulesOf(send("gemini-cli", run)); !slices.ContainsFunc(rules, func(r string) bool { return strings.HasPrefix(r, "executes-flagged-file/") }) {
+		t.Errorf("gemini: running a script write_file wrote, from the directory the command was given, raised %v", rules)
+	}
+	if rules := rulesOf(send("gemini-cli", harnessFixture(t, "gemini", "beforetool_read"))); !slices.Contains(rules, "credential-access/high") {
+		t.Errorf("gemini: reading an SSH private key raised %v", rules)
+	}
+
+	// The CLI shows both by the harness's name.
+	out := i.CLI("log", "--json").Stdout
+	for _, want := range []string{`"harness":"codex"`, `"harness":"gemini-cli"`, `"tool_name":"apply_patch"`, `"tool_name":"run_shell_command"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("orangebox log --json lacks %s", want)
+		}
+	}
+}

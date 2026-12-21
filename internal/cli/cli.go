@@ -33,7 +33,8 @@ commands:
                  each must be in the log with the hash it was saved with
                  exit status 0: passed, 1: failed or used wrongly, 2: passed
                  with unclean gaps or a rekey that did not take effect
-  status         check the daemon, the log, the hooks and the notifier
+  status         check the daemon, the log, the hooks and the notifier; a
+                 harness that is installed and not recorded fails it
   init           as root: create the key, print it once, add the sudo user
                  to group orangebox and enable the units
                  [--state-dir <path>] [--no-systemd]
@@ -42,6 +43,15 @@ commands:
                  if rekey is killed after writing <state_dir>/rekey.pending,
                  wait 30 seconds before reloading orangeboxd, which then
                  discards the file, or remove the file and run rekey again
+  harness list   show each supported harness, where its program is and
+                 whether its hooks run orangebox
+  harness install [<name>...]
+                 as root: register the hooks of Codex (codex) and Gemini CLI
+                 (gemini-cli) in their system-wide files, keeping what else
+                 those hold; without a name, of each one found in PATH. The
+                 hooks of Claude Code come with the package
+  harness remove [<name>...]
+                 as root: take those hooks out again
   notify         show findings as desktop notifications, as the user service
                  orangebox-notify does; reconnects when the daemon restarts
                  [--socket <path>] [--min-severity <level>] [--config <path>]
@@ -93,6 +103,8 @@ func MainWith(args []string, stdin io.Reader, stdout, stderr io.Writer, sys Syst
 		return runInit(rest, sys, stdout, stderr)
 	case "rekey":
 		return runRekey(rest, sys, stdout, stderr)
+	case "harness":
+		return runHarness(rest, sys, stdout, stderr)
 	case "notify":
 		return runNotify(rest, stderr)
 	case "version":

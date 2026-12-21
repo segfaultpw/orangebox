@@ -26,6 +26,8 @@ import (
 
 	// The Claude Code adapter registers itself with the event package.
 	_ "github.com/segfaultpw/orangebox/internal/adapter/claudecode"
+	_ "github.com/segfaultpw/orangebox/internal/adapter/codex"
+	_ "github.com/segfaultpw/orangebox/internal/adapter/gemini"
 	"github.com/segfaultpw/orangebox/internal/config"
 	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
