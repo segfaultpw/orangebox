@@ -135,24 +135,29 @@ func (rs *rules) add(rule string, sev Severity, msg, ev string) {
 }
 
 func (rs *rules) pipeline(p []Cmd) {
-	if len(p) < 2 {
+	// The stage that runs its input need not be the last: what a shell
+	// prints is often piped on, as in curl ... | bash | tee log.
+	at := -1
+	for k := 1; k < len(p); k++ {
+		if runsStdin(&p[k]) {
+			at = k
+			break
+		}
+	}
+	if at < 0 {
 		return
 	}
-	last := &p[len(p)-1]
-	if !runsStdin(last) {
-		return
-	}
-	base := baseName(last.Name)
+	base := baseName(p[at].Name)
 	// source loading what a local tool prints is routine; only a fetched
 	// script counts.
 	sourced := base == "source" || base == "."
-	if !rs.done(rulePipeToShell) && (!sourced || slices.ContainsFunc(p[:len(p)-1], isFetcher)) {
+	if !rs.done(rulePipeToShell) && (!sourced || slices.ContainsFunc(p[:at], isFetcher)) {
 		rs.add(rulePipeToShell, High, "pipeline output is run by "+base, renderPipeline(p))
 	}
 	if rs.done(ruleDecodeThenExecute) {
 		return
 	}
-	for k := range p[:len(p)-1] {
+	for k := range p[:at] {
 		if isDecoder(p[k]) {
 			rs.add(ruleDecodeThenExecute, Critical, "decoded data is piped into "+base, renderPipeline(p))
 			return
