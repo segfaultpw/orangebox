@@ -247,7 +247,7 @@ func TestMacInstallIntoDestdir(t *testing.T) {
 	if want := strings.ReplaceAll(linux, "/usr/bin/orangebox", "/opt/orangebox/bin/orangebox"); hooks != want || strings.Contains(hooks, "/usr/bin") {
 		t.Errorf("the Claude Code hooks do not run /opt/orangebox/bin/orangebox throughout:\n%s", hooks)
 	}
-	if strings.Contains(out, "sudo orangebox init") || strings.Contains(out, "dscl") {
+	if strings.Contains(out, "orangebox init") || strings.Contains(out, "dscl") {
 		t.Errorf("a staged install acted on the running system:\n%s", out)
 	}
 	if got := strings.TrimSpace(string(readFile(t, "macos/paths.d-orangebox"))); got != "/opt/orangebox/bin" {
@@ -417,7 +417,7 @@ func runAccountScript(t *testing.T, dscl string) string {
 // and without a shell, on the lowest free id from 300 that is free both as
 // a user id and as a group id.
 func TestCreateAccountScript(t *testing.T) {
-	dscl, calls := fakeDscl(t, map[string]int{"root": 0, "_www": 70, "_a": 300, "kainlite": 501}, map[string]int{"wheel": 0, "_b": 301, "staff": 20})
+	dscl, calls := fakeDscl(t, map[string]int{"root": 0, "_www": 70, "_a": 300, "dev": 501}, map[string]int{"wheel": 0, "_b": 301, "staff": 20})
 	out := runAccountScript(t, dscl)
 	if !strings.Contains(out, "created the account _orangebox with id 302") {
 		t.Errorf("output %q", out)
@@ -523,7 +523,7 @@ func TestMacInstallOnTheRunningSystem(t *testing.T) {
 		`/bin/launchctl bootout "system/pw.segfault.orangeboxd"`,
 		`/bin/launchctl bootstrap system "/Library/LaunchDaemons/pw.segfault.orangeboxd.plist"`,
 		`orangeboxd was restarted`,
-		`Run "sudo orangebox init" to finish setup.`,
+		`Run "sudo /opt/orangebox/bin/orangebox init" to finish setup.`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("install on the running system lacks %q:\n%s", want, out)

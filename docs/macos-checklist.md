@@ -57,9 +57,10 @@ word and without holding the tool call: nothing is recorded, and nothing
 is slowed down.
 
 Then install for real (`make build`, `sudo make install`,
-`sudo orangebox init`, keep the key) and check what no script can. Use a
-new terminal, or the full path `/opt/orangebox/bin/orangebox`: the `PATH`
-entry reaches only shells started after the install.
+`sudo /opt/orangebox/bin/orangebox init`, keep the key) and check what no
+script can. Use a new terminal, or the full path
+`/opt/orangebox/bin/orangebox`: the `PATH` entry reaches only shells
+started after the install.
 
 1. **Claude Code runs the hooks.** Start a new Claude Code session, have
    it run a command and edit a file, then `orangebox log --since 10m`.

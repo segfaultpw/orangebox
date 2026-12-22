@@ -80,7 +80,7 @@ install:
 			done; \
 			echo "This Mac has an orangebox log: orangeboxd was restarted on the installed program. Sessions keep being recorded; do not run init again."; \
 		else \
-			echo 'Run "sudo orangebox init" to finish setup.'; \
+			echo 'Run "sudo $(MAC_BIN)/orangebox init" to finish setup.'; \
 		fi; \
 	fi
 
