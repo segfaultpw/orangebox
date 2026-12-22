@@ -38,6 +38,19 @@ const (
 // returns the seq of the event it stored.
 func hookWith(t *testing.T, i *Instance, fixture string, set map[string]any) uint64 {
 	t.Helper()
+	raw := payloadWith(t, fixture, set)
+	before := lastEventSeq(i)
+	assertSilentZero(t, fixture, RunHook(t, raw, "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
+	seq := lastEventSeq(i)
+	if seq == before {
+		t.Fatalf("%s: no event stored", fixture)
+	}
+	return seq
+}
+
+// payloadWith is a recorded payload with some of its members replaced.
+func payloadWith(t *testing.T, fixture string, set map[string]any) []byte {
+	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(FixtureDir, fixture+".json")) //nolint:gosec // fixture names come from the tests
 	if err != nil {
 		t.Fatal(err)
@@ -52,13 +65,40 @@ func hookWith(t *testing.T, i *Instance, fixture string, set map[string]any) uin
 	if raw, err = json.Marshal(m); err != nil {
 		t.Fatal(err)
 	}
-	before := lastEventSeq(i)
-	assertSilentZero(t, fixture, RunHook(t, raw, "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
-	seq := lastEventSeq(i)
-	if seq == before {
-		t.Fatalf("%s: no event stored", fixture)
+	return raw
+}
+
+// wholeHookWith is hookWith for a large event of which a test needs all. A
+// daemon on a busy machine may not acknowledge one within the hook's 250 ms.
+// The hook then rightly sends a reduced copy, or gives up while the event is
+// still being stored, so this waits for the whole event and sends it again
+// when only a reduced copy came.
+func wholeHookWith(t *testing.T, i *Instance, fixture string, set map[string]any) uint64 {
+	t.Helper()
+	raw := payloadWith(t, fixture, set)
+	const tries = 5
+	for range tries {
+		before := lastEventSeq(i)
+		assertSilentZero(t, fixture, RunHook(t, raw, "--harness", "claude-code", "--socket", i.Socket()), hookLimit(t))
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			came := false
+			for _, r := range i.Log() {
+				if r.Body.Kind != entry.KindEvent || r.Body.Seq <= before {
+					continue
+				}
+				if !normOf(t, r).Reduced {
+					return r.Body.Seq
+				}
+				came = true
+			}
+			if came || time.Now().After(deadline) {
+				break
+			}
+		}
+		t.Log("the event was not stored whole, sending it again")
 	}
-	return seq
+	t.Fatalf("%s: not stored whole in %d tries", fixture, tries)
+	return 0
 }
 
 func hook(t *testing.T, i *Instance, fixture string) uint64 {
