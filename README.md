@@ -354,7 +354,9 @@ lists recorded events with their findings, oldest first. Filter with
 `--session <id prefix>`, `--since` and `--until` (a duration such as `90m`,
 `2d` or `1w`, or an RFC 3339 time), `--cwd <dir>`, `--tool <name>`,
 `--grep <regexp>` and `--severity <level>`; `--json` prints one JSON object
-per entry. A session looks like this:
+per entry. `log` and `tail` leave out the daemon's heartbeats, so the numbers
+of the entries have gaps; `status` and `verify` count every entry. A session
+looks like this:
 
 ```text
 17:06:10  2       7c9e  start    /home/user/src/webapp  session started (startup)
