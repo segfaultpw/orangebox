@@ -8,7 +8,13 @@ const (
 	// group when init found no user to do it for. The notifier is a
 	// LaunchAgent for every user, so there is nothing to enable.
 	notifierForThatUser = "The desktop notifier starts for that user at their next login.\n"
-	daemonStartHint     = `Start it with "sudo launchctl bootstrap system ` + daemonPlist + `" and run rekey again`
+	// notifyUnseen is what to look at when a notification does not appear:
+	// macOS drops one it does not allow without telling osascript.
+	notifyUnseen = "If none appeared: a Focus hides them, and macOS drops them without a word until\n" +
+		"Script Editor, whose name they carry, may show notifications. Open Script Editor\n" +
+		"once, run: display notification \"x\"\n" +
+		"and allow it, or see System Settings > Notifications > Script Editor.\n"
+	daemonStartHint = `Start it with "sudo launchctl bootstrap system ` + daemonPlist + `" and run rekey again`
 )
 
 // startDaemonStep names the step of init that starts the daemon.

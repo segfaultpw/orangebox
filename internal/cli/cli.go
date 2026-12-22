@@ -58,6 +58,7 @@ commands:
   hook --harness <name> [--socket <path>]
                  send one hook event from stdin to orangeboxd; always exits 0
                  and prints nothing
+                 --test shows one notification and exits
   version        print the version
   help           print this help
 
@@ -106,7 +107,7 @@ func MainWith(args []string, stdin io.Reader, stdout, stderr io.Writer, sys Syst
 	case "harness":
 		return runHarness(rest, sys, stdout, stderr)
 	case "notify":
-		return runNotify(rest, stderr)
+		return runNotify(rest, stdout, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "orangebox %s\n", version.String())
 		return 0

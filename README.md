@@ -513,6 +513,9 @@ min_severity = "high"
 
 and reload the daemon, which records the new configuration's SHA-256 in
 the log:
+`orangebox notify --test` shows one notification, and says where to look
+when none appears.
+
 
 ```sh
 sudo systemctl reload orangeboxd

@@ -11,6 +11,8 @@ const (
 	// group when init found no user to do it for.
 	notifierForThatUser = "and enable the desktop notifier as that user with:\n" +
 		"  systemctl --user enable --now " + notifyUnit + "\n"
+	// notifyUnseen is what to look at when a notification does not appear.
+	notifyUnseen    = "If none appeared, look for a do-not-disturb setting of your desktop.\n"
 	daemonStartHint = `Start it with "sudo systemctl start orangeboxd.service" and run rekey again`
 )
 

@@ -16,19 +16,20 @@ import (
 
 // runNotify follows the daemon's alert stream and shows findings as desktop
 // notifications until SIGTERM or SIGINT, then exits 0.
-func runNotify(args []string, stderr io.Writer) int {
+func runNotify(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	return notifyMain(ctx, args, stderr, notify.NewDesktopSender)
+	return notifyMain(ctx, args, stdout, stderr, notify.NewDesktopSender)
 }
 
 // notifyMain is runNotify until ctx is done, with connect giving the
 // notification service.
-func notifyMain(ctx context.Context, args []string, stderr io.Writer, connect func() (notify.Sender, error)) int {
+func notifyMain(ctx context.Context, args []string, stdout, stderr io.Writer, connect func() (notify.Sender, error)) int {
 	fs := newFlagSet("notify", stderr)
 	configPath := fs.String("config", config.DefaultPath, "configuration file")
 	sock := fs.String("socket", "", "the daemon's alerts socket (default: alerts.sock in run_dir from the configuration)")
 	minName := fs.String("min-severity", "", "lowest severity shown: info, low, medium, high or critical (default: desktop.min_severity from the configuration)")
+	test := fs.Bool("test", false, "show one test notification and exit")
 	pos, err := parseArgs(fs, args)
 	if err != nil {
 		return usageStatus(err, 2)
@@ -36,6 +37,9 @@ func notifyMain(ctx context.Context, args []string, stderr io.Writer, connect fu
 	if len(pos) > 0 {
 		_, _ = fmt.Fprintf(stderr, "orangebox notify: unexpected argument %q\n", pos[0])
 		return 2
+	}
+	if *test {
+		return notifyTest(stdout, stderr, connect)
 	}
 	logger := log.New(stderr, "orangebox notify: ", 0)
 	// The notifier runs as the user, who may not be able to read the
@@ -70,5 +74,20 @@ func notifyMain(ctx context.Context, args []string, stderr io.Writer, connect fu
 		_, _ = fmt.Fprintf(stderr, "orangebox notify: %v\n", err)
 		return 1
 	}
+	return 0
+}
+
+// notifyTest shows one notification, to find out whether any appear. What
+// the desktop does with it is not told to the sender, so the text says
+// what to look at when nothing was seen.
+func notifyTest(stdout, stderr io.Writer, connect func() (notify.Sender, error)) int {
+	sender, err := connect()
+	if err == nil {
+		err = sender.Notify("orangebox test", "Notifications work. Findings at desktop.min_severity and above look like this.", false)
+	}
+	if err != nil {
+		return fail(stderr, "no notification was shown: %v", err)
+	}
+	_, _ = io.WriteString(stdout, "A test notification was handed to the desktop.\n"+notifyUnseen)
 	return 0
 }

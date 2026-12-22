@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -119,7 +120,7 @@ func startNotify(t *testing.T, connect func() (notify.Sender, error), args ...st
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &notifyRun{cancel: cancel, code: make(chan int, 1), stderr: &safeBuffer{}}
-	go func() { r.code <- notifyMain(ctx, args, r.stderr, connect) }()
+	go func() { r.code <- notifyMain(ctx, args, io.Discard, r.stderr, connect) }()
 	t.Cleanup(cancel)
 	return r
 }
@@ -263,14 +264,31 @@ func TestNotifyCommandRejectsBadArguments(t *testing.T) {
 		{"--no-such-flag"},
 	} {
 		var stderr safeBuffer
-		code := notifyMain(context.Background(), args, &stderr, func() (notify.Sender, error) { return &recordingSender{}, nil })
+		code := notifyMain(context.Background(), args, io.Discard, &stderr, func() (notify.Sender, error) { return &recordingSender{}, nil })
 		if code != 2 || stderr.String() == "" {
 			t.Errorf("%q: exit %d, stderr %q", args, code, stderr.String())
 		}
 	}
 	var stderr safeBuffer
-	if code := notifyMain(context.Background(), []string{"-h"}, &stderr, nil); code != 0 || !strings.Contains(stderr.String(), "-min-severity") {
+	if code := notifyMain(context.Background(), []string{"-h"}, io.Discard, &stderr, nil); code != 0 || !strings.Contains(stderr.String(), "-min-severity") {
 		t.Errorf("help: exit %d, stderr %q", code, stderr.String())
+	}
+}
+
+// TestNotifyTest: --test shows one notification without a daemon, and says
+// why when it cannot.
+func TestNotifyTest(t *testing.T) {
+	var out, errs safeBuffer
+	s := &recordingSender{}
+	args := []string{"--test", "--config", filepath.Join(t.TempDir(), "none.toml")}
+	code := notifyMain(context.Background(), args, &out, &errs, func() (notify.Sender, error) { return s, nil })
+	if code != 0 || errs.String() != "" || len(s.titles()) != 1 || s.titles()[0] != "orangebox test" || !strings.Contains(out.String(), notifyUnseen) {
+		t.Fatalf("exit %d, sent %q, stdout %q, stderr %q", code, s.titles(), out.String(), errs.String())
+	}
+	var out2, errs2 safeBuffer
+	code = notifyMain(context.Background(), args, &out2, &errs2, func() (notify.Sender, error) { return nil, errors.New("no bus") })
+	if code != 1 || out2.String() != "" || !strings.Contains(errs2.String(), "no bus") {
+		t.Fatalf("no desktop: exit %d, stdout %q, stderr %q", code, out2.String(), errs2.String())
 	}
 }
 
