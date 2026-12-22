@@ -746,7 +746,9 @@ const (
 // highEntropy looks for a long token of random-looking characters: an
 // encoded payload or a secret. Tokens are runs of printable ASCII
 // separated by whitespace, quotes and shell operators; other characters
-// end a token, so text in other scripts is never a token.
+// end a token, so text in other scripts is never a token. The names of a
+// path or a URL are each a token: many of them together, session ids and
+// directories named after others among them, read as random and are not.
 func (rs *rules) highEntropy(text string) {
 	start := 0
 	for i := 0; i <= len(text); i++ {
@@ -754,14 +756,53 @@ func (rs *rules) highEntropy(text string) {
 			continue
 		}
 		if tok := text[start:i]; len(tok) >= minEntropyToken {
-			if h := entropy(tok); h > maxTokenEntropy {
-				rs.add(ruleHighEntropyToken, Low,
-					fmt.Sprintf("random-looking token of %d characters (%.2f bits per character)", len(tok), h), tok)
-				return
+			parts := []string{tok}
+			if isPathToken(tok) {
+				parts = strings.Split(tok, "/")
+			}
+			for _, part := range parts {
+				if len(part) < minEntropyToken {
+					continue
+				}
+				if h := entropy(part); h > maxTokenEntropy {
+					rs.add(ruleHighEntropyToken, Low,
+						fmt.Sprintf("random-looking token of %d characters (%.2f bits per character)", len(part), h), tok)
+					return
+				}
 			}
 		}
 		start = i + 1
 	}
+}
+
+// pathRoots are the first names of the absolute paths of Linux and macOS.
+var pathRoots = set(
+	"bin", "boot", "dev", "etc", "home", "lib", "lib64", "media", "mnt", "nix", "opt", "proc", "root", "run", "sbin", "srv", "sys", "tmp",
+	"usr", "var", "Applications", "Library", "System", "Users", "Volumes", "private",
+)
+
+// urlSchemes are the schemes a URL is known by here.
+var urlSchemes = set("http", "https", "ftp", "ssh", "git", "file", "s3", "gs", "oci")
+
+// isPathToken reports a token that is a path or a URL, alone or as the value of a
+// variable or an option. Base64 has slashes too, and may begin with one,
+// so an absolute path must begin with a directory that is known.
+func isPathToken(tok string) bool {
+	if name, val, ok := strings.Cut(tok, "="); ok && strings.IndexByte(name, '/') < 0 {
+		tok = val
+	}
+	if scheme, _, ok := strings.Cut(tok, "://"); ok && urlSchemes[scheme] {
+		return true
+	}
+	first, rest, ok := strings.Cut(tok, "/")
+	switch {
+	case !ok:
+		return false
+	case first == "":
+		root, _, _ := strings.Cut(rest, "/")
+		return pathRoots[root]
+	}
+	return first == "~" || first == "." || first == ".." || first[0] == '$'
 }
 
 func isTokenByte(c byte) bool {

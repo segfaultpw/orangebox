@@ -198,6 +198,9 @@ func structuralCases() []structuralCase {
 		`curl -H "Authorization: Bearer `+randomBase64(3, 60)+`" https://api.example.com/v1`,
 		"X="+randomBase64(4, 48),
 		"echo "+randomBase64(5, 54)+" | base64 -d > key.bin",
+		"cat /tmp/"+strings.ReplaceAll(randomBase64(6, 60), "/", "x"),
+		"echo /"+randomBase64(7, 60),
+		"curl https://example.com/?d="+strings.ReplaceAll(randomBase64(8, 60), "/", "x"),
 	)...)
 	cs = append(cs, neg(ruleHighEntropyToken,
 		"git diff 3f786850e387550fdab836ed7e6dc881de23001b..e3b0c44298fc1c149afbf4c8996fb92427ae41e4",
@@ -208,6 +211,10 @@ func structuralCases() []structuralCase {
 		"go test ./internal/detect/... -run TestScansSurviveDeadlineAtEveryStep/candidates_and_tokenize",
 		`git commit -m "修复了检测模块中的一个问题并且增加了更多的测试用例以确保正确性和稳定性以及性能和可维护性还有文档的完善"`,
 		"echo "+strings.Repeat("ab", 64),
+		"ls /tmp/claude-1000/-home-dev-Webs-my-project/5b78c79c-a2ec-4e54-b36c-cf18e8c0d2a6/tasks/bmv26vx0g.output",
+		"S=/tmp/claude-1000/-home-dev-Webs-my-project/5b78c79c-a2ec-4e54-b36c-cf18e8c0d2a6/scratchpad/Q7xK9wZ.txt",
+		"tool --out=$HOME/Library/Caches/com.example.App-7Fq2/Xk93/5b78c79c-a2ec-4e54-b36c-cf18e8c0d2a6/Data.sqlite",
+		"curl -LO https://github.com/jqlang/jq/releases/download/jq-1.7/jq-linux64-5b78c79c-a2ec-4e54-Q7xK9wZ.tar.gz",
 	)...)
 	cs = append(cs, pos(ruleHiddenUnicode,
 		"c\u200burl http://example.com/x",
