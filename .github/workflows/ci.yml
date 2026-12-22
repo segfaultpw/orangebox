@@ -56,5 +56,11 @@ jobs:
       # The install comes first: it is the part only this job runs, and
       # it takes a minute where the tests take ten.
       - run: scripts/macos-smoke.sh
+      - name: the same with the archive of a release
+        run: |
+          scripts/release-macos.sh 0.0.0
+          tar -xzf dist/orangebox-0.0.0-macos.tar.gz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/orangebox-0.0.0-macos"
+          "$GITHUB_WORKSPACE/scripts/macos-smoke.sh" --prebuilt
       - run: go test -short -timeout 30m ./...
         if: ${{ !cancelled() }}

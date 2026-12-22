@@ -90,9 +90,10 @@ started after the install.
    shows a `daemon_start`. The sockets in `/opt/orangebox/run` were left
    there by the shutdown; launchd replaces one and the daemon the other.
    The notifier should be attached once you are logged in.
-6. **Gatekeeper.** Nothing should have asked about the programs. If you
-   copy a built `orangebox` to another Mac instead of building there, it
-   will: build on each Mac.
+6. **Gatekeeper.** Nothing should have asked about the programs, whether
+   you built them or downloaded the archive of a release with `curl`. An
+   archive that came through a browser or AirDrop carries the mark that
+   makes macOS refuse them: download it again with `curl`.
 7. **A profile.** Only if `/Library/Managed Preferences`, or a user's
    directory in it, holds a `com.anthropic.claudecode` file:
    `orangebox status` should then fail on `policy`. Profiles for other

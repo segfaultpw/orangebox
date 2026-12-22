@@ -3,6 +3,9 @@
 # changes the key, restarts the daemon and uninstalls again, and stops at
 # the first step that does not go as it should.
 #
+# With --prebuilt it installs the programs of an unpacked release archive:
+# run it from the top of the archive, by its path in a checkout.
+#
 # Run it from a checkout, as an administrator and not as root: it calls
 # sudo for the steps that need it. It refuses a Mac that already has an
 # orangebox log. When every step passed it has removed all it installed,
@@ -22,10 +25,16 @@ JOB=pw.segfault.orangeboxd
 ACCOUNT=_orangebox
 HOOKS="/Library/Application Support/ClaudeCode/managed-settings.d/50-orangebox.json"
 
+prebuilt=no
+if [ "${1:-}" = --prebuilt ]; then
+	prebuilt=yes
+	shift
+fi
 if [ "$#" -ne 0 ]; then
-	echo "usage: $0" >&2
+	echo "usage: $0 [--prebuilt]" >&2
 	exit 2
 fi
+EVENT=$(cd "$(dirname "$0")/.." && pwd)/testdata/claudecode/pretooluse_bash.json
 
 step() { printf '== %s\n' "$*"; }
 fail() { printf 'FAILED: %s\n' "$*" >&2; exit 1; }
@@ -46,7 +55,8 @@ fail_daemon() {
 
 [ "$(uname -s)" = Darwin ] || fail "this script is for macOS"
 [ "$(id -u)" != 0 ] || fail "run it as your own user; it calls sudo where it needs root"
-[ -f go.mod ] && [ -d packaging/macos ] || fail "run it from the top of an orangebox checkout"
+[ -d packaging/macos ] || fail "run it from the top of an orangebox checkout or of an unpacked release"
+[ -f "$EVENT" ] || fail "$EVENT is missing: this script belongs in a checkout"
 if sudo test -e "$STATE/seal.key"; then
 	fail "$STATE/seal.key exists: this Mac has an orangebox log, and this script would end by removing it. It is for a Mac without one"
 fi
@@ -114,8 +124,15 @@ root_only() {
 	esac
 }
 
-step "build"
-make build
+if [ "$prebuilt" = yes ]; then
+	step "the programs of the archive"
+	for b in orangebox orangeboxd; do
+		/usr/bin/lipo "bin/$b" -verify_arch x86_64 arm64 || fail "bin/$b is not for both processors"
+	done
+else
+	step "build"
+	make build
+fi
 for b in orangebox orangeboxd; do
 	/usr/bin/codesign -dv "bin/$b" 2>&1 | grep -q 'flags=.*runtime' || fail "bin/$b is not signed with the hardened runtime"
 done
@@ -154,7 +171,7 @@ pid=$(sudo /bin/launchctl print "system/$JOB" | awk '$1 == "pid" && $2 == "=" { 
 [ "$(stat -f '%Sg %Lp' "$RUN/alerts.sock")" = "$ACCOUNT 660" ] || fail "alerts.sock is $(stat -f '%Sg %Lp' "$RUN/alerts.sock"), want $ACCOUNT 660"
 
 step "a hook event is recorded"
-out=$("$BIN/orangebox" hook --harness claude-code < testdata/claudecode/pretooluse_bash.json 2>&1) || fail "the hook exited $?"
+out=$("$BIN/orangebox" hook --harness claude-code < "$EVENT" 2>&1) || fail "the hook exited $?"
 [ -z "$out" ] || fail "the hook printed: $out"
 wait_for sh -c "sudo '$BIN/orangebox' log --json | grep -q '\"tool_pre\"'" || fail_daemon "the event is not in the log"
 
@@ -197,7 +214,7 @@ had=$(events)
 before=$(daemon_pid)
 [ -n "$before" ] || fail_daemon "launchd shows no pid for $JOB"
 sudo kill -9 "$before"
-"$BIN/orangebox" hook --harness claude-code < testdata/claudecode/pretooluse_bash.json || fail "the hook exited $?"
+"$BIN/orangebox" hook --harness claude-code < "$EVENT" || fail "the hook exited $?"
 n=0
 until after=$(daemon_pid) && [ -n "$after" ] && [ "$after" != "$before" ] && daemon_answers; do
 	n=$((n + 1))
@@ -232,7 +249,7 @@ step "install again on the log that was left: the daemon starts without init"
 sudo make install > "$work/again.out" 2>&1 || { cat "$work/again.out"; fail "make install on the log that was left"; }
 grep -q 'orangeboxd was restarted' "$work/again.out" || { cat "$work/again.out"; fail "install did not start the daemon on the log that was left"; }
 wait_for daemon_answers || fail_daemon "the daemon did not start after the second install"
-"$BIN/orangebox" hook --harness claude-code < testdata/claudecode/pretooluse_bash.json || fail "the hook exited $?"
+"$BIN/orangebox" hook --harness claude-code < "$EVENT" || fail "the hook exited $?"
 verify > "$work/verify.out" 2>&1 || code=$?
 cat "$work/verify.out"
 ! grep -q FAILED "$work/verify.out" || fail "verify on the log that was left reports a failure"

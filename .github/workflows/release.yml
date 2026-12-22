@@ -1,7 +1,7 @@
 name: release
 
-# A tag vX.Y.Z builds the Linux packages and puts them in a draft release,
-# which a person reads and publishes.
+# A tag vX.Y.Z builds the packages and puts them in a draft release, which a
+# person reads and publishes.
 on:
   push:
     tags: ["v*"]
@@ -22,5 +22,33 @@ jobs:
       - name: install the package on this machine and record an event
         run: scripts/linux-smoke.sh dist/orangebox-*-linux-amd64.deb
       - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file docs/release-notes.md dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  macos:
+    # Adds the archive for macOS, and its sum, to the draft.
+    needs: linux
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.27"
+      - run: scripts/release-macos.sh "${GITHUB_REF_NAME#v}"
+      - name: install the archive on this machine and record events
+        run: |
+          name="orangebox-${GITHUB_REF_NAME#v}-macos"
+          tar -xzf "dist/$name.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$name"
+          "$GITHUB_WORKSPACE/scripts/macos-smoke.sh" --prebuilt
+      - name: add it to the draft
+        run: |
+          cd dist
+          archive="orangebox-${GITHUB_REF_NAME#v}-macos.tar.gz"
+          sums="orangebox-${GITHUB_REF_NAME#v}-SHA256SUMS"
+          gh release download "$GITHUB_REF_NAME" --pattern "$sums"
+          shasum -a 256 "$archive" >> "$sums"
+          gh release upload "$GITHUB_REF_NAME" "$archive" "$sums" --clobber
         env:
           GH_TOKEN: ${{ github.token }}

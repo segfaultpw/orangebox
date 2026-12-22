@@ -264,9 +264,30 @@ place is still stored, as `other`.
 ## macOS
 
 orangebox also runs on macOS, with the same log and the same commands: a
-log written on a Mac verifies on Linux and the other way round. There is
-no package yet; it is built and installed from a checkout, with Go 1.27
-or later and the Command Line Tools:
+log written on a Mac verifies on Linux and the other way round. The
+[releases](https://github.com/segfaultpw/orangebox/releases) have one
+archive for Intel and Apple Silicon. Installing it needs `make`, which
+comes with the Command Line Tools (`xcode-select --install`), and no Go:
+
+```sh
+version=0.1.0
+base=https://github.com/segfaultpw/orangebox/releases/download/v$version
+curl -fLO "$base/orangebox-$version-macos.tar.gz"
+curl -fLO "$base/orangebox-$version-SHA256SUMS"
+shasum -a 256 --ignore-missing -c "orangebox-$version-SHA256SUMS"
+tar -xzf "orangebox-$version-macos.tar.gz"
+cd "orangebox-$version-macos"
+sudo make install
+sudo /opt/orangebox/bin/orangebox init
+```
+
+Download it with `curl`, as above, and not with a browser: the programs
+are not signed by a developer Apple knows, and macOS refuses such a
+program when a browser has marked it as downloaded. Keep the directory:
+`sudo make uninstall` runs from it.
+
+To build it yourself instead, with Go 1.27 or later and the Command Line
+Tools:
 
 ```sh
 git clone https://github.com/segfaultpw/orangebox.git
@@ -281,8 +302,8 @@ the install does not have `/opt/orangebox/bin` on its `PATH` yet.
 
 `make build` also signs the two programs, ad hoc and with the hardened
 runtime, so that the loader ignores `DYLD_INSERT_LIBRARIES` and its like
-from the environment the hook and `verify` run in. Nothing is downloaded,
-so Gatekeeper has nothing to ask. `sudo make install` copies the files,
+from the environment the hook and `verify` run in; those of the archive
+are signed the same way. `sudo make install` copies the files,
 creates the hidden account and group `_orangebox` the daemon runs as, and
 starts nothing; `init` prints the key, adds you to the group and starts
 the daemon and your notifier, as on Linux. Open a new terminal afterwards
@@ -351,13 +372,14 @@ What differs from Linux:
   the firewall and the privacy database being switched off or changed.
   What they miss is under the known gaps in [docs/rules.md](docs/rules.md).
 
-To upgrade, pull, `make build` and `sudo make install` again. With a log
+To upgrade, unpack the new archive, or pull and `make build`, and run
+`sudo make install` again. With a log
 in place install restarts the daemon on the new program by itself; do not
 run `init` again, which refuses anyway. The same goes for an install
 after an uninstall that left the log.
 
-To uninstall, run `sudo make uninstall` from the checkout. It takes the
-jobs out of launchd, removes the hooks of the other harnesses and the
+To uninstall, run `sudo make uninstall` from the unpacked archive or the
+checkout. It takes the jobs out of launchd, removes the hooks of the other harnesses and the
 installed files, and leaves the log and its key state in
 `/var/db/orangebox`, rules you wrote, a configuration you changed and the
 `_orangebox` account, and prints the commands that remove those.
@@ -787,8 +809,8 @@ were lost and when.
   of the log, or every readable segment header, is deleted, the daemon
   raises `log-chains-lost` at every start, `verify` fails, and the way out
   is a new log and a new `init`.
-- **Linux with systemd, and macOS from a checkout.** No other system, and
-  on macOS no package and no suspend entry before a sleep (see
+- **Linux with systemd, and macOS.** No other system, and on macOS no
+  signed installer and no suspend entry before a sleep (see
   [macOS](#macos)).
 
 ## Adding a harness

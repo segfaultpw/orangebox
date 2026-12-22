@@ -5,8 +5,7 @@
 #
 #   scripts/release.sh <version, such as 0.1.0>
 #
-# macOS is installed from a checkout: a program that was downloaded needs a
-# signature Apple knows.
+# scripts/release-macos.sh builds the archive for macOS.
 set -eu
 NFPM=github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
 
