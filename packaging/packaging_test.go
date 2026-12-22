@@ -471,6 +471,31 @@ func TestMakeInstallIntoDestdir(t *testing.T) {
 	}
 }
 
+// TestLinuxPackagesHoldWhatMakeInstallInstalls: the .deb and the .rpm list
+// their files one by one, so that they own no directory of the system. A
+// file make install gains must be added there.
+func TestLinuxPackagesHoldWhatMakeInstallInstalls(t *testing.T) {
+	text := string(readFile(t, "linux/nfpm.yaml"))
+	var want, got []string
+	for _, f := range installedFiles {
+		want = append(want, f.path)
+	}
+	for _, m := range regexp.MustCompile(`(?m)^  - src: \$\{STAGE\}/(\S+)\n    dst: /(\S+)$`).FindAllStringSubmatch(text, -1) {
+		if m[1] != m[2] {
+			t.Errorf("%s is installed as %s", m[1], m[2])
+		}
+		got = append(got, m[1])
+	}
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("packaged files\n%v\nwant\n%v", got, want)
+	}
+	if !strings.Contains(text, "dst: /etc/orangebox/config.toml\n    type: config|noreplace\n") {
+		t.Error("an upgrade would replace a changed configuration")
+	}
+}
+
 func TestMakeInstallWithPrefixRewritesBinaryPaths(t *testing.T) {
 	linuxInstall(t)
 	bin := buildBinaries(t)

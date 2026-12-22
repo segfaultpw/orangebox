@@ -26,6 +26,18 @@ jobs:
           install-only: true
       - run: make check
 
+  packages:
+    # The packages of a release, and an install of one under systemd.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.27"
+      - run: scripts/release.sh 0.0.0
+      - run: scripts/linux-smoke.sh dist/orangebox-0.0.0-linux-amd64.deb
+
   macos:
     # The tests as the runner's user, then what needs root and a Mac: an
     # install, init, a recorded event, verify, rekey, a restart and the

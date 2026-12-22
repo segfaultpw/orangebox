@@ -1,0 +1,64 @@
+# The .deb and .rpm packages, built by scripts/release.sh, which sets the
+# variables. STAGE is what make install put in a DESTDIR; a test compares
+# the files listed here with those.
+name: orangebox
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: Gabriel <gabriel@segfault.pw>
+description: |
+  Tamper-evident audit trail for AI coding agents.
+  Records what coding agents such as Claude Code run, read and write in a
+  hash-chained, sealed log they cannot change, and flags dangerous calls.
+homepage: https://github.com/segfaultpw/orangebox
+license: Apache-2.0
+depends:
+  - systemd
+contents:
+  - src: ${STAGE}/usr/bin/orangebox
+    dst: /usr/bin/orangebox
+    expand: true
+  - src: ${STAGE}/usr/bin/orangeboxd
+    dst: /usr/bin/orangeboxd
+    expand: true
+  - src: ${STAGE}/usr/lib/systemd/system/orangeboxd.service
+    dst: /usr/lib/systemd/system/orangeboxd.service
+    expand: true
+  - src: ${STAGE}/usr/lib/systemd/system/orangeboxd.socket
+    dst: /usr/lib/systemd/system/orangeboxd.socket
+    expand: true
+  - src: ${STAGE}/usr/lib/systemd/system/orangeboxd-alerts.socket
+    dst: /usr/lib/systemd/system/orangeboxd-alerts.socket
+    expand: true
+  - src: ${STAGE}/usr/lib/systemd/user/orangebox-notify.service
+    dst: /usr/lib/systemd/user/orangebox-notify.service
+    expand: true
+  - src: ${STAGE}/usr/lib/sysusers.d/orangebox.conf
+    dst: /usr/lib/sysusers.d/orangebox.conf
+    expand: true
+  - src: ${STAGE}/usr/lib/tmpfiles.d/orangebox.conf
+    dst: /usr/lib/tmpfiles.d/orangebox.conf
+    expand: true
+  - src: ${STAGE}/etc/claude-code/managed-settings.d/50-orangebox.json
+    dst: /etc/claude-code/managed-settings.d/50-orangebox.json
+    expand: true
+  - src: ${STAGE}/etc/orangebox/config.toml
+    dst: /etc/orangebox/config.toml
+    type: config|noreplace
+    expand: true
+  - dst: /etc/orangebox/rules.d
+    type: dir
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/licenses/orangebox/LICENSE
+  - src: README.md
+    dst: /usr/share/doc/orangebox/README.md
+  - src: docs/*.md
+    dst: /usr/share/doc/orangebox/
+scripts:
+  postinstall: packaging/linux/postinstall.sh
+  preremove: packaging/linux/preremove.sh
+  postremove: packaging/linux/postremove.sh

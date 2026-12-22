@@ -20,7 +20,7 @@ through fakes, and nobody has seen it work.
 | The signed build and what it does to `DYLD_INSERT_LIBRARIES` | no | yes | the signature is checked |
 | The `resume` entry read off the clocks | yes, with clocks the test moves | yes, the same tests; the real clocks only while awake | no |
 | `verify` listing a gap as slept | yes | yes | no |
-| Desktop notifications through `osascript` | the arguments | `osascript` took the script and exited 0 | no |
+| Desktop notifications through `osascript` | the arguments | yes: a finding was shown as a banner within half a second, under the name Script Editor | no |
 | `status`: `install` and `policy` | yes | yes, on a Mac without an install | yes, on an install |
 | The tamper rules for the recorder's macOS paths and jobs | yes | yes | not applicable |
 

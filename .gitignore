@@ -11,3 +11,4 @@ docs/superpowers/
 /packaging/arch/orangebox/
 /packaging/arch/*.pkg.tar*
 /packaging/arch/*.log
+dist/
