@@ -39,6 +39,14 @@ func (cs *catState) installFromURL(v *view) {
 		case len(ops) > 0 && ops[0] == "dlx":
 			pkgs = ops[1:]
 		}
+	case b == "brew":
+		_, ops := scanArgs(args, optSpec{})
+		switch {
+		case len(ops) > 1 && (ops[0] == "install" || ops[0] == "reinstall" || ops[0] == "upgrade"):
+			pkgs = ops[1:]
+		case len(ops) > 2 && ops[0] == "tap":
+			pkgs = ops[2:]
+		}
 	case b == "cargo":
 		opts, ops := scanArgs(args, optSpec{long: set("--git", "--branch", "--tag", "--rev", "--root", "--path")})
 		if len(ops) > 0 && ops[0] == "install" && hasOpt(opts, "--git") {

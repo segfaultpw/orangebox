@@ -20,6 +20,8 @@ const (
 	langUnit   = "unit"
 	langMake   = "makefile"
 	langDocker = "dockerfile"
+	// langPlist is a launchd job.
+	langPlist = "launchd job"
 )
 
 // consumed reports the reading of a file another program runs commands
@@ -29,7 +31,7 @@ const (
 // also sees the syntax the first reading does not model.
 func consumed(lang string) bool {
 	switch lang {
-	case langCron, langSSH, langUnit, langMake, langDocker:
+	case langCron, langSSH, langUnit, langMake, langDocker, langPlist:
 		return true
 	}
 	return false
@@ -158,6 +160,8 @@ func commandsOf(lang, text string) commands {
 		makeCommands(&c, text)
 	case langDocker:
 		dockerCommands(&c, text)
+	case langPlist:
+		plistCommands(&c, text)
 	}
 	return c
 }
@@ -868,6 +872,8 @@ func formats(k, text string) []string {
 		return []string{langDocker}
 	case unitSuffixes[base[dot:]] || strings.Contains(k, "/systemd/"):
 		return []string{langUnit}
+	case strings.HasSuffix(base, ".plist"):
+		return []string{langPlist}
 	case base == "ssh_config" || strings.HasSuffix(base, ".ssh") || strings.Contains(k, "/.ssh/"):
 		return []string{langSSH}
 	case strings.Contains(strings.ToLower(base), "cron") || strings.Contains(k, "/cron"):
@@ -1077,6 +1083,9 @@ func (ls *quoted) list(i int) ([]string, int) {
 // words, of which the one after -c is the command; and in perl, ruby and
 // php what stands between backticks or after system and exec.
 func shellOuts(text, lang string) []string {
+	if lang == LangAppleScript {
+		return appleShellOuts(text)
+	}
 	var out []string
 	add := func(cmd string) {
 		if strings.TrimSpace(cmd) != "" && len(cmd) <= maxFileText && len(out) < maxShellOuts {

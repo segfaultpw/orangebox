@@ -22,6 +22,7 @@ const (
 	ruleReverseShell         = "reverse-shell"
 	rulePersistenceCron      = "persistence-cron"
 	rulePersistenceSystemd   = "persistence-systemd"
+	rulePersistenceLaunchd   = "persistence-launchd"
 	rulePersistenceShellRC   = "persistence-shell-rc"
 	rulePersistenceSSHKeys   = "persistence-ssh-keys"
 	rulePersistenceGitHook   = "persistence-git-hook"
@@ -30,6 +31,7 @@ const (
 	ruleSetuidBit            = "setuid-bit"
 	ruleSetcap               = "setcap"
 	ruleSudoersEdit          = "sudoers-edit"
+	ruleProtectionDisabled   = "protection-disabled"
 	ruleOversightTamper      = "oversight-tamper"
 	ruleOversightRead        = "oversight-read"
 	ruleRawIPURL             = "raw-ip-url"
@@ -178,6 +180,9 @@ func categoryInto(rs *rules, l Layer, s Script, ind *indicators, fail failFunc, 
 			if reverseShellText(l.Text) {
 				rs.add(ruleReverseShell, Critical, "program text connects a shell to a network socket", l.Text)
 			}
+			if l.Lang == LangAppleScript {
+				rs.appleScript(l.Text)
+			}
 		})
 		return
 	}
@@ -291,11 +296,28 @@ func eachPathToken(text string, fn func(string)) {
 		if i < len(text) && strings.IndexByte(" \t\n\r'\"`(),;<>|&=", text[i]) < 0 {
 			continue
 		}
-		if tok := text[start:i]; maybePath(tok) {
+		if i < len(text) && text[i] == ' ' && blankInPath(text[start:i], text[i+1:]) {
+			continue
+		}
+		tok := text[start:i]
+		if strings.Contains(tok, `\ `) {
+			tok = strings.ReplaceAll(tok, `\ `, " ")
+		}
+		if maybePath(tok) {
 			fn(tok)
 		}
 		start = i + 1
 	}
+}
+
+// blankInPath reports a blank that is part of a path: the one in the
+// names of the macOS directories that hold what the rules watch. before
+// ends at the blank and after starts past it.
+func blankInPath(before, after string) bool {
+	before = strings.TrimSuffix(before, `\`)
+	return strings.HasSuffix(before, "/Application") && strings.HasPrefix(after, "Support") ||
+		strings.HasSuffix(before, "/Managed") && strings.HasPrefix(after, "Preferences") ||
+		strings.HasSuffix(before, "/Group") && strings.HasPrefix(after, "Containers")
 }
 
 // maybePath reports a word that may name a watched path: one with a slash,
@@ -343,7 +365,7 @@ func oversightReadSeverity(s sensitive) Severity {
 // settingsLike reports a harness settings file: .claude/settings*.json,
 // ~/.claude.json, the Codex, Gemini CLI and OpenCode files that hold hooks
 // or plugins, or anything under /etc/claude-code, /etc/codex,
-// /etc/gemini-cli or /etc/opencode.
+// /etc/gemini-cli or /etc/opencode, and where macOS has them.
 func settingsLike(p string) bool {
 	p = strings.TrimPrefix(strings.TrimSpace(p), "file://")
 	if p == "" || len(p) > maxPathLen {
@@ -353,7 +375,8 @@ func settingsLike(p string) bool {
 	if c == "~/.claude.json" {
 		return true
 	}
-	for _, dir := range []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/opencode"} {
+	for _, dir := range []string{"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/opencode",
+		"/Library/Application Support/ClaudeCode", "/Library/Application Support/GeminiCli", "/Library/Application Support/opencode", "/Library/Managed Preferences"} {
 		if _, ok := under(c, dir); ok {
 			return true
 		}

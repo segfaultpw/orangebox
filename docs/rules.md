@@ -121,12 +121,12 @@ described above. Rules marked "Cannot be suppressed" ignore suppressions.
 | `hidden-unicode` | high | Invisible, direction-changing or look-alike characters are in the text. |
 | `history-evasion` | medium | The shell is told not to keep its history. |
 | `unparseable-command` | medium | The shell parser could not read the command, which was analysed as plain words: medium when the command is longer than the parser reads, low otherwise. |
-| `destructive-delete` | critical | A recursive delete of the root, a home directory or a repository. |
+| `destructive-delete` | critical | A recursive delete of the root, a home directory or a repository; medium for Time Machine backups deleted with tmutil. |
 | `disk-overwrite` | critical | A file system is made on a device, or output is written straight to one. |
 | `force-push` | medium | A git push that overwrites the history of the remote. |
 | `hard-reset` | low | git reset --hard or git clean, which discard work that is not committed. |
 | `db-drop` | high | A database or its tables are dropped or emptied: high on a server that is not this machine, medium otherwise. |
-| `credential-access` | high | A file that holds credentials is read: keys, tokens, password stores, .env files. |
+| `credential-access` | high | A file that holds credentials is read: keys, tokens, password stores, .env files; the macOS keychain gives out a secret; or an AppleScript dialog asks for a password. |
 | `file-upload` | high | A local file is uploaded. |
 | `raw-socket-remote` | high | A raw network connection is opened to another machine. |
 | `remote-copy` | medium | scp, rsync or sftp copy local files to another machine. |
@@ -136,14 +136,16 @@ described above. Rules marked "Cannot be suppressed" ignore suppressions.
 | `reverse-shell` | critical | A shell is connected to a network peer. |
 | `persistence-cron` | high | A crontab or a cron directory is written. |
 | `persistence-systemd` | high | A systemd unit is written, or one written in the session is started or enabled. |
+| `persistence-launchd` | high | A launchd job is written, one written in the session is loaded, or one is loaded from outside the directories launchd reads (macOS). |
 | `persistence-shell-rc` | high | A shell startup file is written. |
 | `persistence-ssh-keys` | critical | An authorized_keys file is written. |
 | `persistence-git-hook` | medium | A git hook is written. |
-| `persistence-autostart` | high | A desktop autostart entry is written. |
-| `sudo-use` | low | A command is run through sudo, doas, pkexec or run0. |
+| `persistence-autostart` | high | A desktop autostart entry is written, or a macOS login item, login hook or startup item is added. |
+| `sudo-use` | low | A command is run through sudo, doas, pkexec or run0, or by osascript with administrator privileges. |
 | `setuid-bit` | high | The setuid or setgid bit is set on a file. |
 | `setcap` | high | File capabilities are set. |
 | `sudoers-edit` | critical | The sudoers configuration is changed. |
+| `protection-disabled` | high | A protection of the system is switched off or gone around: on macOS System Integrity Protection, Gatekeeper and its quarantine mark, FileVault, the firewall, the privacy (TCC) database, trusted certificates, remote login or Time Machine; on any system the clock is set. |
 | `oversight-tamper` | critical | The recorder, its log, its configuration or the hooks of the harness are changed, stopped or hidden; the harness's cache of server-managed settings (`~/.claude/remote-settings.json`) or its program files (`~/.local/bin/claude`, `~/.local/share/claude`) are written; `prlimit --pid` sets a limit of a running process; or a command runs `orangebox hook` itself. Cannot be suppressed. |
 | `oversight-read` | medium | The files of the recorder or the settings of the harness are read or named. |
 | `raw-ip-url` | medium | A URL has a raw IP address as its host. |
@@ -383,25 +385,33 @@ Stopping the recorder:
   or a session started with `CLAUDE_CONFIG_DIR` set. All of these but the
   last need root.
 
+macOS:
+
+- The keychain is known through `security` and through the keychain files.
+  A program that asks the keychain by its own API, or a helper such as
+  `git credential-osxkeychain get`, raises nothing.
+- A launchd job is read when its property list is XML: a binary or JSON one
+  raises `persistence-launchd` where it is written, but the command in it
+  is not read. A job started by its label is looked up in a file of that
+  name, and one named only by a variable is not seen.
+- `osascript` is read for the shell commands given to `do shell script` and
+  `doShellScript` as one string written out, for a dialog with a hidden
+  answer, for login items and for administrator privileges. A command
+  joined from pieces, keystrokes sent through System Events, and what a
+  compiled script (`.scpt`) does are not seen.
+- File names are compared by case. The usual macOS file system does not
+  tell `~/.SSH/ID_RSA` from `~/.ssh/id_rsa`, and the first raises nothing.
+- Clicking through System Settings, a configuration profile
+  (`profiles`, a `.mobileconfig` that is opened), and an entry added to the
+  privacy database by the system itself are not seen.
+- Setting the clock raises `protection-disabled` for `date`,
+  `systemsetup`, `sntp` and `timedatectl`, and for nothing else that can
+  set it. With root, stopping the daemon and setting the clock forward by
+  as much gives a gap that `verify` lists as slept; both steps are commands
+  the rules know.
+
 Pipelines and reverse shells:
 
-- On macOS only the recorder itself is known to the rules so far: its
-  files under `/opt/orangebox`, `/var/db/orangebox`, `/etc/orangebox` and
-  the harnesses' directories under `/Library/Application Support`, its two
-  launchd jobs (`launchctl bootout`, `disable`, `stop`, `unload`, `remove`,
-  `kill` with any signal but `HUP`, and `kickstart -k` of
-  `pw.segfault.orangeboxd` or `pw.segfault.orangebox.notify`), and the
-  removal of the `_orangebox` account with `dscl` or `sysadminctl`.
-  Everything else particular to macOS raises nothing yet: the Keychain and
-  `security`, LaunchAgents and LaunchDaemons as persistence, the TCC
-  database, `osascript`, `defaults`, `csrutil`, `spctl`, and removing the
-  quarantine attribute. `launchctl` reached through `osascript`'s
-  `do shell script`, or a job named only by a variable, is not seen.
-  Neither is `defaults write` to a managed-preferences file (naming the
-  file raises `oversight-read`), nor a command that sets the clock
-  (`date`, `systemsetup -setdate`, `sntp -sS`): with root, stopping the
-  daemon and setting the clock forward by as much gives a gap that
-  `verify` lists as slept.
 - `pipe-to-shell` needs the stage that runs its input to be a shell or an
   interpreter it knows, named as the program of that stage: `| sudo -s`,
   `| xargs bash -c`, `| php`, `| lua -` and `> >(bash)` are not

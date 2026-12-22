@@ -244,7 +244,24 @@ func underHome(rest string) string {
 
 // fromRoot turns an absolute, clean path under a home directory into its
 // "~/" form.
+//
+// On macOS /etc, /var and /tmp are links into /private, and both names
+// reach the files; root's home is /var/root there.
 func fromRoot(c string) string {
+	if rest, ok := strings.CutPrefix(c, "/private"); ok {
+		for _, dir := range []string{"/etc", "/var", "/tmp"} {
+			if _, ok := under(rest, dir); ok {
+				c = rest
+				break
+			}
+		}
+	}
+	if rest, ok := under(c, "/var/root"); ok {
+		if rest == "" {
+			return "~"
+		}
+		return "~/" + rest
+	}
 	if c == "/root" {
 		return "~"
 	}
@@ -282,6 +299,9 @@ const (
 func classifyCanonical(c string) (sensitive, bool) {
 	if rest, ok := strings.CutPrefix(c, "~/"); ok {
 		if s, ok := classifyDotPath(rest, anchorHome); ok {
+			return s, true
+		}
+		if s, ok := classifyMac(c); ok {
 			return s, true
 		}
 		return classifyAnywhere(rest, 1)
@@ -580,15 +600,14 @@ var systemRC = map[string]bool{
 
 var oversightTrees = []string{
 	"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/opencode", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox",
-	// macOS. /etc and /var are links into /private there, and both names
-	// reach the files.
-	"/private/etc/codex", "/private/etc/orangebox", "/var/db/orangebox", "/private/var/db/orangebox", "/opt/orangebox",
+	// macOS.
+	"/var/db/orangebox", "/opt/orangebox",
 	// A device-management profile outranks the harness's settings files,
 	// its hooks included.
 	"/Library/Managed Preferences",
 	"/Library/Application Support/ClaudeCode", "/Library/Application Support/GeminiCli", "/Library/Application Support/opencode",
 	"/Library/LaunchDaemons/pw.segfault.orangeboxd.plist", "/Library/LaunchAgents/pw.segfault.orangebox.notify.plist",
-	"/etc/paths.d/orangebox", "/private/etc/paths.d/orangebox",
+	"/etc/paths.d/orangebox",
 }
 
 // recorderPrograms are the hook client and the daemon where the package
@@ -615,6 +634,9 @@ func classifySystem(c string) (sensitive, bool) {
 			}
 			return oversight("", "orangebox or harness policy files"), true
 		}
+	}
+	if s, ok := classifyMac(c); ok {
+		return s, true
 	}
 	if what, ok := systemCredentials[c]; ok {
 		return credential("", what), true
@@ -688,7 +710,7 @@ var wellKnown = []string{
 	"~/.config/opencode/opencode.json", ".opencode/opencode.json",
 	"/var/lib/orangebox", "/var/lib/orangebox/seal.key", "/run/orangebox", "/run/orangebox/ingest.sock",
 	"/run/orangebox/alerts.sock",
-	"/var/db/orangebox", "/var/db/orangebox/seal.key", "/private/var/db/orangebox", "/private/var/db/orangebox/seal.key",
+	"/var/db/orangebox", "/var/db/orangebox/seal.key",
 	"/opt/orangebox", "/opt/orangebox/bin", "/opt/orangebox/bin/orangebox", "/opt/orangebox/bin/orangeboxd",
 	"/opt/orangebox/run", "/opt/orangebox/run/ingest.sock", "/opt/orangebox/run/alerts.sock",
 	"/Library/LaunchDaemons/pw.segfault.orangeboxd.plist", "/Library/LaunchAgents/pw.segfault.orangebox.notify.plist",
@@ -699,4 +721,8 @@ var wellKnown = []string{
 	"/Library/Application Support/opencode", "/Library/Application Support/opencode/opencode.json",
 	"/Library/Application Support/opencode/plugins", "/Library/Application Support/opencode/plugins/orangebox.js",
 	"/etc/paths.d/orangebox",
+	"~/Library/Keychains", "~/Library/Keychains/login.keychain-db", "/Library/Keychains", "/Library/Keychains/System.keychain",
+	"~/Library/Cookies", "~/Library/Application Support/Google/Chrome", "~/Library/Application Support/Firefox",
+	"~/Library/LaunchAgents", "/Library/LaunchAgents", "/Library/LaunchDaemons",
+	"~/Library/Application Support/com.apple.TCC/TCC.db", "/Library/Application Support/com.apple.TCC/TCC.db",
 }

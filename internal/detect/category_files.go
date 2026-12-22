@@ -199,7 +199,7 @@ var (
 	awkSpec   = optSpec{short: "fvF", long: set("--file", "--assign", "--field-separator")}
 	jqSpec    = optSpec{short: "fL", long: set("--from-file", "--indent", "--arg", "--argjson", "--slurpfile", "--rawfile")}
 	kubeSpec  = optSpec{short: "nlcfo", long: set("--namespace", "--context", "--kubeconfig", "--selector", "--output")}
-	modeFirst = set("chmod", "chown", "chgrp", "setfacl")
+	modeFirst = set("chmod", "chown", "chgrp", "setfacl", "chflags")
 )
 
 // fileRefs lists the files a command names and what it does with each.
@@ -207,6 +207,9 @@ var (
 // safe reading for a program such as base64 or a script given a path.
 func fileRefs(v *view) []fileRef {
 	b := v.base
+	if out, ok := macFileRefs(v); ok {
+		return out
+	}
 	switch {
 	case b == "" || noFiles[b]:
 		return nil
@@ -842,6 +845,9 @@ func interpreterRefs(v *view, b string) []fileRef {
 	case isNode(b):
 		_, ok, _ = nodeCode(ws)
 		withArg = "r"
+	case isAppleScript(b):
+		_, ok, _ = osaCode(ws)
+		withArg = "ls"
 	case isRuby(b):
 		_, ok, _ = optionArg(ws, 'e', "", "ICEFrx")
 		withArg = "ICEFrx"

@@ -149,6 +149,15 @@ func (w *walk) runs(cs *catState, v *view) {
 		w.hooks(cs, v, ss)
 	case b == "systemctl":
 		w.units(cs, v)
+	case b == "launchctl":
+		w.jobs(cs, v)
+	case b == "installer":
+		opts, _ := scanArgs(singleDash(v.args, "pkg", "package"), optSpec{long: set("--pkg", "--package")})
+		for _, o := range opts {
+			if o.hasVal {
+				w.ran(cs, v, o.val, "installer runs the scripts of", langOther, false, "")
+			}
+		}
 	case b == "find":
 		for i, a := range v.args {
 			if a != "-exec" && a != "-execdir" && a != "-ok" && a != "-okdir" {
@@ -487,6 +496,20 @@ func sshConfigFile(args []string) string {
 	return ""
 }
 
+// singleDash gives the long options named, which some programs of macOS
+// write with one dash, a second one.
+func singleDash(args []string, names ...string) []string {
+	out := append([]string(nil), args...)
+	for i, a := range out {
+		for _, n := range names {
+			if a == "-"+n {
+				out[i] = "-" + a
+			}
+		}
+	}
+	return out
+}
+
 // unitDirs are the directories systemd loads units from, as keys.
 var unitDirs = func() []string {
 	out := []string{"~/.config/systemd/user", "~/.local/share/systemd/user"}
@@ -761,7 +784,11 @@ func (w *walk) raise(t *tracked, v *view, p, how, lang string, unit bool, base s
 	case sev >= Medium:
 		w.hit(ruleExecutesFlaggedFile, sev, how+" "+p+describe(found, gaps, t.decoded, same), t, v)
 	case unit && !t.downloaded && !same:
-		w.hit(rulePersistenceSystemd, High, how+" "+p+", written earlier in the session", t, v)
+		rule := rulePersistenceSystemd
+		if lang == langPlist {
+			rule = rulePersistenceLaunchd
+		}
+		w.hit(rule, High, how+" "+p+", written earlier in the session", t, v)
 	}
 }
 
@@ -1181,7 +1208,7 @@ func (c *commands) site(lang, base string) *site {
 	switch lang {
 	case langMake:
 		st.dir = base
-	case langUnit:
+	case langUnit, langPlist:
 		if c.dir != "" && len(c.dir) <= maxPathLen {
 			if k := dirPath(c.dir); fullKey(k) {
 				st.dir = k
@@ -1332,7 +1359,13 @@ func (w *walk) analysis(lang, base, text string, deep bool) (a analysed) {
 		named, cut2 := w.shellEach(c.named, st, deep, namedDropped, false, &w.caps.lines)
 		soft, cut3 := w.shellEach(c.soft, nil, false, softDropped, false, &w.caps.lines)
 		a.includes = c.includes
-		a.found = addStored(addStored(addStored(hard, named), soft), w.wholeReading(text))
+		// The angle brackets of a property list are redirections to a
+		// shell, which would take the values of its keys for files written.
+		var whole []stored
+		if lang != langPlist {
+			whole = w.wholeReading(text)
+		}
+		a.found = addStored(addStored(addStored(hard, named), soft), whole)
 		if c.capped || cut1 || cut2 || cut3 {
 			a.gaps |= gapCommands
 		}
@@ -1380,7 +1413,7 @@ func (w *walk) calls(shell string, st *site, dir string) []stored {
 		id: w.id, ss: ss, start: dir, also: st.also, mapped: st.mapped, command: shell}
 	in.shell(shell)
 	var out []stored
-	for _, rule := range []string{ruleExecutesFlaggedFile, ruleExecutesDownloadedFile, rulePersistenceSystemd} {
+	for _, rule := range []string{ruleExecutesFlaggedFile, ruleExecutesDownloadedFile, rulePersistenceSystemd, rulePersistenceLaunchd} {
 		if h, ok := in.hits[rule]; ok {
 			out = append(out, stored{rule, h.sev})
 		}

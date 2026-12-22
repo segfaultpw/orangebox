@@ -48,6 +48,8 @@ func scriptLanguage(p, content string) string {
 		return LangShell
 	case unitSuffixes[base[dot:]]:
 		return langUnit
+	case base[dot:] == ".plist":
+		return langPlist
 	}
 	switch base[dot:] {
 	case ".sh", ".bash", ".zsh", ".command":
@@ -58,6 +60,8 @@ func scriptLanguage(p, content string) string {
 		return LangPerl
 	case ".js", ".mjs", ".cjs":
 		return LangNode
+	case ".applescript", ".scpt", ".jxa":
+		return LangAppleScript
 	case ".rb":
 		return langRuby
 	case ".php":
@@ -78,6 +82,8 @@ func interpreterLanguage(name string) string {
 		return LangPerl
 	case isNode(name):
 		return LangNode
+	case isAppleScript(name):
+		return LangAppleScript
 	case isRuby(name):
 		return langRuby
 	case isVersioned(name, "php"):

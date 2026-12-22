@@ -249,17 +249,20 @@ git clone https://github.com/segfaultpw/orangebox.git
 cd orangebox
 make build
 sudo make install
-sudo orangebox init
+sudo /opt/orangebox/bin/orangebox init
 ```
+
+`init` is called by its full path because a terminal that was open before
+the install does not have `/opt/orangebox/bin` on its `PATH` yet.
 
 `make build` also signs the two programs, ad hoc and with the hardened
 runtime, so that the loader ignores `DYLD_INSERT_LIBRARIES` and its like
 from the environment the hook and `verify` run in. Nothing is downloaded,
 so Gatekeeper has nothing to ask. `sudo make install` copies the files,
 creates the hidden account and group `_orangebox` the daemon runs as, and
-starts nothing; `sudo orangebox init` prints the key, adds you to the
-group and starts the daemon and your notifier, as on Linux. Open a new
-terminal afterwards so that `orangebox` is on your `PATH`.
+starts nothing; `init` prints the key, adds you to the group and starts
+the daemon and your notifier, as on Linux. Open a new terminal afterwards
+so that `orangebox` is on your `PATH`.
 
 What is where:
 
@@ -320,10 +323,11 @@ What differs from Linux:
   daemon with `sudo launchctl kickstart -k system/pw.segfault.orangeboxd`.
   `init` and `rekey` take `--no-systemd` to leave launchd alone, but
   `rekey` cannot find the daemon without launchd on macOS and refuses.
-- **The detection rules know little of macOS yet.** They know the
-  recorder's own files, launchd jobs and account; the Keychain, launchd
-  as persistence, the privacy database and the rest are listed under the
-  known gaps in [docs/rules.md](docs/rules.md).
+- **The detection rules know macOS.** Besides the recorder's own files,
+  jobs and account they know the keychain, launchd jobs and login items as
+  persistence, `osascript`, and System Integrity Protection, Gatekeeper,
+  the firewall and the privacy database being switched off or changed.
+  What they miss is under the known gaps in [docs/rules.md](docs/rules.md).
 
 To upgrade, pull, `make build` and `sudo make install` again. With a log
 in place install restarts the daemon on the new program by itself; do not
@@ -705,8 +709,8 @@ were lost and when.
   raises `log-chains-lost` at every start, `verify` fails, and the way out
   is a new log and a new `init`.
 - **Linux with systemd, and macOS from a checkout.** No other system, and
-  on macOS no package, no suspend entry before a sleep and few detection
-  rules of its own yet (see [macOS](#macos)).
+  on macOS no package and no suspend entry before a sleep (see
+  [macOS](#macos)).
 
 ## Adding a harness
 

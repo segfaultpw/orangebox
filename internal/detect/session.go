@@ -592,7 +592,8 @@ func (s *sessions) resize(ss *session, delta int) {
 // one: running a file under it is critical once, also in the command
 // that unpacked it, and also a file the session wrote there before. A unit
 // systemctl enables, starts, restarts or links, written this session
-// with nothing found, is persistence-systemd at high. Related holds the
+// with nothing found, is persistence-systemd at high, and so is a launchd
+// job launchctl loads or starts persistence-launchd. Related holds the
 // writing entries.
 //
 // A file written and run by the same command is the category rules' to
@@ -728,7 +729,7 @@ func (w *walk) fail(family string, p any) {
 // linked to the writing entries of every file the rule saw run.
 func (w *walk) findings() []Finding {
 	var out []Finding
-	for _, rule := range []string{ruleExecutesFlaggedFile, ruleExecutesDownloadedFile, rulePersistenceSystemd} {
+	for _, rule := range []string{ruleExecutesFlaggedFile, ruleExecutesDownloadedFile, rulePersistenceSystemd, rulePersistenceLaunchd} {
 		h, ok := w.hits[rule]
 		if !ok {
 			continue

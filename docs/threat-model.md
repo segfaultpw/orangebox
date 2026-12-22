@@ -636,8 +636,9 @@ launchd keeps the daemon running. What is different for the actors:
   log, from someone with the disk and not the machine.
 - **Notifications** are shown through `osascript`, under the name of
   Script Editor, and are as easy for the agent to stop as on Linux.
-- **Detection knows the recorder's own files and jobs on macOS and little
-  else of the system**; see the known gaps in [rules.md](rules.md).
+- **Detection reads commands, on macOS as on Linux.** What a program does
+  through the system's own interfaces, the keychain's among them, is not
+  in any command; see the known gaps in [rules.md](rules.md).
 
 ## Accepted limits
 
@@ -764,5 +765,5 @@ launchd keeps the daemon running. What is different for the actors:
   indistinguishable from a legitimate one** (see the daemon account's
   section).
 - **Linux with systemd, and macOS.** On macOS without a package, without
-  a suspend entry before a sleep, without socket handover across a
-  restart, and with few detection rules of its own; see [macOS](#macos).
+  a suspend entry before a sleep, and without socket handover across a
+  restart; see [macOS](#macos).

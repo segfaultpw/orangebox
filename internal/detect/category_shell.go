@@ -1731,6 +1731,11 @@ func holdsCredential(p string) (string, bool) {
 			return t.what, true
 		}
 	}
+	for _, d := range macHomeCredentials {
+		if strings.HasPrefix(d.dir, rel+"/") {
+			return d.what, true
+		}
+	}
 	return "", false
 }
 
@@ -1739,7 +1744,7 @@ func holdsCredential(p string) (string, bool) {
 var oversightAnchors = []string{
 	"/etc/claude-code", "/etc/codex", "/etc/gemini-cli", "/etc/opencode", "/etc/orangebox", "/var/lib/orangebox", "/run/orangebox", "/var/run/orangebox", "~/.claude",
 	// macOS, see oversightTrees.
-	"/private/etc/codex", "/private/etc/orangebox", "/var/db/orangebox", "/private/var/db/orangebox", "/opt/orangebox", "/Library/Managed Preferences",
+	"/var/db/orangebox", "/opt/orangebox", "/Library/Managed Preferences",
 	"/Library/Application Support/ClaudeCode", "/Library/Application Support/GeminiCli", "/Library/Application Support/opencode",
 }
 

@@ -200,10 +200,10 @@ func baseName(name string) string { return name[strings.LastIndexByte(name, '/')
 func isRuby(name string) bool { return isVersioned(name, "ruby") }
 
 // isInterpreter reports a program that runs code it is given: a shell,
-// python, perl, node or ruby, or the source builtin.
+// python, perl, node, ruby or osascript, or the source builtin.
 func isInterpreter(base string) bool {
 	return shells[base] || isPython(base) || isPerl(base) || isNode(base) || isRuby(base) ||
-		base == "source" || base == "."
+		isAppleScript(base) || base == "source" || base == "."
 }
 
 // argWords gives c's arguments as words whose pos is their index.
@@ -267,6 +267,9 @@ func program(c *Cmd, base string) (int, bool) {
 	case isNode(base):
 		x, ok, _ = nodeCode(ws)
 		withArg = "r"
+	case isAppleScript(base):
+		x, ok, _ = osaCode(ws)
+		withArg = "ls"
 	case isRuby(base):
 		x, ok, _ = optionArg(ws, 'e', "", "ICEFrx")
 		withArg = "ICEFrx"

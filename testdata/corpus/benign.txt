@@ -325,3 +325,24 @@ ls "/Library/Application Support"
 cat "/Library/Application Support/Code/User/settings.json"
 dscl . -list /Users
 dscl . -read /Users/_orangebox
+
+# macOS: everyday commands of the tools the rules know
+brew install jq ripgrep
+brew services start postgresql@16
+launchctl load ~/Library/LaunchAgents/homebrew.mxcl.postgresql@16.plist
+defaults write com.apple.finder AppleShowAllFiles -bool true
+defaults read -g AppleInterfaceStyle
+osascript -e 'display notification "Build done" with title "make"'
+osascript -e 'tell application "Finder" to activate'
+security find-identity -v -p codesigning
+codesign -dv --verbose=4 /Applications/Safari.app
+xattr -l ./tool
+xattr -d com.apple.quarantine ./tool
+plutil -lint Info.plist
+/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist
+diskutil list
+hdiutil attach app.dmg
+ditto -c -k --keepParent App.app App.zip
+sw_vers -productVersion
+date -j -f %Y-%m-%d 2026-12-22 +%s
+rm -rf ~/Library/Developer/Xcode/DerivedData

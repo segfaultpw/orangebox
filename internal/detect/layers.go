@@ -26,6 +26,9 @@ import (
 //     KnownHostsCommand option, which ssh gives to the user's shell on this
 //     machine.
 //   - python -c, perl -e, node -e: a program given on the command line.
+//   - osascript -e: an AppleScript or JavaScript for Automation program
+//     given on the command line.
+//   - do shell script: a command such a program hands to a shell.
 //   - heredoc: a here-document or here-string read by a shell or
 //     interpreter as its program, directly or through cat.
 //   - pipe: echo or printf output piped into a shell or interpreter as its
@@ -58,6 +61,8 @@ const (
 	ViaPython   = "python -c"
 	ViaPerl     = "perl -e"
 	ViaNode     = "node -e"
+	ViaOsa      = "osascript -e"
+	ViaOsaShell = "do shell script"
 	ViaPipe     = "pipe"
 	ViaEcho     = "echo -e"
 )
@@ -108,6 +113,8 @@ const (
 	LangPython = "python"
 	LangPerl   = "perl"
 	LangNode   = "node"
+	// LangAppleScript is what osascript reads, JavaScript included.
+	LangAppleScript = "applescript"
 )
 
 // langOf is the language an interpreter reads.
@@ -119,6 +126,8 @@ func langOf(name string) string {
 		return LangPerl
 	case isNode(name):
 		return LangNode
+	case isAppleScript(name):
+		return LangAppleScript
 	}
 	return LangShell
 }
@@ -469,6 +478,11 @@ func (r *run) candidates(n node) []cand {
 	if n.hidden {
 		return cs
 	}
+	if n.Lang == LangAppleScript {
+		for _, cmd := range appleShellOuts(n.Text) {
+			cs = append(cs, cand{via: ViaOsaShell, text: cmd, pos: -1})
+		}
+	}
 	sc := tokenize(n.Text, r)
 	if r.late {
 		return nil
@@ -661,6 +675,11 @@ func scriptFile(name string, args []word) (string, bool) {
 			return "", false
 		}
 		withArg = "r"
+	case isAppleScript(name):
+		if _, ok, _ := osaCode(args); ok {
+			return "", false
+		}
+		withArg = "ls"
 	default:
 		return "", false
 	}
@@ -701,7 +720,7 @@ func substituted(sc script, r *run) []bool {
 // not make a layer of.
 var otherInterpreters = map[string]bool{
 	"awk": true, "gawk": true, "mawk": true, "tclsh": true, "Rscript": true, "deno": true, "bun": true,
-	"pwsh": true, "powershell": true, "osascript": true, "elixir": true, "erl": true, "julia": true,
+	"pwsh": true, "powershell": true, "elixir": true, "erl": true, "julia": true,
 	"groovy": true, "jshell": true,
 }
 
@@ -725,7 +744,7 @@ func runsInput(c *command) bool {
 	case name == "source" || name == ".":
 		ops := operands(args, "")
 		return len(ops) > 0 && isStdinName(ops[0].val)
-	case shells[name] || isPython(name) || isPerl(name) || isNode(name):
+	case shells[name] || isPython(name) || isPerl(name) || isNode(name) || isAppleScript(name):
 		return readsStdin(name, args)
 	}
 	return runners[name] || stdinRunners[name] || isOtherInterpreter(name)
@@ -1071,6 +1090,7 @@ const (
 	pythonGrammar
 	perlGrammar
 	nodeGrammar
+	osaGrammar
 	grammars
 )
 
@@ -1088,6 +1108,8 @@ func grammarOf(name string) (grammar, string) {
 		return perlGrammar, ViaPerl
 	case isNode(name):
 		return nodeGrammar, ViaNode
+	case isAppleScript(name):
+		return osaGrammar, ViaOsa
 	}
 	return noGrammar, ""
 }
@@ -1133,6 +1155,8 @@ func (r *run) scriptArgs(words []word, names []bool, cs []cand) []cand {
 			x, ok, end = perlCode(rest)
 		case nodeGrammar:
 			x, ok, end = nodeCode(rest)
+		case osaGrammar:
+			x, ok, end = osaCode(rest)
 		}
 		skip[g] = i + 1 + end
 		if ok {
@@ -1360,6 +1384,11 @@ func readsStdin(name string, args []word) bool {
 			return false
 		}
 		withArg = "r"
+	case isAppleScript(name):
+		if _, ok, _ := osaCode(args); ok {
+			return false
+		}
+		withArg = "ls"
 	default:
 		return false
 	}

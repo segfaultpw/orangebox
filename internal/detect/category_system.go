@@ -134,6 +134,7 @@ func (cs *catState) system(v *view) {
 			rs.add(ruleReverseShell, Critical, b+" program connects a shell to a network socket", v.evidence())
 		}
 	}
+	cs.macos(v)
 	cs.dbDrop(v)
 }
 
@@ -189,6 +190,8 @@ func (cs *catState) disk(v *view, target, msg string) {
 var systemDirs = set(
 	"/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/sbin", "/srv", "/sys",
 	"/usr", "/var",
+	// macOS.
+	"/Applications", "/Library", "/System", "/Users", "/Volumes", "/private", "~/Library",
 )
 
 // deleteTarget reports an operand, as written and as resolved against a
@@ -288,7 +291,7 @@ func (cs *catState) findDelete(v *view) {
 // blockDevices are the name prefixes of block devices under /dev.
 var blockDevices = []string{
 	"sd", "hd", "vd", "xvd", "nvme", "mmcblk", "dm-", "md", "loop", "sr", "nbd", "zram", "rbd", "mtd", "ubi",
-	"mapper/", "disk/", "root",
+	"mapper/", "disk", "rdisk", "root",
 }
 
 func blockDevice(p string) bool {
