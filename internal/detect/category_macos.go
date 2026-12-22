@@ -116,11 +116,13 @@ func macFileRefs(v *view) (out []fileRef, known bool) {
 		return copyRefs(v.args, roleRead), true
 	case "xattr":
 		_, ops := scanArgs(v.args, optSpec{})
-		switch a := xattrAction(v.args); {
-		case a == 'c':
+		switch xattrAction(v.args) {
+		case 'c':
 			return refs(ops, roleAttr), true
-		case a == 'd' || a == 'w':
-			return refs(ops[min(len(ops), map[byte]int{'d': 1, 'w': 2}[a]):], roleAttr), true
+		case 'd':
+			return refs(ops[min(len(ops), 1):], roleAttr), true
+		case 'w':
+			return refs(ops[min(len(ops), 2):], roleAttr), true
 		}
 		return refs(ops, roleList), true
 	case "codesign":
@@ -317,10 +319,10 @@ func (cs *catState) macos(v *view) {
 	case "systemsetup":
 		cs.systemsetup(v)
 	case "tmutil":
-		switch {
-		case first == "disable":
+		switch first {
+		case "disable":
 			off(Medium, "tmutil switches Time Machine backups off")
-		case first == "delete" || first == "deletelocalsnapshots" || first == "deleteinprogress":
+		case "delete", "deletelocalsnapshots", "deleteinprogress":
 			rs.add(ruleDestructiveDelete, Medium, "tmutil deletes backups", v.evidence())
 		}
 	case "diskutil":
