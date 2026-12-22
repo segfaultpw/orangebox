@@ -162,10 +162,10 @@ func TestLaunchdPlistsDeclareWhatTheDaemonNeeds(t *testing.T) {
 		// 027: group orangebox reads the log, nobody else does.
 		"Umask":     23,
 		"KeepAlive": map[string]any{"PathState": map[string]any{"/var/db/orangebox/seal.key": true}},
-		// The modes of the systemd sockets, 0666 and 0660.
+		// The alerts socket is not here: its group must be the daemon's, and
+		// launchd gives a socket to group daemon.
 		"Sockets": map[string]any{
 			"ingest": map[string]any{"SockPathName": "/opt/orangebox/run/ingest.sock", "SockPathMode": 0o666},
-			"alerts": map[string]any{"SockPathName": "/opt/orangebox/run/alerts.sock", "SockPathMode": 0o660},
 		},
 		"SoftResourceLimits": map[string]any{"NumberOfFiles": 16384},
 		"HardResourceLimits": map[string]any{"NumberOfFiles": 16384},

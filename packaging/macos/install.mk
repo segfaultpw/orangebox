@@ -13,7 +13,7 @@
 # itself, on the program and the job it just put in place. launchd takes a
 # moment to let go of a job it was told to drop, hence the retries.
 # Without a key the job is disabled until init enables it: at a boot in
-# between, launchd would hold sockets that no daemon answers on, and every
+# between, launchd would hold a socket that no daemon answers on, and every
 # hook would wait for its answer in vain.
 #
 # install ends by running the hook client once. macOS examines a program

@@ -306,8 +306,8 @@ What differs from Linux:
   `launchctl disable gui/$(id -u)/pw.segfault.orangebox.notify`. The
   webhook is unchanged.
 - **A crashed daemon is back after about ten seconds.** launchd waits
-  before it starts it again. It holds the sockets meanwhile, as systemd
-  does, so events sent in between are recorded when the daemon is back;
+  before it starts it again. It holds the intake socket meanwhile, as
+  systemd does, so events sent in between are recorded when the daemon is back;
   each hook waits its 400 ms and lets the tool go on. The restart shows in
   the log.
 - **The first run of a new program is slow.** macOS examines a program

@@ -620,8 +620,8 @@ launchd keeps the daemon running. What is different for the actors:
   sleep.
 - **A restart after a crash takes longer.** launchd holds the job back
   before it starts it again: a daemon killed with `kill -9` on a macOS
-  runner answered after about ten seconds. launchd holds the sockets
-  meanwhile and queues what is sent, up to the length of the queue; past
+  runner answered after about ten seconds. launchd holds the intake
+  socket meanwhile and queues what is sent, up to the length of the queue; past
   that, and when the job itself is unloaded, events are lost. An agent
   without root can cause neither; with root it can, and `launchctl kickstart -k` or `kill`
   of the job raises `oversight-tamper`. The gap shows in `verify` only
