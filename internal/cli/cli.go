@@ -19,6 +19,9 @@ commands:
                  decoded layers of its command and the findings about it
   sessions       list sessions with start, working directory and counts
                  [--session <id>] [--since <t>] [--until <t>] [--cwd <dir>]
+  report         sum up a period: sessions, tool calls, files written, rules
+                 that fired and the worst alerts (--since 24h by default)
+                 [--session <id>] [--since <t>] [--until <t>] [--cwd <dir>]
   tail           print the last entries and follow new ones [-n <count>]
   head           print the newest entry as seq=<n> ts=<time> hash=<hex>
                  exit status 3: printed, but unreadable lines were seen; a
@@ -55,10 +58,10 @@ commands:
   notify         show findings as desktop notifications, as the user service
                  orangebox-notify does; reconnects when the daemon restarts
                  [--socket <path>] [--min-severity <level>] [--config <path>]
+                 --test shows one notification and exits
   hook --harness <name> [--socket <path>]
                  send one hook event from stdin to orangeboxd; always exits 0
                  and prints nothing
-                 --test shows one notification and exits
   version        print the version
   help           print this help
 
@@ -92,6 +95,8 @@ func MainWith(args []string, stdin io.Reader, stdout, stderr io.Writer, sys Syst
 		return runShow(rest, stdout, stderr)
 	case "sessions":
 		return runSessions(rest, stdout, stderr)
+	case "report":
+		return runReport(rest, stdout, stderr)
 	case "tail":
 		return runTail(rest, stdout, stderr)
 	case "head":

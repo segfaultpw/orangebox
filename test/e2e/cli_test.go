@@ -475,6 +475,10 @@ func TestSessionsSummary(t *testing.T) {
 			t.Fatalf("line %q does not match the log's counts %+v", lines[k+1], *c)
 		}
 	}
+	report := mustCLI(t, i.CLI("report"), "report")
+	if first := fmt.Sprintf("\n%d sessions, ", len(sessions)); !strings.Contains(report, first) || !strings.Contains(report, "\nTools\n") || !strings.Contains(report, "\nWorst alerts") {
+		t.Fatalf("report does not start with %q or lacks a part:\n%s", first, report)
+	}
 	if one := mustCLI(t, i.CLI("sessions", "--session", "0123"), "sessions --session"); strings.Contains(one, "7c9e6679") || !strings.Contains(one, "0123abcd") {
 		t.Fatalf("sessions --session 0123:\n%s", one)
 	}
@@ -850,7 +854,7 @@ func TestUnreadableDirGivesGroupHint(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(i.StateDir, 0o750) })
 	hint := "orangebox: cannot read " + i.StateDir + ": " + wantGroupHint + "\n"
 	for _, args := range [][]string{
-		{"log"}, {"alerts"}, {"sessions"}, {"tail"}, {"head"}, {"show", "1"}, {"verify", "--no-key"},
+		{"log"}, {"alerts"}, {"sessions"}, {"report"}, {"tail"}, {"head"}, {"show", "1"}, {"verify", "--no-key"},
 	} {
 		r := i.CLI(args...)
 		if r.Code != 1 || r.Stdout != "" || r.Stderr != hint {

@@ -191,6 +191,12 @@ Start a new Claude Code session and its events appear in the log.
 
 ### Other harnesses
 
+Claude Code is the harness orangebox is used with every day. **Support for
+Codex, Gemini CLI and OpenCode is experimental:** it was written from
+their sources and documentation and run in containers without a model, so
+the record of their tool calls has not been seen in real use. Reports are
+welcome.
+
 Claude Code reads a directory of settings files, so its hooks come with
 the package. Codex, Gemini CLI and OpenCode each read a system-wide file
 that may already hold an administrator's settings, so the recorder is
@@ -388,6 +394,15 @@ START                SESSION   CWD                    EVENTS  TOOLS  FINDINGS  W
 ```
 
 ```sh
+orangebox report
+```
+
+sums up the last day, or the period of `--since` and `--until`: how many
+sessions and tool calls there were, in which directories, which files were
+written, which rules fired and the worst alerts, with the numbers
+`orangebox show` takes. `--session` and `--cwd` narrow it down.
+
+```sh
 orangebox show 12
 ```
 
@@ -498,6 +513,9 @@ with the count. A critical finding is never held back. To enable it for another 
 systemctl --user enable --now orangebox-notify.service
 ```
 
+`orangebox notify --test` shows one notification, and says where to look
+when none appears.
+
 The notifier runs as your user, so the agent can stop it. The webhook is
 sent by the daemon itself, which the agent cannot stop without root. It
 can still crowd it: the daemon keeps 1,024 alerts waiting for delivery,
@@ -513,9 +531,6 @@ min_severity = "high"
 
 and reload the daemon, which records the new configuration's SHA-256 in
 the log:
-`orangebox notify --test` shows one notification, and says where to look
-when none appears.
-
 
 ```sh
 sudo systemctl reload orangeboxd
