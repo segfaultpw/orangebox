@@ -160,8 +160,13 @@ func TestLaunchdPlistsDeclareWhatTheDaemonNeeds(t *testing.T) {
 		"UserName":         "_orangebox",
 		"GroupName":        "_orangebox",
 		// 027: group orangebox reads the log, nobody else does.
-		"Umask":              23,
-		"KeepAlive":          map[string]any{"PathState": map[string]any{"/var/db/orangebox/seal.key": true}},
+		"Umask":     23,
+		"KeepAlive": map[string]any{"PathState": map[string]any{"/var/db/orangebox/seal.key": true}},
+		// The modes of the systemd sockets, 0666 and 0660.
+		"Sockets": map[string]any{
+			"ingest": map[string]any{"SockPathName": "/opt/orangebox/run/ingest.sock", "SockPathMode": 0o666},
+			"alerts": map[string]any{"SockPathName": "/opt/orangebox/run/alerts.sock", "SockPathMode": 0o660},
+		},
 		"SoftResourceLimits": map[string]any{"NumberOfFiles": 16384},
 		"HardResourceLimits": map[string]any{"NumberOfFiles": 16384},
 		"StandardErrorPath":  "/var/log/orangeboxd.log",
@@ -523,6 +528,9 @@ func TestMacInstallOnTheRunningSystem(t *testing.T) {
 		`/bin/launchctl bootout "system/pw.segfault.orangeboxd"`,
 		`/bin/launchctl bootstrap system "/Library/LaunchDaemons/pw.segfault.orangeboxd.plist"`,
 		`orangeboxd was restarted`,
+		// Without a key the job must not come up at a boot before init: its
+		// sockets would have every hook wait for a daemon that cannot run.
+		`/bin/launchctl disable "system/pw.segfault.orangeboxd"`,
 		`Run "sudo /opt/orangebox/bin/orangebox init" to finish setup.`,
 	} {
 		if !strings.Contains(out, want) {

@@ -618,14 +618,12 @@ launchd keeps the daemon running. What is different for the actors:
   `suspend` on Linux. An agent without root can neither stop the daemon
   nor set the clock, so it cannot have a gap of its own making listed as
   sleep.
-- **An event during a restart is lost.** launchd restarts a daemon that
-  stopped but does not listen on its sockets meanwhile, so the paragraph
-  on the failing recorder below is harsher on macOS: until the daemon is
-  back the hook finds no socket, exits 0, and those events are not
-  recorded. A requested restart takes a moment; after a crash launchd
-  holds the job back first, and a daemon killed with `kill -9` on a macOS
-  runner answered again after about ten seconds. An agent without root can
-  cause neither; with root it can, and `launchctl kickstart -k` or `kill`
+- **A restart after a crash takes longer.** launchd holds the job back
+  before it starts it again: a daemon killed with `kill -9` on a macOS
+  runner answered after about ten seconds. launchd holds the sockets
+  meanwhile and queues what is sent, up to the length of the queue; past
+  that, and when the job itself is unloaded, events are lost. An agent
+  without root can cause neither; with root it can, and `launchctl kickstart -k` or `kill`
   of the job raises `oversight-tamper`. The gap shows in `verify` only
   when it lasts longer than three heartbeats, so a ten second one does
   not: the `daemon_start` entry is what says it happened.
@@ -764,6 +762,5 @@ launchd keeps the daemon running. What is different for the actors:
 - **A retention prune by someone holding the current key state is
   indistinguishable from a legitimate one** (see the daemon account's
   section).
-- **Linux with systemd, and macOS.** On macOS without a package, without
-  a suspend entry before a sleep, and without socket handover across a
-  restart; see [macOS](#macos).
+- **Linux with systemd, and macOS.** On macOS without a package and without
+  a suspend entry before a sleep; see [macOS](#macos).

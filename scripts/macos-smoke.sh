@@ -135,6 +135,7 @@ for p in /opt/orangebox "$BIN" "$BIN/orangebox" "$BIN/orangeboxd" /etc/orangebox
 done
 [ "$(stat -f '%Su:%Sg %Lp' "$STATE")" = "$ACCOUNT:$ACCOUNT 750" ] || fail "$STATE is $(stat -f '%Su:%Sg %Lp' "$STATE"), want $ACCOUNT:$ACCOUNT 750"
 [ "$(stat -f '%Su:%Sg %Lp' "$RUN")" = "$ACCOUNT:$ACCOUNT 755" ] || fail "$RUN is $(stat -f '%Su:%Sg %Lp' "$RUN"), want $ACCOUNT:$ACCOUNT 755"
+sudo /bin/launchctl print-disabled system | grep "\"$JOB\"" | grep -Eq 'disabled|true' || fail "the job $JOB is not disabled before init"
 grep -q "$BIN/orangebox hook --harness claude-code" "$HOOKS" || fail "the Claude Code hooks do not run $BIN/orangebox"
 
 step "init"
@@ -149,6 +150,8 @@ wait_for test -S "$RUN/ingest.sock" || fail_daemon "$RUN/ingest.sock did not app
 pid=$(sudo /bin/launchctl print "system/$JOB" | awk '$1 == "pid" && $2 == "=" { print $3; exit }')
 [ -n "$pid" ] || fail_daemon "launchd shows no pid for $JOB"
 [ "$(ps -o user= -p "$pid" | tr -d ' ')" = "$ACCOUNT" ] || fail "the daemon runs as $(ps -o user= -p "$pid"), not as $ACCOUNT"
+[ "$(stat -f '%Lp' "$RUN/ingest.sock")" = 666 ] || fail "ingest.sock has mode $(stat -f '%Lp' "$RUN/ingest.sock"), want 666"
+[ "$(stat -f '%Sg %Lp' "$RUN/alerts.sock")" = "$ACCOUNT 660" ] || fail "alerts.sock is $(stat -f '%Sg %Lp' "$RUN/alerts.sock"), want $ACCOUNT 660"
 
 step "a hook event is recorded"
 out=$("$BIN/orangebox" hook --harness claude-code < testdata/claudecode/pretooluse_bash.json 2>&1) || fail "the hook exited $?"
@@ -166,6 +169,9 @@ if "$BIN/orangebox" log >/dev/null 2>&1; then
 else
 	echo "note: $USER cannot read the log in this session yet (the group takes effect at the next login)"
 fi
+
+# events prints how many hook events the log holds.
+events() { as_root log --json | grep -c '"tool_pre"' || true; }
 
 verify() { as_root verify --key-file "$keys"; }
 
@@ -186,10 +192,12 @@ cat "$work/verify.out"
 { [ "$code" = 0 ] || [ "$code" = 2 ]; } || fail "verify after the restart exited $code"
 ! grep -q FAILED "$work/verify.out" || fail "verify after the restart reports a failure"
 
-step "launchd brings a killed daemon back"
+step "launchd brings a killed daemon back, and an event sent meanwhile is kept"
+had=$(events)
 before=$(daemon_pid)
 [ -n "$before" ] || fail_daemon "launchd shows no pid for $JOB"
 sudo kill -9 "$before"
+"$BIN/orangebox" hook --harness claude-code < testdata/claudecode/pretooluse_bash.json || fail "the hook exited $?"
 n=0
 until after=$(daemon_pid) && [ -n "$after" ] && [ "$after" != "$before" ] && daemon_answers; do
 	n=$((n + 1))
@@ -197,6 +205,8 @@ until after=$(daemon_pid) && [ -n "$after" ] && [ "$after" != "$before" ] && dae
 	sleep 1
 done
 echo "pid $before was killed; pid $after answers after about $n s"
+more_events() { [ "$(events)" -gt "$had" ]; }
+wait_for more_events || fail_daemon "the event sent while the daemon was down is not in the log ($had events before, $(events) now)"
 
 step "install over a running daemon"
 before=$(daemon_pid)

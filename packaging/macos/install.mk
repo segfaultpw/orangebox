@@ -12,6 +12,9 @@
 # already, after an upgrade or an uninstall, install starts the daemon
 # itself, on the program and the job it just put in place. launchd takes a
 # moment to let go of a job it was told to drop, hence the retries.
+# Without a key the job is disabled until init enables it: at a boot in
+# between, launchd would hold sockets that no daemon answers on, and every
+# hook would wait for its answer in vain.
 #
 # install ends by running the hook client once. macOS examines a program
 # it has not seen when it first runs, which was measured at 0.7 s against
@@ -80,6 +83,7 @@ install:
 			done; \
 			echo "This Mac has an orangebox log: orangeboxd was restarted on the installed program. Sessions keep being recorded; do not run init again."; \
 		else \
+			/bin/launchctl disable "system/$(DAEMON_JOB)"; \
 			echo 'Run "sudo $(MAC_BIN)/orangebox init" to finish setup.'; \
 		fi; \
 	fi

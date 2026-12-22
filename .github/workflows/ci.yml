@@ -31,8 +31,8 @@ jobs:
     # install, init, a recorded event, verify, rekey, a restart and the
     # uninstall, on a machine that is thrown away afterwards. The Linux job
     # already vets and lints the macOS files. macOS minutes cost more than
-    # Linux ones, so this runs for main and the port's branch only.
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/macos-port')
+    # Linux ones, so this runs for main and the branches named macos only.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/macos'))
     runs-on: macos-latest
     timeout-minutes: 60
     steps:

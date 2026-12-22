@@ -3,12 +3,13 @@
 A flight recorder for AI coding agents. An aircraft's flight recorder is not
 there to fly the plane; it keeps an account of what happened that nobody on
 board can edit afterwards. orangebox does the same for an agent such as
-Claude Code, Codex, Gemini CLI or OpenCode: every tool call the harness reports (the commands it runs,
-the files it writes), every prompt and permission decision is written to a
-local, hash-chained log by a daemon running under its own system user. What
-the harness does not report is not there: what a program does once it has
-been started, and a session whose hooks do not run. The hook waits at most 400 ms for the
-daemon to confirm the entry, so normally a command is on record before it
+Claude Code, Codex, Gemini CLI or OpenCode: every tool call the harness
+reports (the commands it runs, the files it writes), every prompt and
+permission decision is written to a local, hash-chained log by a daemon
+running under its own system user. What the harness does not report is not
+there: what a program does once it has been started, and a session whose
+hooks do not run. The hook waits at most 400 ms for the daemon to confirm
+the entry, so normally a command is on record before it
 runs; past that the hook gives up, so the agent is never held up for longer
 than 400 ms, and the event, if it was sent, is written after the tool may
 have started (see [Limits](#limits)). The agent works as your user, so it
@@ -304,13 +305,11 @@ What differs from Linux:
   hides them. The notifier is on for every user; turn yours off with
   `launchctl disable gui/$(id -u)/pw.segfault.orangebox.notify`. The
   webhook is unchanged.
-- **An event sent while the daemon restarts is lost.** launchd restarts
-  the daemon when it stops, but does not hold its sockets meanwhile as
-  systemd does, so until it is back the hook finds nobody and gives up
-  silently. A restart you ask for takes a moment. After a crash launchd
-  waits before it starts the daemon again: on a macOS runner a daemon
-  killed with `kill -9` answered again after about ten seconds. The
-  restart shows in the log.
+- **A crashed daemon is back after about ten seconds.** launchd waits
+  before it starts it again. It holds the sockets meanwhile, as systemd
+  does, so events sent in between are recorded when the daemon is back;
+  each hook waits its 400 ms and lets the tool go on. The restart shows in
+  the log.
 - **The first run of a new program is slow.** macOS examines a program
   it has not seen before when it first runs: on the Intel Mac this was
   measured on, 0.7 seconds, against 35 milliseconds for every run after.
@@ -763,6 +762,10 @@ architectures. No cgo is used, so the tree cross-compiles.
 `scripts/macos-smoke.sh` installs, records, verifies, changes the key and
 uninstalls on a Mac, and the `macos` job of the CI workflow runs it on a
 runner. It refuses a Mac that already has a log.
+
+## Reporting a vulnerability
+
+Privately, please: see [SECURITY.md](SECURITY.md).
 
 ## License
 

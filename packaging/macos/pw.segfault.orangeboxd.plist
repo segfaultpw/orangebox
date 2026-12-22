@@ -7,7 +7,9 @@
   daemon has nothing to seal with and would be restarted in a loop.
   NumberOfFiles leaves room for the connections of a dozen users at their
   cap (flood.max_conns_per_uid, 1024 by default), the alert subscribers and
-  the log. The hook of every tool call waits for this process, hence
+  the log. launchd holds the two sockets, so that an event sent while the
+  daemon restarts waits for it. Their modes are 0666 and 0660 in decimal;
+  their group is that of the directory, which is the daemon's. The hook of every tool call waits for this process, hence
   Interactive.
 -->
 <plist version="1.0">
@@ -30,6 +32,23 @@
 		<dict>
 			<key>/var/db/orangebox/seal.key</key>
 			<true/>
+		</dict>
+	</dict>
+	<key>Sockets</key>
+	<dict>
+		<key>ingest</key>
+		<dict>
+			<key>SockPathName</key>
+			<string>/opt/orangebox/run/ingest.sock</string>
+			<key>SockPathMode</key>
+			<integer>438</integer>
+		</dict>
+		<key>alerts</key>
+		<dict>
+			<key>SockPathName</key>
+			<string>/opt/orangebox/run/alerts.sock</string>
+			<key>SockPathMode</key>
+			<integer>432</integer>
 		</dict>
 	</dict>
 	<key>SoftResourceLimits</key>

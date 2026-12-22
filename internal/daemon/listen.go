@@ -36,8 +36,8 @@ func (ls listeners) close() {
 	}
 }
 
-// listen takes the sockets systemd passed and creates under RunDir any it
-// did not pass.
+// listen takes the sockets systemd or launchd holds for the daemon and
+// creates under RunDir any they do not.
 func (d *Daemon) listen() (listeners, error) {
 	passed, err := systemdListeners(os.Getenv, os.Getpid(), sdListenFDsStart)
 	for _, k := range []string{"LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"} {
@@ -45,6 +45,11 @@ func (d *Daemon) listen() (listeners, error) {
 	}
 	if err != nil {
 		return listeners{}, err
+	}
+	if len(passed) == 0 {
+		if passed, err = launchdListeners(launchdSocket); err != nil {
+			return listeners{}, err
+		}
 	}
 	ls := listeners{ingest: passed[ingestName], alerts: passed[alertsName]}
 	if ls.ingest != nil && ls.alerts != nil {
@@ -100,24 +105,61 @@ func systemdListeners(getenv func(string) string, pid, first int) (map[string]*n
 	}
 	out := map[string]*net.UnixListener{}
 	for i, name := range names {
-		fd := first + i
-		syscall.CloseOnExec(fd)
-		f := os.NewFile(uintptr(fd), name) //nolint:gosec // fd is a small non-negative descriptor number
-		l, err := net.FileListener(f)
-		_ = f.Close()
+		l, err := passedSocket(first+i, name)
 		if err != nil {
 			closeAll(out)
 			return nil, fmt.Errorf("socket %q from systemd: %w", name, err)
 		}
-		ul, ok := l.(*net.UnixListener)
-		if !ok {
-			_ = l.Close()
-			closeAll(out)
-			return nil, fmt.Errorf("socket %q from systemd is not a unix stream socket", name)
-		}
-		out[name] = ul
+		out[name] = l
 	}
 	return out, nil
+}
+
+// launchdListeners returns the listening sockets launchd holds for the
+// job this process is, by the names the job gives them. It returns none
+// when launchd did not start the process, or started it from a job that
+// has no such sockets. get is launchdSocket, a parameter for the tests.
+func launchdListeners(get func(name string) ([]int, error)) (map[string]*net.UnixListener, error) {
+	out := map[string]*net.UnixListener{}
+	for _, name := range []string{ingestName, alertsName} {
+		fds, err := get(name)
+		switch {
+		case errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.ENOENT) || err == nil && len(fds) == 0:
+			continue
+		case err == nil && len(fds) > 1:
+			for _, fd := range fds {
+				_ = syscall.Close(fd)
+			}
+			err = fmt.Errorf("%d descriptors, want one", len(fds))
+		}
+		var l *net.UnixListener
+		if err == nil {
+			l, err = passedSocket(fds[0], name)
+		}
+		if err != nil {
+			closeAll(out)
+			return nil, fmt.Errorf("socket %q from launchd: %w", name, err)
+		}
+		out[name] = l
+	}
+	return out, nil
+}
+
+// passedSocket takes over the descriptor of a listening unix socket.
+func passedSocket(fd int, name string) (*net.UnixListener, error) {
+	syscall.CloseOnExec(fd)
+	f := os.NewFile(uintptr(fd), name) //nolint:gosec // fd is a small non-negative descriptor number
+	l, err := net.FileListener(f)
+	_ = f.Close()
+	if err != nil {
+		return nil, err
+	}
+	ul, ok := l.(*net.UnixListener)
+	if !ok {
+		_ = l.Close()
+		return nil, errors.New("not a unix stream socket")
+	}
+	return ul, nil
 }
 
 func closeAll(m map[string]*net.UnixListener) {

@@ -1081,6 +1081,53 @@ func TestSystemdListeners(t *testing.T) {
 	}
 }
 
+// TestLaunchdListeners: the sockets launchd holds are taken by name, a
+// process it holds none for has none, and anything else is an error that
+// leaves no socket open.
+func TestLaunchdListeners(t *testing.T) {
+	dir, err := os.MkdirTemp("", "obx-ld")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	for _, none := range []error{nil, syscall.ESRCH, syscall.ENOENT} {
+		got, err := launchdListeners(func(string) ([]int, error) { return nil, none })
+		if err != nil || len(got) != 0 {
+			t.Fatalf("%v from launchd: %v %v, want no sockets", none, got, err)
+		}
+	}
+	if got, err := launchdListeners(func(string) ([]int, error) { return nil, syscall.EALREADY }); !errors.Is(err, syscall.EALREADY) {
+		t.Fatalf("got %v %v, want EALREADY", got, err)
+	}
+	first := freeFDs(t, 2)
+	passedListener(t, dir, "one", first)
+	passedListener(t, dir, "two", first+1)
+	if got, err := launchdListeners(func(string) ([]int, error) { return []int{first, first + 1}, nil }); err == nil {
+		t.Fatalf("two descriptors for one name: %v, want an error", got)
+	}
+	first = freeFDs(t, 2)
+	fds := map[string]int{ingestName: first, alertsName: first + 1}
+	paths := map[string]string{}
+	for name, fd := range fds {
+		paths[name] = passedListener(t, dir, name, fd)
+	}
+	got, err := launchdListeners(func(name string) ([]int, error) { return []int{fds[name]}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeAll(got)
+	for name, path := range paths {
+		if l := got[name]; l == nil || l.Addr().String() != path {
+			t.Errorf("%s: %v, want a listener on %s", name, l, path)
+		}
+		// Closing must leave the path to launchd, which goes on listening.
+		_ = got[name].Close()
+		if _, err := os.Lstat(path); err != nil {
+			t.Errorf("%s: closing the listener removed the socket: %v", name, err)
+		}
+	}
+}
+
 func TestStaleSocketIsReplacedAndLiveOneRefused(t *testing.T) {
 	e := newEnv(t)
 	if err := os.MkdirAll(e.cfg.RunDir, 0o755); err != nil {

@@ -20,10 +20,9 @@ Any process can add events. None can change or remove an event once it is
 written, so a forged event adds noise to the record but takes nothing out
 of it, and its `peer` field shows which process sent it.
 
-The socket is activated by systemd, so a connection made while the daemon
-restarts waits in the socket's queue instead of failing. On macOS the
-daemon creates the socket itself, and a connection made while it restarts
-fails.
+The socket is held by systemd, and by launchd on macOS, so a connection
+made while the daemon restarts waits in the socket's queue instead of
+failing.
 
 ## One connection, one event
 

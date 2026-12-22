@@ -88,7 +88,7 @@ started after the install.
 5. **Reboot.** After a restart of the Mac, before logging in to anything
    else: `orangebox status` shows the daemon up, and `orangebox log`
    shows a `daemon_start`. The sockets in `/opt/orangebox/run` were left
-   by the daemon that the shutdown stopped; the new one replaces them.
+   there by the shutdown; launchd replaces them.
    The notifier should be attached once you are logged in.
 6. **Gatekeeper.** Nothing should have asked about the programs. If you
    copy a built `orangebox` to another Mac instead of building there, it
