@@ -179,7 +179,8 @@ It can:
   or keep out the copy itself, as for any event.
 - Fill the disk. Below the storage floor (the larger of
   `storage.floor_bytes`, default 512 MiB, and `storage.floor_percent`,
-  default 5 percent, of the file system holding the log) the daemon
+  default 5 percent of the file system holding the log and counting for at
+  most 5 GiB) the daemon
   raises the critical finding `storage-low` and stores new events without
   their raw body: the normalized fields stay (session, tool, command,
   paths, URLs, working directory), with the size and SHA-256 of the raw

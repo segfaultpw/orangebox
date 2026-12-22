@@ -78,13 +78,15 @@ func TestSpaceFloor(t *testing.T) {
 		total   uint64
 		want    uint64
 	}{
+		{512 << 20, 5, 4 << 40, 5 << 30},
+		{20 << 30, 5, 4 << 40, 20 << 30},
 		{512 << 20, 5, 100 * gib, 5 * gib},
 		{512 << 20, 5, 4 * gib, 512 << 20},
 		{0, 0, 100 * gib, 0},
 		{0, 100, 3 * gib, 3 * gib},
 		{1 << 20, 0, 0, 1 << 20},
 		// A total that would overflow when multiplied.
-		{0, 50, 1 << 63, 1 << 62},
+		{0, 50, 1 << 63, 5 * gib},
 		{0, 7, 1099, 76},
 	} {
 		got := spaceFloor(config.Storage{FloorBytes: tc.bytes, FloorPercent: tc.percent}, tc.total)

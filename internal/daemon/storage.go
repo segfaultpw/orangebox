@@ -50,13 +50,19 @@ func statfsSpace(dir string) (free, total uint64, err error) {
 	return st.Bavail * bsize, st.Blocks * bsize, nil
 }
 
+// maxPercentFloor bounds what floor_percent asks for: five percent of a
+// large disk is room for years of events, and the log must not lose their
+// content while there is that much of it. floor_bytes is not bounded.
+const maxPercentFloor = 5 << 30
+
 // spaceFloor is the free space below which the daemon stops storing raw
-// event bodies: the larger of floor_bytes and floor_percent of total.
+// event bodies: the larger of floor_bytes and floor_percent of total, which
+// counts for at most maxPercentFloor.
 func spaceFloor(s config.Storage, total uint64) uint64 {
 	// In two parts, so that a large total does not overflow.
 	p := uint64(max(s.FloorPercent, 0)) //nolint:gosec // not negative
 	pct := total/100*p + total%100*p/100
-	return max(uint64(max(s.FloorBytes, 0)), pct) //nolint:gosec // not negative
+	return max(uint64(max(s.FloorBytes, 0)), min(pct, maxPercentFloor)) //nolint:gosec // not negative
 }
 
 type spaceReading struct {

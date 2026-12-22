@@ -63,7 +63,8 @@
 # sustain_seconds = 5
 # max_conns_per_uid = 1024
 
-# Below the larger of these two amounts of free space, the daemon raises a
+# Below the larger of these two amounts of free space, of which the
+# percentage counts for at most 5 GiB, the daemon raises a
 # critical storage-low finding and stores events without their raw body: the
 # normalized fields stay, with the size and SHA-256 of the raw event. A
 # storage-recovered finding marks the return to normal.
