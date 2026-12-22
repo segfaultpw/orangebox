@@ -27,7 +27,7 @@ const (
 	// DefaultSegmentMaxBytes is the size at which a segment is rotated.
 	DefaultSegmentMaxBytes int64 = 256 << 20
 
-	tsLayout     = "2006-01-02T15:04:05.000000000Z07:00"
+	TSLayout     = "2006-01-02T15:04:05.000000000Z07:00"
 	syncInterval = 100 * time.Millisecond
 )
 
@@ -563,7 +563,7 @@ func (s *Store) writeEntry(now time.Time, d Draft, advanceKey bool) (entry.Body,
 	now = now.UTC().Round(0)
 	body := entry.Body{
 		Seq:     s.state.Seq,
-		TS:      now.Format(tsLayout),
+		TS:      now.Format(TSLayout),
 		Prev:    s.lastHash,
 		Kind:    d.Kind,
 		Peer:    d.Peer,

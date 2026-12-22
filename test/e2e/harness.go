@@ -405,10 +405,9 @@ func RunCLI(t *testing.T, stdin []byte, args ...string) CLIResult {
 	trackSources(t)
 	cmd := exec.CommandContext(context.Background(), OrangeboxBin, args...) //nolint:gosec // the binary TestMain built
 	cmd.Stdin = bytes.NewReader(stdin)
-	// status fails for a harness that is installed and not recorded, and
-	// finds one by its program in PATH. The tests must pass whatever the
-	// machine has installed, so the commands are given a PATH that holds
-	// nothing.
+	// status has a line for each harness that is installed, which it finds
+	// by its program in PATH. The tests must pass whatever the machine has
+	// installed, so the commands are given a PATH that holds nothing.
 	cmd.Env = append(os.Environ(), "PATH="+emptyPath(t))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

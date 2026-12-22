@@ -20,7 +20,7 @@ import (
 var Severities = []string{"info", "low", "medium", "high", "critical"}
 
 // Config is the daemon configuration. TOML keys are the snake_case field
-// names; Flood, Storage, Desktop and Webhook are tables.
+// names; Flood, Storage, Desktop, Webhook and HeadCopy are tables.
 type Config struct {
 	StateDir         string `toml:"state_dir"`
 	RunDir           string `toml:"run_dir"`
@@ -31,12 +31,16 @@ type Config struct {
 	ResponseMaxBytes int    `toml:"response_max_bytes"`
 	MessageMaxBytes  int    `toml:"message_max_bytes"`
 	// RetentionDays of 0 keeps the log forever.
-	RetentionDays int     `toml:"retention_days"`
-	Flood         Flood   `toml:"flood"`
-	Storage       Storage `toml:"storage"`
-	Desktop       Desktop `toml:"desktop"`
-	Webhook       Webhook `toml:"webhook"`
-	DedupSeconds  int     `toml:"dedup_seconds"`
+	RetentionDays int `toml:"retention_days"`
+	// RedactSecrets has recognised secrets replaced before an entry is
+	// stored.
+	RedactSecrets bool     `toml:"redact_secrets"`
+	Flood         Flood    `toml:"flood"`
+	Storage       Storage  `toml:"storage"`
+	Desktop       Desktop  `toml:"desktop"`
+	Webhook       Webhook  `toml:"webhook"`
+	HeadCopy      HeadCopy `toml:"head_copy"`
+	DedupSeconds  int      `toml:"dedup_seconds"`
 	// ManagedSettingsPath is the Claude Code managed settings drop-in that
 	// registers the hooks; orangebox status checks it.
 	ManagedSettingsPath string `toml:"managed_settings_path"`
@@ -66,6 +70,13 @@ type Webhook struct {
 	MinSeverity string `toml:"min_severity"`
 }
 
+// HeadCopy configures the copies of where the log stands that the daemon
+// posts; an empty URL disables them.
+type HeadCopy struct {
+	URL          string `toml:"url"`
+	EveryMinutes int    `toml:"every_minutes"`
+}
+
 // Default returns the configuration used for keys the file leaves out.
 func Default() Config {
 	return Config{
@@ -81,6 +92,7 @@ func Default() Config {
 		Storage:          Storage{FloorBytes: 512 << 20, FloorPercent: 5},
 		Desktop:          Desktop{MinSeverity: "high"},
 		Webhook:          Webhook{MinSeverity: "high"},
+		HeadCopy:         HeadCopy{EveryMinutes: 10},
 		DedupSeconds:     60,
 
 		ManagedSettingsPath: defaultManagedSettings,
@@ -146,6 +158,7 @@ func (c Config) validate() error {
 		{"flood.events_per_second", int64(c.Flood.EventsPerSecond)},
 		{"flood.sustain_seconds", int64(c.Flood.SustainSeconds)},
 		{"flood.max_conns_per_uid", int64(c.Flood.MaxConnsPerUID)},
+		{"head_copy.every_minutes", int64(c.HeadCopy.EveryMinutes)},
 	} {
 		if p.val <= 0 {
 			return fmt.Errorf("%s must be positive, got %d", p.key, p.val)
@@ -187,12 +200,15 @@ func (c Config) validate() error {
 			return fmt.Errorf("%s must be one of %s, got %q", p.key, strings.Join(Severities, ", "), p.val)
 		}
 	}
-	if c.Webhook.URL != "" {
+	for _, p := range []struct{ key, val string }{{"webhook.url", c.Webhook.URL}, {"head_copy.url", c.HeadCopy.URL}} {
+		if p.val == "" {
+			continue
+		}
 		// The URL is left out of the message: config errors are recorded in
 		// the log, and webhook URLs often carry a token.
-		u, err := url.Parse(c.Webhook.URL)
+		u, err := url.Parse(p.val)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return errors.New("webhook.url must be an http or https URL with a host")
+			return fmt.Errorf("%s must be an http or https URL with a host", p.key)
 		}
 	}
 	return nil

@@ -284,6 +284,7 @@ entry's `norm`. Fields that do not apply are left out.
 | `command_truncated` | `true` when `command` holds only the head of the command: cut by the daemon at `input_max_bytes`, or cut by the hook in a reduced copy. |
 | `command_bytes` | With `command_truncated`, the length in bytes of the whole command. |
 | `reduced` | `true` when the event is a reduced copy sent by `orangebox hook` (see [Reduced copies](#reduced-copies)). |
+| `redacted` | How many secrets were replaced in the entry before it was stored, with `redact_secrets` on. Set by the daemon. |
 | `paths` | The file paths the tool names. These are not always plain files: a glob tool contributes its pattern, and `config_change` the settings file that changed. |
 | `urls` | The URLs the tool names. |
 | `cwd` | The working directory the harness reports. |

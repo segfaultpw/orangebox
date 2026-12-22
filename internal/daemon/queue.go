@@ -48,6 +48,8 @@ type observed struct {
 	// raw whose tool input was trimmed, or none below the free-space floor,
 	// see degradedRaw.
 	whole json.RawMessage
+	// redact says the secrets in the findings on it are to be replaced.
+	redact bool
 }
 
 func (o *observed) size() int { return len(o.b.Raw) + len(o.whole) }
@@ -170,16 +172,8 @@ func (q *obsQueue) abandon() (n int, first, last uint64, handing bool) {
 // eventOf is the event of a stored entry, as draft made it when the entry
 // was stored.
 func eventOf(o *observed) event.Event {
-	raw := o.b.Raw
-	if o.whole != nil {
-		raw = o.whole
-	}
+	raw, msg := receivedOf(o)
 	if o.unparsed {
-		var w struct {
-			B64 string `json:"unparsed_b64"`
-		}
-		_ = json.Unmarshal(raw, &w) // the daemon wrote it
-		msg, _ := base64.StdEncoding.DecodeString(w.B64)
 		return event.Fallback(unknownHarness, msg)
 	}
 	if a, ok := event.Lookup(o.b.Harness); ok {
@@ -188,6 +182,23 @@ func eventOf(o *observed) event.Event {
 		}
 	}
 	return event.Fallback(o.b.Harness, raw)
+}
+
+// receivedOf is the raw the observers read the event from and, when that
+// is the wrapper of a message that was no envelope, the message.
+func receivedOf(o *observed) (raw json.RawMessage, msg []byte) {
+	raw = o.b.Raw
+	if o.whole != nil {
+		raw = o.whole
+	}
+	if o.unparsed {
+		var w struct {
+			B64 string `json:"unparsed_b64"`
+		}
+		_ = json.Unmarshal(raw, &w) // the daemon wrote it
+		msg, _ = base64.StdEncoding.DecodeString(w.B64)
+	}
+	return raw, msg
 }
 
 // skips counts the events of one session that were stored and not

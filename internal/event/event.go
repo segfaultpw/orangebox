@@ -67,6 +67,9 @@ type Event struct {
 	// Reduced says the event is a reduced copy orangebox hook sent when the
 	// daemon did not take the whole event in time, see Reduction.
 	Reduced bool `json:"reduced,omitempty"`
+	// Redacted is how many secrets the daemon replaced in the entry's raw,
+	// or in its norm when that held more, before it was stored.
+	Redacted int `json:"redacted,omitempty"`
 	// Paths are the file paths a tool names. They are not always literal
 	// files: Glob contributes its pattern, and config_change the settings
 	// file that changed.

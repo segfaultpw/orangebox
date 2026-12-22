@@ -7,12 +7,16 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -867,6 +871,47 @@ func TestUnreadableDirGivesGroupHint(t *testing.T) {
 	}
 	if strings.Contains(r.Stdout+r.Stderr, "openat") || strings.Contains(r.Stdout+r.Stderr, "goroutine") {
 		t.Fatalf("status leaked a Go error: %+v", r)
+	}
+}
+
+// TestRedactedLogAndPostedHeads: with both settings on, a secret of a
+// command is in no output of the log, the log verifies, and the heads the
+// daemon posted are what verify --heads takes.
+func TestRedactedLogAndPostedHeads(t *testing.T) {
+	const secret = "hunter2-Zq81xV"
+	var mu sync.Mutex
+	var heads strings.Builder
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, _ = io.Copy(&heads, r.Body)
+	}))
+	t.Cleanup(srv.Close)
+	i := Prepare(t, fmt.Sprintf("redact_secrets = true\n[head_copy]\nurl = %q\n", srv.URL))
+	i.Restart()
+	r := RunHook(t, []byte(`{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"/w","tool_input":{"command":"DB_PASSWORD=`+secret+` ./migrate"}}`), "--harness", "claude-code", "--socket", i.Socket())
+	if r.Code != 0 {
+		t.Fatalf("hook: %+v", r)
+	}
+	posted := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return heads.String()
+	}
+	i.WaitFor("a posted head", func() bool { return posted() != "" })
+	i.WaitFor("the event", func() bool { return len(ofKind(i.Log(), entry.KindEvent)) == 1 })
+	seq := ofKind(i.Log(), entry.KindEvent)[0].Body.Seq
+	log, show := mustCLI(t, i.CLI("log", "--json"), "log"), mustCLI(t, i.CLI("show", fmt.Sprint(seq)), "show")
+	if strings.Contains(log+show, secret) || !strings.Contains(log, "DB_PASSWORD=[redacted:secret] ./migrate") || !strings.Contains(show, "\nredacted: 1 secret replaced") {
+		t.Fatalf("log %s\nshow %s", log, show)
+	}
+	i.Stop()
+	file := filepath.Join(t.TempDir(), "heads.log")
+	if err := os.WriteFile(file, []byte(posted()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v := i.CLI("verify", "--no-key", "--heads", file); v.Code != 0 || !strings.Contains(v.Stdout, "Heads:       OK (") {
+		t.Fatalf("verify: %+v", v)
 	}
 }
 

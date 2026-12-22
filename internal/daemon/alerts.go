@@ -84,6 +84,8 @@ type alerting struct {
 	// sleepRetry and sleepStable, when set, replace their defaults; tests
 	// use them.
 	sleepSrc sleepSource
+	// heads posts where the log stands, see headCopier.
+	heads *headCopier
 	// clockSleep has a resume entry written when the clocks show that the
 	// machine slept, for a system with no sleepSource.
 	clockSleep bool
@@ -103,7 +105,10 @@ func (d *Daemon) startAlerts() (stop func()) {
 	d.hub = newHub(d.log, d.side, orDefault(d.noticeEvery, noticeEvery))
 	d.webhook = newWebhook(d.log, http.ProxyFromEnvironment)
 	d.webhook.tellProxy(d.cfg.Webhook.URL)
+	d.heads = newHeadCopier(d.log, http.ProxyFromEnvironment)
+	d.heads.configure(d.cfg.HeadCopy)
 	go d.hub.run()
+	go d.heads.run()
 	go d.webhook.run()
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
@@ -132,6 +137,7 @@ func (d *Daemon) startAlerts() (stop func()) {
 		var stops sync.WaitGroup
 		stops.Go(func() { final = d.hub.stop(alertsStopLimit) })
 		stops.Go(func() { d.webhook.stop(alertsStopLimit) })
+		stops.Go(d.heads.stop)
 		stops.Wait()
 		for {
 			select {

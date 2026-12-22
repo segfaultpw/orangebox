@@ -745,9 +745,20 @@ launchd keeps the daemon running. What is different for the actors:
 - **Desktop notifications are best effort.** A process running as your user
   can stop the notifier or take its slots. Configure the webhook if alerts
   matter.
-- **No secret redaction.** Redaction would weaken the log as evidence, so
-  the log holds whatever the agent's commands, file writes and prompts
-  held, readable by group `orangebox`.
+- **Secrets are kept unless `redact_secrets` is set.** Redaction weakens
+  the log as evidence, so it is off by default and the log holds whatever
+  the agent's commands, file writes and prompts held, readable by group
+  `orangebox`. With it on, recognised secrets are replaced in an entry
+  before it is sealed, and in the findings about it. Detection reads the
+  original. A secret in a form that is not recognised, or an encoded one,
+  stays, and an agent can keep text out of the log by dressing it as a
+  secret; the entry's `redacted` count then shows that something was
+  replaced.
+- **Copies of the head are as good as the server that keeps them.** The
+  daemon posts them (`[head_copy]`) and not the user, so the agent cannot
+  stop them, but it can read the URL and post false lines of its own.
+  `verify --heads` then fails on those, which is loud and not silent. The
+  server must not let anyone who has the URL change or delete lines.
 - **The content of downloaded files is unseen.** The daemon never reads
   your files; it knows only what events tell it.
 - **A failing recorder fails open.** The intake socket belongs to systemd,

@@ -234,7 +234,7 @@ func (s *Store) RecordPrune(p PrunePlan) error {
 			return fmt.Errorf("segment %s is the active one and is not pruned", ps.Name)
 		}
 	}
-	data, err := json.Marshal(PruneData{Cutoff: p.Cutoff.UTC().Format(tsLayout), Segments: p.Segments})
+	data, err := json.Marshal(PruneData{Cutoff: p.Cutoff.UTC().Format(TSLayout), Segments: p.Segments})
 	if err != nil {
 		return fmt.Errorf("encode prune data: %w", err)
 	}

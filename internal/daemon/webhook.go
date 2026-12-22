@@ -84,19 +84,10 @@ type queuedAlert struct {
 // proxy.
 func newWebhook(logger *log.Logger, proxy func(*http.Request) (*url.URL, error)) *webhook {
 	ctx, cancel := context.WithCancel(context.Background())
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.MaxResponseHeaderBytes = responseMax
-	tr.Proxy = proxy
 	return &webhook{
-		log:   logger,
-		proxy: proxy,
-		client: &http.Client{
-			Transport: tr,
-			Timeout:   webhookTimeout,
-			// A redirect could send the alert, and the token in the URL,
-			// somewhere the configuration did not name.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		log:    logger,
+		proxy:  proxy,
+		client: postClient(proxy),
 		waits:  webhookWaits,
 		pause:  webhookPause,
 		ctx:    ctx,
@@ -105,6 +96,20 @@ func newWebhook(logger *log.Logger, proxy func(*http.Request) (*url.URL, error))
 		wake:   make(chan struct{}, 1),
 		queue:  sevQueue{max: webhookQueue},
 		dedup:  notify.NewDedup(dedupGroups),
+	}
+}
+
+// postClient is the client of the daemon's own posts.
+func postClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxResponseHeaderBytes = responseMax
+	tr.Proxy = proxy
+	return &http.Client{
+		Transport: tr,
+		Timeout:   webhookTimeout,
+		// A redirect could send what is posted, and the token in the URL,
+		// somewhere the configuration did not name.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 
@@ -234,7 +239,7 @@ func (w *webhook) deliver(rawURL string, a Alert) {
 			return
 		}
 		attempts++
-		retry, err := w.post(rawURL, body)
+		retry, err := post(w.ctx, w.client, rawURL, "application/json", body)
 		if err == nil {
 			return
 		}
@@ -255,14 +260,14 @@ func (w *webhook) deliver(rawURL string, a Alert) {
 
 // post sends one request. It reports whether a failure may pass on its
 // own: no answer, a server error or too many requests.
-func (w *webhook) post(rawURL string, body []byte) (retry bool, err error) {
-	req, err := http.NewRequestWithContext(w.ctx, http.MethodPost, rawURL, bytes.NewReader(body))
+func post(ctx context.Context, client *http.Client, rawURL, contentType string, body []byte) (retry bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(body))
 	if err != nil {
 		return false, errors.New("the request cannot be built from the configured URL")
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("User-Agent", "orangebox/"+version.String())
-	resp, err := w.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		// A url.Error repeats the whole URL, token included.
 		var ue *url.Error

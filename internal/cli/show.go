@@ -112,6 +112,9 @@ func writeEntry(w io.Writer, fm *formatter, rec store.Record, findings []seqFind
 		field("harness", clean(b.Harness))
 	}
 	writeReduced(w, b)
+	if ev, ok := normOf(b); ok && ev.Redacted > 0 {
+		_, _ = fmt.Fprintf(w, "%-9s %s\n", "redacted:", plural(ev.Redacted, "secret")+" replaced before the entry was stored; the rules read the original")
+	}
 	for _, part := range []struct {
 		name string
 		raw  json.RawMessage

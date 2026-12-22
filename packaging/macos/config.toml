@@ -47,6 +47,12 @@
 # hours, and a prune entry records which. 0 keeps the log forever.
 # retention_days = 0
 
+# Passwords, keys and tokens that orangebox recognises are replaced by
+# [redacted:kind] before an entry is stored. The rules read the original.
+# What was replaced cannot be recovered, a secret in a form that is not
+# recognised stays, and an agent can hide text by dressing it as a secret.
+# redact_secrets = false
+
 # Notifications for the same rule in the same session within this many
 # seconds collapse into one with a count. Every finding is still logged.
 # dedup_seconds = 60
@@ -82,3 +88,11 @@
 # [webhook]
 # url = ""
 # min_severity = "high"
+
+# Every every_minutes minutes the daemon POSTs the line "orangebox head"
+# prints to url, as plain text. Kept by a server this machine cannot
+# rewrite, the lines show later that nothing was cut from the log: check
+# them with "orangebox verify --heads". An empty url disables it.
+# [head_copy]
+# url = ""
+# every_minutes = 10

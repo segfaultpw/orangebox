@@ -72,7 +72,7 @@ else is considered.
 
 orangebox needs Linux with systemd, or macOS (see [macOS](#macos), which
 installs differently), Claude Code 2.1.332 or later, and Go 1.27 or later
-to build. An older Claude Code does not know the
+if you build it yourself. An older Claude Code does not know the
 `PreSkillShellCommand` event: it runs the shell commands that skills inject
 without calling any hook, and opens each session with the notice `Unknown
 hook event "PreSkillShellCommand" was ignored`.
@@ -87,7 +87,21 @@ make package-arch ARCH_BUILD_DIR="$dir"
 sudo pacman -U "$dir"/orangebox-[0-9]*.pkg.tar.zst
 ```
 
-On other distributions, build and install from source. Build as your own
+On Debian, Ubuntu, Fedora and their relatives, download the `.deb` or
+`.rpm` for your processor from the
+[releases](https://github.com/segfaultpw/orangebox/releases), compare it
+with the `SHA256SUMS` file beside it, and install it:
+
+```sh
+sudo apt install ./orangebox-*-linux-amd64.deb
+sudo dnf install ./orangebox-*-linux-amd64.rpm
+```
+
+The `.tar.gz` there holds the same programs for any other distribution
+with systemd: unpack it and run `sudo make install` in it, which needs no
+Go.
+
+To build and install from source instead: build as your own
 user; `sudo make install` only copies the files and needs no Go toolchain:
 
 ```sh
@@ -97,12 +111,12 @@ make build
 sudo make install
 ```
 
-Both install the two binaries (`orangebox` and the daemon `orangeboxd`),
+All of them install the two binaries (`orangebox` and the daemon `orangeboxd`),
 the systemd units, the `orangebox` system user and group, a commented
 default configuration in `/etc/orangebox/config.toml`, and the Claude Code
 hook registration in
-`/etc/claude-code/managed-settings.d/50-orangebox.json`. The Arch package
-also installs this README and the documents of `docs/` under
+`/etc/claude-code/managed-settings.d/50-orangebox.json`. The packages
+also install this README and the documents of `docs/` under
 `/usr/share/doc/orangebox`, and the licence under
 `/usr/share/licenses/orangebox`. Hooks in managed settings cannot be
 removed or switched off by user or project settings; your own hooks keep
@@ -116,15 +130,16 @@ Check the install with:
 orangebox version
 ```
 
-To uninstall, stop and disable the units first; neither pacman nor
-`make uninstall` does it:
+To uninstall, stop and disable the units first; the `.deb` and the `.rpm`
+do it for the daemon, pacman and `make uninstall` for neither:
 
 ```sh
 sudo systemctl disable --now orangeboxd.service orangeboxd.socket orangeboxd-alerts.socket
 systemctl --user disable --now orangebox-notify.service
 ```
 
-Then remove the package (`sudo pacman -R orangebox`) or run
+Then remove the package (`sudo pacman -R orangebox`,
+`sudo apt remove orangebox` or `sudo dnf remove orangebox`) or run
 `sudo make uninstall` from the checkout. Left in place either way: the
 log and its key state in `/var/lib/orangebox`, any rules in
 `/etc/orangebox/rules.d`, and the `orangebox` user and group (remove them
@@ -549,6 +564,32 @@ not stop the daemon's own posts. A real request body:
 `count` is above 1 for a summary that stands for several findings of one
 rule in one session.
 
+## Secrets in the log
+
+The log is evidence, so by default it keeps commands, prompts and file
+contents exactly as they were, passwords and tokens included. Only root,
+the daemon and members of group `orangebox` can read it. To have secrets
+replaced before an entry is stored, set in `/etc/orangebox/config.toml`:
+
+```toml
+redact_secrets = true
+```
+
+and reload the daemon. `DB_PASSWORD=hunter2 ./migrate` is then stored as
+`DB_PASSWORD=[redacted:secret] ./migrate`, and `orangebox show` says how
+many secrets an entry had. The detection rules still read the original, and
+their findings and alerts are redacted too. It has a cost:
+
+- What was replaced is gone: nobody can recover it from the log.
+- It recognises private keys, the tokens of common services, passwords in
+  URLs and `Authorization` headers, and values given to names such as
+  `password`, `token` or `api_key`. A secret in another form, or one that
+  is encoded, stays.
+- An agent can keep text out of the log by writing it as if it were a
+  secret. The entry then still shows that something was replaced, and the
+  rules saw it.
+- Entries written before you turned it on keep what they hold.
+
 ## Protecting against deletion
 
 The signatures show any change in the middle of the log, but someone with
@@ -564,7 +605,22 @@ orangebox head
 seq=19 ts=2026-12-20T20:06:11.854553813Z hash=caa1cdc19a90104c46fa78364292ab5ef8fb708c5dfbd8c9bb5c65e95feda285
 ```
 
-Send that line off the machine on a schedule, for example from your user's
+The daemon can send that line off the machine itself, which the agent
+cannot stop without root. Set in `/etc/orangebox/config.toml`:
+
+```toml
+[head_copy]
+url = "https://heads.example.org/laptop"
+every_minutes = 10
+```
+
+and reload the daemon. It POSTs the line as plain text, at once and then
+every ten minutes, and tries again each minute while the server does not
+answer. Any endpoint that appends what it receives to a file will do. It
+must not let this machine change what it already has: the URL is in a file
+the agent can read. Lines that stop arriving are a sign too.
+
+Or send the line on a schedule of your own, for example from your user's
 crontab (`crontab -e`):
 
 ```text
@@ -716,8 +772,10 @@ were lost and when.
   stream so the notifier cannot connect. That raises
   `alert-subscribers-full`, which you see through the webhook and in the
   log, not on the desktop. Configure the webhook if alerts matter.
-- **No secret redaction.** The log holds whatever the agent's commands,
-  prompts and file writes held, and group `orangebox` can read it.
+- **Secrets are in the log unless you turn redaction on,** and redaction
+  knows only common forms. The log holds whatever the agent's commands,
+  prompts and file writes held, and group `orangebox` can read it. See
+  [Secrets in the log](#secrets-in-the-log).
 - **The content of downloaded files is unseen.** orangebox knows that a
   downloaded file was run, not what it contained.
 - **`status` is a quick check.** It checks only the newest 1,000 entries;

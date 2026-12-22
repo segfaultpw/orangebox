@@ -24,6 +24,7 @@ func TestDefaultsMatchSpec(t *testing.T) {
 		Storage:          Storage{FloorBytes: 512 << 20, FloorPercent: 5},
 		Desktop:          Desktop{MinSeverity: "high"},
 		Webhook:          Webhook{URL: "", MinSeverity: "high"},
+		HeadCopy:         HeadCopy{EveryMinutes: 10},
 		DedupSeconds:     60,
 
 		ManagedSettingsPath: wantManagedSettings,
@@ -60,6 +61,7 @@ input_max_bytes = 2048
 response_max_bytes = 512
 message_max_bytes = 65536
 retention_days = 30
+redact_secrets = true
 dedup_seconds = 10
 managed_settings_path = "/srv/obx/managed/50-orangebox.json"
 
@@ -78,6 +80,10 @@ min_severity = "critical"
 [webhook]
 url = "https://hooks.example.com/obx"
 min_severity = "medium"
+
+[head_copy]
+url = "https://heads.example.com/obx"
+every_minutes = 3
 `
 	p := writeConfig(t, text)
 	got, sum, err := Load(p)
@@ -94,6 +100,8 @@ min_severity = "medium"
 		ResponseMaxBytes: 512,
 		MessageMaxBytes:  65536,
 		RetentionDays:    30,
+		RedactSecrets:    true,
+		HeadCopy:         HeadCopy{URL: "https://heads.example.com/obx", EveryMinutes: 3},
 		Flood:            Flood{EventsPerSecond: 50, SustainSeconds: 2, MaxConnsPerUID: 8},
 		Storage:          Storage{FloorBytes: 1024, FloorPercent: 10},
 		Desktop:          Desktop{MinSeverity: "critical"},
@@ -163,6 +171,8 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"[flood]\nmax_conns_per_uid = 0\n",
 		"[storage]\nfloor_percent = 101\n",
 		"[desktop]\nmin_severity = \"urgent\"\n",
+		"[head_copy]\nevery_minutes = 0\n",
+		"[head_copy]\nurl = \"hooks.example/x\"\n",
 		"[webhook]\nmin_severity = \"\"\n",
 		"heartbeat_seconds = \"60\"\n",
 		"this is not toml\n",

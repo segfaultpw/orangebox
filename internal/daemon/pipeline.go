@@ -8,8 +8,10 @@ import (
 	"io"
 	"time"
 
+	"github.com/segfaultpw/orangebox/internal/detect"
 	"github.com/segfaultpw/orangebox/internal/entry"
 	"github.com/segfaultpw/orangebox/internal/event"
+	"github.com/segfaultpw/orangebox/internal/redact"
 	"github.com/segfaultpw/orangebox/internal/store"
 )
 
@@ -34,6 +36,13 @@ func (d *Daemon) process(r *request) {
 	if d.degraded {
 		dr.Raw = degradedMarker(received, wrapped, r.cut)
 	}
+	stored := ev
+	if d.cfg.RedactSecrets {
+		original := dr.Raw
+		if d.redact(&dr, &stored, r, wrapped) && whole == nil && !d.degraded {
+			whole = original
+		}
+	}
 	b, ok := d.append(dr)
 	close(r.done)
 	now := time.Now()
@@ -43,7 +52,7 @@ func (d *Daemon) process(r *request) {
 	d.limitsDue = d.limitsDue || d.flood.pending
 	d.flood.pending = false
 	if ok {
-		d.remember(b.Seq, &ev)
+		d.remember(b.Seq, &stored)
 	}
 	if !ok || len(d.observers) == 0 {
 		return
@@ -56,8 +65,58 @@ func (d *Daemon) process(r *request) {
 		// a second copy of its text in the queue.
 		b.Raw = nil
 	}
-	if !d.obsQ.push(observed{b: b, unparsed: wrapped, whole: whole}) {
+	if !d.obsQ.push(observed{b: b, unparsed: wrapped, whole: whole, redact: d.cfg.RedactSecrets}) {
 		d.skipped(ev.Harness+"\x00"+ev.SessionID, b.Seq, now)
+	}
+}
+
+// redact replaces the secrets in the raw and the norm of dr, the entry
+// drafted for r, and in ev what the alerts say of the event. It reports
+// whether the raw changed. The observers must still get the event as it
+// came: a rule on a secret would find none in the entry.
+func (d *Daemon) redact(dr *store.Draft, ev *event.Event, r *request, wrapped bool) (changed bool) {
+	n := 0
+	switch {
+	case d.degraded:
+		// The raw is a marker with nothing of the event in it.
+	case wrapped:
+		var msg string
+		if msg, n = redact.Text(string(r.msg)); n > 0 {
+			dr.Raw = unparsed([]byte(msg), r.cut)
+		}
+	default:
+		dr.Raw, n = redact.JSON(dr.Raw)
+	}
+	norm, k := redact.JSON(dr.Norm)
+	if n == 0 && k == 0 {
+		return false
+	}
+	var clean event.Event
+	_ = json.Unmarshal(norm, &clean) // the daemon wrote it
+	clean.Redacted = max(n, k)
+	dr.Norm = d.normJSON(clean)
+	*ev = clean
+	return n > 0
+}
+
+// redactFindings replaces the secrets in what the observers said of o.
+func redactFindings(o *observed, drafts []store.Draft) {
+	var known *redact.Known
+	for i := range drafts {
+		var f detect.Finding
+		if drafts[i].Kind != entry.KindFinding || json.Unmarshal(drafts[i].Data, &f) != nil {
+			continue
+		}
+		if known == nil {
+			raw, msg := receivedOf(o)
+			if o.unparsed {
+				known = redact.KnownInText(string(msg))
+			} else {
+				known = redact.KnownInJSON(raw)
+			}
+		}
+		f.Message, f.Evidence = known.Text(f.Message), known.Text(f.Evidence)
+		drafts[i] = findingDraft(f)
 	}
 }
 
@@ -95,6 +154,9 @@ func (d *Daemon) runObservers() {
 		var drafts []store.Draft
 		for _, obs := range d.observers {
 			drafts = append(drafts, d.runObserver(obs, o.b, &ev)...)
+		}
+		if o.redact {
+			redactFindings(&o, drafts)
 		}
 		if len(drafts) > 0 {
 			// A queue that was given up has counted this event as not

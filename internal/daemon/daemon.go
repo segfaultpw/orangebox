@@ -88,6 +88,7 @@ type appender interface {
 	RecordPrune(store.PrunePlan) error
 	TakeNotes() []store.RecoveryNote
 	Sync() error
+	Last() (seq uint64, hash string, ts time.Time)
 	Close() error
 }
 
@@ -435,6 +436,8 @@ func (d *Daemon) serveRest(ctx context.Context, sigs <-chan os.Signal, t *pipeTi
 			if ok, held := d.syncErrs.allow(time.Now()); ok {
 				d.log.Printf("sync log: %v%s", err, heldNote(held))
 			}
+		} else if seq, hash, ts := d.st.Last(); hash != "" {
+			d.heads.stands(seq, hash, ts)
 		}
 		d.storeNotes()
 	case s := <-sigs:
@@ -813,6 +816,7 @@ func (d *Daemon) reloadConfig() {
 	next.StateDir, next.RunDir, next.RulesDir, next.SegmentMaxBytes = d.cfg.StateDir, d.cfg.RunDir, d.cfg.RulesDir, d.cfg.SegmentMaxBytes
 	d.cfg = next
 	d.msgMax.Store(int64(next.MessageMaxBytes))
+	d.heads.configure(next.HeadCopy)
 	d.setMaxConns(next.Flood.MaxConnsPerUID)
 	if d.retention.Swap(int64(next.RetentionDays)) != int64(next.RetentionDays) {
 		select {
