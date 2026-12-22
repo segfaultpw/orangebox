@@ -161,9 +161,9 @@ func TestCheckHarnesses(t *testing.T) {
 	// Installed and not recorded is what status is there to say.
 	found(t, root, "codex", "gemini")
 	got := checkHarnesses()
-	if len(got) != 2 || got[0].ok || got[0].name != "codex" ||
-		got[0].text != "Codex is installed and not recorded: run sudo orangebox harness install codex" ||
-		got[1].ok || got[1].name != "gemini-cli" || !strings.Contains(got[1].text, "sudo orangebox harness install gemini-cli") {
+	if len(got) != 2 || !got[0].note || got[0].name != "codex" ||
+		got[0].text != "Codex is installed and not recorded; to record it: sudo orangebox harness install codex" ||
+		!got[1].note || got[1].name != "gemini-cli" || !strings.Contains(got[1].text, "sudo orangebox harness install gemini-cli") {
 		t.Fatalf("installed, not recorded: %+v", got)
 	}
 	codex, _ := harness.Lookup("codex")
@@ -176,7 +176,7 @@ func TestCheckHarnesses(t *testing.T) {
 	ofHarness := func(name string) []check {
 		return slices.DeleteFunc(checkHarnesses(), func(c check) bool { return c.name != name })
 	}
-	if got = ofHarness("opencode"); len(got) != 1 || got[0].ok || got[0].text != "OpenCode is installed and not recorded: run sudo orangebox harness install opencode" {
+	if got = ofHarness("opencode"); len(got) != 1 || !got[0].note || got[0].text != "OpenCode is installed and not recorded; to record it: sudo orangebox harness install opencode" {
 		t.Fatalf("opencode installed, not recorded: %+v", got)
 	}
 	oc, _ := harness.Lookup("opencode")
@@ -189,7 +189,7 @@ func TestCheckHarnesses(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, opencodeConfigRel), []byte(`{"plugins":["-orangebox"]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got = ofHarness("opencode"); len(got) != 1 || got[0].ok || !strings.Contains(got[0].text, "does not turn the orangebox plugin on") {
+	if got = ofHarness("opencode"); len(got) != 1 || got[0].ok || got[0].note || !strings.Contains(got[0].text, "does not turn the orangebox plugin on") {
 		t.Fatalf("opencode plugin turned off: %+v", got)
 	}
 	if removed, err := oc.Remove(root); err != nil || !removed {

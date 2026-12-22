@@ -40,11 +40,30 @@ const (
 	floodEnded = " ended"
 )
 
-// check is one line of orangebox status.
+// check is one line of orangebox status. A note says something the user
+// may want to change and is no failure.
 type check struct {
 	name string
 	ok   bool
+	note bool
 	text string
+}
+
+// printChecks writes a line for each check and returns the exit status: 1
+// when one failed.
+func printChecks(w io.Writer, checks []check) int {
+	code := 0
+	for _, ch := range checks {
+		mark := "ok"
+		switch {
+		case ch.note:
+			mark = "note"
+		case !ch.ok:
+			mark, code = "FAIL", 1
+		}
+		_, _ = fmt.Fprintf(w, "%-4s  %-10s  %s\n", mark, ch.name, ch.text)
+	}
+	return code
 }
 
 func runStatus(args []string, stdout, stderr io.Writer) int {
@@ -70,14 +89,7 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	}
 	checks = append(checks, logChecks[1:]...)
 	out := bufio.NewWriter(stdout)
-	code := 0
-	for _, ch := range checks {
-		mark := "ok"
-		if !ch.ok {
-			mark, code = "FAIL", 1
-		}
-		_, _ = fmt.Fprintf(out, "%-4s  %-10s  %s\n", mark, ch.name, ch.text)
-	}
+	code := printChecks(out, checks)
 	if err := out.Flush(); err != nil {
 		return fail(stderr, "write output: %s", rootCause(err))
 	}

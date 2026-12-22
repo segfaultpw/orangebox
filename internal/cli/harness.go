@@ -180,6 +180,7 @@ func otherNames() []string {
 // checkHarnesses is one status line for each harness other than Claude
 // Code that is recorded, or is installed and is not: an agent that runs
 // unrecorded on a machine with a recorder is what status is there to say.
+// The second is a note: whether to record it is the user's choice.
 // A harness that is neither installed nor registered has no line.
 func checkHarnesses() []check {
 	var checks []check
@@ -194,8 +195,8 @@ func checkHarnesses() []check {
 		case registered:
 			checks = append(checks, check{name: h.Name, ok: err == nil && st.OK(), text: harnessState(h, harnessRoot)})
 		case lookErr == nil:
-			checks = append(checks, check{name: h.Name, text: fmt.Sprintf(
-				"%s is installed and not recorded: run sudo orangebox harness install %s", h.Title, h.Name)})
+			checks = append(checks, check{name: h.Name, note: true, text: fmt.Sprintf(
+				"%s is installed and not recorded; to record it: sudo orangebox harness install %s", h.Title, h.Name)})
 		}
 	}
 	return checks

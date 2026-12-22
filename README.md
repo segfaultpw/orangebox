@@ -171,14 +171,15 @@ everything is wired:
 orangebox status
 ```
 
-Each line starts with `ok` or `FAIL`:
+Each line starts with `ok`, `FAIL` or `note`; a note is something you may
+want to change, and does not make the command exit 1:
 
 | Check | What it means |
 |---|---|
 | `daemon` | The intake socket accepts events. |
 | `log` | You can read the log directory. A failure here usually means you have not logged in again since `init`. |
 | `hooks` | The managed settings file runs `orangebox` on every hook event the recorder knows; a failure names the events that are not recorded. It reads the file only: it cannot tell whether Claude Code applies it (see [what can keep the hooks from running](docs/threat-model.md#what-can-keep-the-hooks-from-running)). |
-| `codex`, `gemini-cli`, `opencode` | Shown when the harness is recorded, or is installed and is not. The harness's system-wide file runs `orangebox` on every hook event the recorder registers, and no setting orangebox can read turns those hooks off. |
+| `codex`, `gemini-cli`, `opencode` | Shown when the harness is recorded, or is installed and is not. The harness's system-wide file runs `orangebox` on every hook event the recorder registers, and no setting orangebox can read turns those hooks off. One that is installed and not recorded gets a `note`. |
 | `notifier` | A desktop notifier is attached to the alert stream. |
 | `last entry` | The newest entry is at most three heartbeats old, so the daemon is writing. An entry time less than a second ahead of the clock reads as "just now". |
 | `chain` | The newest entries link up: "the newest 1,000 entries link up; run orangebox verify for the whole log", or for a shorter log "the last N entries link up". This is a quick check; `orangebox verify` checks everything. |
@@ -225,10 +226,11 @@ is known when a later call runs it. A Codex `apply_patch` is read as the
 files it adds, changes, moves and deletes, each with its own text, and so
 is an OpenCode `patch`.
 
-`orangebox status` has a line for each of the three that is recorded, and
-fails for one whose program is in `PATH` while its hooks are not
-registered: an agent that runs unrecorded on a machine with a recorder is
-what the check is there to say.
+`orangebox status` has a line for each of the three that is recorded, which
+fails when its hooks are incomplete or turned off, and a note for one whose
+program is in `PATH` while its hooks are not registered: whether to record
+it is your choice, and an agent that runs unrecorded should not go
+unmentioned.
 
 What these three do not give a recorder, and what can switch their hooks
 off, is in

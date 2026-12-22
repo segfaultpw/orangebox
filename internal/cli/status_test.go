@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -350,6 +351,24 @@ func TestStatusLastEntry(t *testing.T) {
 	}
 }
 
+// TestPrintChecks: a note does not make status fail, a failure does.
+func TestPrintChecks(t *testing.T) {
+	good := []check{{name: "log", ok: true, text: "a"}, {name: "codex", note: true, text: "b"}}
+	for _, c := range []struct {
+		checks []check
+		code   int
+		want   string
+	}{
+		{good, 0, "ok    log         a\nnote  codex       b\n"},
+		{append(slices.Clone(good), check{name: "chain", text: "c"}), 1, "ok    log         a\nnote  codex       b\nFAIL  chain       c\n"},
+	} {
+		var sb strings.Builder
+		if code := printChecks(&sb, c.checks); code != c.code || sb.String() != c.want {
+			t.Errorf("printChecks = %d\n%swant %d\n%s", code, sb.String(), c.code, c.want)
+		}
+	}
+}
+
 func TestStatusCommand(t *testing.T) {
 	l := newTestLog(t)
 	l.kind(entry.KindDaemonStart, "")
@@ -377,7 +396,7 @@ func TestStatusCommand(t *testing.T) {
 		"FAIL  daemon      " + filepath.Join(runDir, "ingest.sock") + " is not reachable",
 		"ok    log         " + l.dir + " is readable",
 		"ok    hooks       " + settings + " runs orangebox on all 14 hook events",
-		"FAIL  codex       Codex is installed and not recorded: run sudo orangebox harness install codex",
+		"note  codex       Codex is installed and not recorded; to record it: sudo orangebox harness install codex",
 		"ok    notifier    attached since ",
 		"ok    last entry  ",
 		"ok    chain       the last 3 entries link up",
