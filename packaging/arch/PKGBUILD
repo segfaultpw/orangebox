@@ -49,7 +49,9 @@ build() {
 check() {
   cd "$pkgname"
   _goenv
-  go test -short ./...
+  # The packages whose tests set no time limits, which a busy machine would
+  # break. The whole suite runs in CI for every commit.
+  go test -short ./internal/{config,entry,event,fdpath,harness,redact,seal,store}
 }
 
 package() {

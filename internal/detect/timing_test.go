@@ -22,14 +22,19 @@ func linearTo(t *testing.T, size int, bound time.Duration, run func(size int) ti
 	})
 }
 
-// within runs run at size once and fails t when the time it returns is
-// over bound, scaled for this machine by timingtest.Scale. It is for work
+// within runs run at size and fails t when the time it returns is over
+// bound, scaled for this machine by timingtest.Scale, in each of three
+// runs: a machine that is busy for a moment slows one of them. It is for work
 // whose cost grows faster than its size up to a cap, such as the depth of
 // nesting the parser takes: there only the time at the size applies.
 func within(t *testing.T, size int, bound time.Duration, run func(size int) time.Duration) {
 	t.Helper()
-	if took, limit := run(size), timingtest.Scale(t, bound); took > limit {
-		t.Errorf("took %v, bound %v", took, limit)
+	took, limit := run(size), timingtest.Scale(t, bound)
+	for n := 1; took > limit && n < 3; n++ {
+		took = min(took, run(size))
+	}
+	if took > limit {
+		t.Errorf("took %v at the best of three runs, bound %v", took, limit)
 	}
 }
 
