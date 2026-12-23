@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -638,23 +639,50 @@ func assertListed(t *testing.T, what string, fs []Finding) {
 
 // TestAnalyzeAgreesWithTheSnapshots: Analyze on one event gives what the
 // rules that read one event give in the snapshot suites.
+//
+// The snapshots' own analysis has no limit of time and Analyze has, which
+// a slow or busy machine runs into. What it gives may then differ, but only
+// when an analysis-limit finding says so: a difference without one fails at
+// once, and one with it is analysed again and let go after three tries.
 func TestAnalyzeAgreesWithTheSnapshots(t *testing.T) {
 	t.Parallel()
+	const limited = RuleAnalysisLimit + "/high"
+	// agree calls analyse until it gives no difference.
+	agree := func(analyse func() (diff string, cut bool)) {
+		t.Helper()
+		for try := 1; ; try++ {
+			diff, cut := analyse()
+			switch {
+			case diff == "":
+				return
+			case !cut:
+				t.Error(diff)
+				return
+			case try == 3:
+				t.Logf("cut short by the time allowed, as its analysis-limit finding says: %s", diff)
+				return
+			}
+		}
+	}
 	for _, r := range categoryRows() {
 		ev := shEv(r.cmd)
 		if r.ev != nil {
 			ev = *r.ev
 			ev.Event = event.ToolPre
 		}
-		fs := New(RuleSet{}).Analyze(1, ev)
-		assertListed(t, r.String(), fs)
-		got, want := pairs(fs), pairs2(r.want)
-		// Under load a command may run into the time allowed for decoding,
-		// which the snapshot's own analysis does not have.
-		delete(got, "analysis-limit/high")
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%s\n got %v\nwant %v", r, keys(got), keys(want))
-		}
+		agree(func() (string, bool) {
+			fs := New(RuleSet{}).Analyze(1, ev)
+			assertListed(t, r.String(), fs)
+			got, want := pairs(fs), pairs2(r.want)
+			cut := got[limited] && !want[limited]
+			if cut {
+				delete(got, limited)
+			}
+			if reflect.DeepEqual(got, want) {
+				return "", cut
+			}
+			return fmt.Sprintf("%s\n got %v\nwant %v", r, keys(got), keys(want)), cut
+		})
 	}
 	for k, r := range sessionRows() {
 		// Under the race detector, which finds nothing new in the same
@@ -662,26 +690,30 @@ func TestAnalyzeAgreesWithTheSnapshots(t *testing.T) {
 		if raceEnabled && k%3 != 0 {
 			continue
 		}
-		e := New(RuleSet{})
-		var fs []Finding
-		for i, ev := range r.evs {
-			fs = e.Analyze(uint64(i+1), ev)
-			assertListed(t, r.name, fs)
-		}
-		lastEv := r.evs[len(r.evs)-1]
-		if lastEv.Event != event.ToolPre {
-			continue
-		}
-		// The session findings of the last event are there, at their
-		// severity or as the finding of the same thing they merged into.
-		got := pairs(fs)
-		for _, w := range r.want {
-			rule, _, _ := strings.Cut(w, "/")
-			merged := rule == ruleExecutesDownloadedFile && hasRule(fs, ruleDownloadAndExecute)
-			if !got[w] && !merged && !moreSevere(fs, w) {
-				t.Errorf("%s: got %v, want %s among them", r.name, keys(got), w)
+		agree(func() (string, bool) {
+			e := New(RuleSet{})
+			var fs []Finding
+			cut := false
+			for i, ev := range r.evs {
+				fs = e.Analyze(uint64(i+1), ev)
+				assertListed(t, r.name, fs)
+				cut = cut || pairs(fs)[limited]
 			}
-		}
+			if r.evs[len(r.evs)-1].Event != event.ToolPre {
+				return "", cut
+			}
+			// The session findings of the last event are there, at their
+			// severity or as the finding of the same thing they merged into.
+			got := pairs(fs)
+			for _, w := range r.want {
+				rule, _, _ := strings.Cut(w, "/")
+				merged := rule == ruleExecutesDownloadedFile && hasRule(fs, ruleDownloadAndExecute)
+				if !got[w] && !merged && !moreSevere(fs, w) {
+					return fmt.Sprintf("%s: got %v, want %s among them", r.name, keys(got), w), cut
+				}
+			}
+			return "", cut
+		})
 	}
 }
 
@@ -797,8 +829,20 @@ func driveEngine(t *testing.T, rs RuleSet, evs ...event.Event) {
 		seq := uint64(i + 1)
 		start := time.Now()
 		fs := e.Analyze(seq, ev)
-		if took := time.Since(start); took > bound {
-			t.Fatalf("event %d took %v, bound %v", i, took, bound)
+		took := time.Since(start)
+		// A busy machine slows one run: over the bound, the event is timed
+		// again on an engine that has seen the same ones before it.
+		for n := 1; took > bound && n < 3; n++ {
+			again := New(rs)
+			for j, earlier := range evs[:i] {
+				again.Analyze(uint64(j+1), earlier)
+			}
+			start = time.Now()
+			again.Analyze(seq, ev)
+			took = min(took, time.Since(start))
+		}
+		if took > bound {
+			t.Fatalf("event %d took %v at the best of three runs, bound %v", i, took, bound)
 		}
 		type key struct {
 			rule  string

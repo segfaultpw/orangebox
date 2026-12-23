@@ -11,8 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
-
-	"github.com/segfaultpw/orangebox/internal/timingtest"
 )
 
 // ruleSeverity is the table of structural rules and their severities.
@@ -620,18 +618,18 @@ func FuzzParseShellAndStructural(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, src string) {
-		start := time.Now()
-		// parseTree, not ParseShell: the recover in ParseShell would hide
-		// panics in the code that builds the Script.
-		if s, ok := parseTree(src, newRun(DefaultLimits())); ok {
+		within(t, len(src), time.Second, func(int) time.Duration {
+			start := time.Now()
+			// parseTree, not ParseShell: the recover in ParseShell would hide
+			// panics in the code that builds the Script.
+			if s, ok := parseTree(src, newRun(DefaultLimits())); ok {
+				checkFindings(t, structural(orig(src), s))
+			}
+			checkFindings(t, structural(orig(src), tokenScript(src, newRun(DefaultLimits()))))
+			s := ParseShell(src)
 			checkFindings(t, structural(orig(src), s))
-		}
-		checkFindings(t, structural(orig(src), tokenScript(src, newRun(DefaultLimits()))))
-		s := ParseShell(src)
-		checkFindings(t, structural(orig(src), s))
-		if took, bound := time.Since(start), timingtest.Scale(t, time.Second); took > bound {
-			t.Fatalf("took %v on %d bytes, bound %v", took, len(src), bound)
-		}
+			return time.Since(start)
+		})
 	})
 }
 
